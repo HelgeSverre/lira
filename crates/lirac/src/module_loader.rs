@@ -133,14 +133,15 @@ impl ModuleLoader {
     pub fn load_module(&mut self, module_path: &[String]) -> Result<Program, String> {
         let path_key = module_path.join(".");
 
-        // Check cache first
-        if let Some(cached) = self.module_cache.get(&path_key) {
-            return Ok(cached.clone());
-        }
-
-        // Check for circular imports
+        // Check for circular imports before cache lookup so an active import
+        // chain is always detected even if the module was already parsed.
         if self.loading.contains(&path_key) {
             return Err(format!("Circular import detected: {}", path_key));
+        }
+
+        // Check cache
+        if let Some(cached) = self.module_cache.get(&path_key) {
+            return Ok(cached.clone());
         }
 
         // Resolve to file path
@@ -148,20 +149,19 @@ impl ModuleLoader {
             .resolve_module_path(module_path)
             .ok_or_else(|| format!("Module not found: {}", path_key))?;
 
-        // Mark as loading
+        // Mark as loading and ensure cleanup on every exit path (including errors)
         self.loading.insert(path_key.clone());
-
-        // Read and parse the module
-        let source = std::fs::read_to_string(&file_path)
-            .map_err(|e| format!("Failed to read module {}: {}", path_key, e))?;
-
-        let tokens = lexer::tokenize(&source)?;
-        let file_index = self.next_file_index;
-        self.next_file_index += 1;
-        let ast = parser::parse_with_index(&tokens, file_index)?;
-
-        // Done loading
+        let load_result = (|| -> Result<Program, String> {
+            let source = std::fs::read_to_string(&file_path)
+                .map_err(|e| format!("Failed to read module {}: {}", path_key, e))?;
+            let tokens = lexer::tokenize(&source)?;
+            let file_index = self.next_file_index;
+            self.next_file_index += 1;
+            parser::parse_with_index(&tokens, file_index)
+        })();
         self.loading.remove(&path_key);
+
+        let ast = load_result?;
 
         // Cache the result
         self.module_cache.insert(path_key, ast.clone());
@@ -198,10 +198,20 @@ impl ModuleLoader {
     ) -> Result<(), String> {
         for stmt in &program.statements {
             if let StatementKind::Import { path, items } = &stmt.kind {
+                let path_key = path.join(".");
+                if self.loading.contains(&path_key) {
+                    return Err(format!("Circular import detected: {}", path_key));
+                }
+
                 let module = self.load_module(path)?;
 
-                // First, recursively process this module's imports
-                self.collect_imports(&module, all_statements, imported_names)?;
+                // Keep `path_key` in `self.loading` across recursive dependency
+                // traversal so mutual imports (A -> B -> A) are detected, and
+                // always remove it even if a nested import fails.
+                self.loading.insert(path_key.clone());
+                let recurse_result = self.collect_imports(&module, all_statements, imported_names);
+                self.loading.remove(&path_key);
+                recurse_result?;
 
                 // Then add this module's statements (functions, structs, etc.)
                 for module_stmt in &module.statements {
@@ -316,15 +326,128 @@ mod tests {
         assert_eq!(cached.statements.len(), 0);
     }
 
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "lira_module_loader_{}_{}_{}",
+                label,
+                std::process::id(),
+                id
+            ));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn write(&self, name: &str, content: &str) -> PathBuf {
+            let file_path = self.path.join(name);
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dir");
+            }
+            std::fs::write(&file_path, content).expect("write temp file");
+            file_path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
-    fn test_circular_import_detection() {
-        let mut loader = ModuleLoader::new("test.li");
+    fn test_mutual_circular_import_detected_end_to_end() {
+        let dir = TempDir::new("mutual_cycle");
+        let a_path = dir.write("a.li", "import b\nfn fa() -> int { return 1 }\n");
+        dir.write("b.li", "import a\nfn fb() -> int { return 2 }\n");
+        let main_path = dir.write("main.li", "import a\nprintln(fa())\n");
 
-        // Simulate starting to load a module
-        let path_key = "circular.module".to_string();
-        loader.loading.insert(path_key.clone());
+        // Starting from main.li -> a.li -> b.li -> a.li
+        let main_src = std::fs::read_to_string(&main_path).unwrap();
+        let main_tokens = lexer::tokenize(&main_src).unwrap();
+        let main_ast = parser::parse(&main_tokens).unwrap();
 
-        // Check that we detect it's being loaded
-        assert!(loader.loading.contains(&path_key));
+        let mut loader = ModuleLoader::new(main_path.to_str().unwrap());
+        let err = loader
+            .process_imports(&main_ast)
+            .expect_err("mutual circular import must fail");
+        assert!(
+            err.contains("Circular import detected"),
+            "expected circular import error, got: {}",
+            err
+        );
+        assert!(
+            loader.loading.is_empty(),
+            "loading set must be cleaned up after circular import error"
+        );
+
+        // Starting directly from a.li -> b.li -> a.li
+        let a_src = std::fs::read_to_string(&a_path).unwrap();
+        let a_tokens = lexer::tokenize(&a_src).unwrap();
+        let a_ast = parser::parse(&a_tokens).unwrap();
+
+        let mut direct_loader = ModuleLoader::new(a_path.to_str().unwrap());
+        let err = direct_loader
+            .process_imports(&a_ast)
+            .expect_err("direct mutual circular import must fail");
+        assert!(
+            err.contains("Circular import detected"),
+            "expected circular import error, got: {}",
+            err
+        );
+        assert!(
+            direct_loader.loading.is_empty(),
+            "loading set must be cleaned up after direct circular import error"
+        );
+    }
+
+    #[test]
+    fn test_diamond_import_succeeds() {
+        let dir = TempDir::new("diamond");
+        dir.write("c.li", "fn fc() -> int { return 42 }\n");
+        dir.write("a.li", "import c\nfn fa() -> int { return fc() }\n");
+        dir.write("b.li", "import c\nfn fb() -> int { return fc() }\n");
+        let main_path = dir.write("main.li", "import a\nimport b\nprintln(fa() + fb())\n");
+
+        let main_src = std::fs::read_to_string(&main_path).unwrap();
+        let main_tokens = lexer::tokenize(&main_src).unwrap();
+        let main_ast = parser::parse(&main_tokens).unwrap();
+
+        let mut loader = ModuleLoader::new(main_path.to_str().unwrap());
+        let merged = loader
+            .process_imports(&main_ast)
+            .expect("diamond import should succeed");
+        assert!(loader.loading.is_empty());
+
+        let fn_names: Vec<&str> = merged
+            .statements
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StatementKind::FnDecl { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fn_names, vec!["fc", "fa", "fb"]);
+    }
+
+    #[test]
+    fn test_loading_set_cleaned_up_on_parse_error() {
+        let dir = TempDir::new("parse_error_cleanup");
+        dir.write("broken.li", "fn ( {\n");
+        let main_path = dir.write("main.li", "import broken\n");
+
+        let mut loader = ModuleLoader::new(main_path.to_str().unwrap());
+        let result = loader.load_module(&["broken".to_string()]);
+        assert!(result.is_err(), "broken module must fail to load");
+        assert!(
+            loader.loading.is_empty(),
+            "loading set must be empty after parse error"
+        );
     }
 }

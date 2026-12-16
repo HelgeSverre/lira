@@ -128,7 +128,11 @@ impl Parser {
         if !self.is_at_end() {
             self.current += 1;
         }
-        self.previous()
+        if self.current > 0 {
+            self.previous()
+        } else {
+            self.peek()
+        }
     }
 
     fn check(&self, kind: &TokenKind) -> bool {
@@ -1790,7 +1794,18 @@ impl Parser {
             TokenKind::Star => self.binary(left, BinaryOp::Mul, Precedence::Factor, span),
             TokenKind::Slash => self.binary(left, BinaryOp::Div, Precedence::Factor, span),
             TokenKind::Percent => self.binary(left, BinaryOp::Mod, Precedence::Factor, span),
-            TokenKind::StarStar => self.binary(left, BinaryOp::Pow, Precedence::Power, span),
+            TokenKind::StarStar => {
+                // Exponentiation is right-associative: `2 ** 3 ** 2` == `2 ** (3 ** 2)`.
+                let right = self.parse_precedence(Precedence::Power)?;
+                Ok(self.expr(
+                    ExpressionKind::Binary {
+                        left: Box::new(left),
+                        op: BinaryOp::Pow,
+                        right: Box::new(right),
+                    },
+                    span,
+                ))
+            }
             TokenKind::EqEq => self.binary(left, BinaryOp::Eq, Precedence::Equality, span),
             TokenKind::BangEq => self.binary(left, BinaryOp::Ne, Precedence::Equality, span),
             TokenKind::Lt => self.binary(left, BinaryOp::Lt, Precedence::Comparison, span),
@@ -3819,5 +3834,53 @@ mod tests {
             }
         }
         panic!("Expected break with if expression value");
+    }
+
+    #[test]
+    fn test_power_operator_is_right_associative() {
+        let tokens = tokenize("2 ** 3 ** 2").unwrap();
+        let program = parse(&tokens).unwrap();
+        assert_eq!(program.statements.len(), 1);
+        let StatementKind::Expression(expr) = &program.statements[0].kind else {
+            panic!("expected expression statement");
+        };
+        let ExpressionKind::Binary {
+            left,
+            op: BinaryOp::Pow,
+            right,
+        } = &expr.kind
+        else {
+            panic!(
+                "expected top-level Pow binary expression, got {:?}",
+                expr.kind
+            );
+        };
+        assert!(
+            matches!(left.kind, ExpressionKind::IntLiteral(2)),
+            "expected left operand 2, got {:?}",
+            left.kind
+        );
+        let ExpressionKind::Binary {
+            left: inner_left,
+            op: BinaryOp::Pow,
+            right: inner_right,
+        } = &right.kind
+        else {
+            panic!(
+                "expected right operand to be (3 ** 2), got {:?}",
+                right.kind
+            );
+        };
+        assert!(matches!(inner_left.kind, ExpressionKind::IntLiteral(3)));
+        assert!(matches!(inner_right.kind, ExpressionKind::IntLiteral(2)));
+    }
+
+    #[test]
+    fn test_advance_at_start_eof_does_not_underflow() {
+        let tokens = tokenize("").unwrap();
+        let mut parser = Parser::new(tokens, 0);
+        assert_eq!(parser.current, 0);
+        let tok = parser.advance();
+        assert!(matches!(tok.kind, TokenKind::Eof));
     }
 }

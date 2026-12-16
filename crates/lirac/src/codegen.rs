@@ -143,6 +143,17 @@ const SYSCALL_BUILTINS: &[(&str, u8, usize)] = &[
     ("uuid_nil", 193, 0),
 ];
 
+/// Saved per-function/method codegen frame state.
+struct FrameState {
+    locals: Vec<HashMap<String, u16>>,
+    local_types: Vec<HashMap<String, String>>,
+    next_local: u16,
+    captures: Vec<String>,
+    capture_global_mutables: HashSet<String>,
+    main_scope: bool,
+    current_return_type: Option<Type>,
+}
+
 /// Code generator
 pub struct CodeGenerator {
     /// Constant pool
@@ -602,9 +613,21 @@ impl CodeGenerator {
         }
         for (operand_offset, func_name) in std::mem::take(&mut self.pending_closure_patches) {
             if let Some(func) = self.functions.iter().find(|f| f.name == func_name) {
-                if let Ok(offset) = u16::try_from(func.code_offset) {
-                    self.code[operand_offset] = (offset & 0xff) as u8;
-                    self.code[operand_offset + 1] = (offset >> 8) as u8;
+                match u16::try_from(func.code_offset) {
+                    Ok(offset) => {
+                        self.code[operand_offset] = (offset & 0xff) as u8;
+                        self.code[operand_offset + 1] = (offset >> 8) as u8;
+                    }
+                    Err(_) => {
+                        self.errors.push(CodegenError::GenericError {
+                            message: format!(
+                                "function closure '{}' code offset {} exceeds the bytecode limit of {}",
+                                func_name,
+                                func.code_offset,
+                                u16::MAX
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -1214,10 +1237,66 @@ impl CodeGenerator {
         self.code.len()
     }
 
+    fn compute_jump_delta(&mut self, offset: usize, target: usize) -> i16 {
+        let delta = (target as i128) - (offset as i128) - 2;
+        match i16::try_from(delta) {
+            Ok(d) => d,
+            Err(_) => {
+                self.errors.push(CodegenError::GenericError {
+                    message: format!(
+                        "Jump offset {} exceeds i16 range ({}..={})",
+                        delta,
+                        i16::MIN,
+                        i16::MAX
+                    ),
+                });
+                0
+            }
+        }
+    }
+
     fn patch_jump(&mut self, offset: usize, target: usize) {
-        let delta = (target as i16) - (offset as i16) - 2;
+        let delta = self.compute_jump_delta(offset, target);
         self.code[offset] = (delta & 0xFF) as u8;
         self.code[offset + 1] = ((delta >> 8) & 0xFF) as u8;
+    }
+
+    fn emit_jump_to(&mut self, target: usize) {
+        self.emit_opcode(Opcode::Jump);
+        let offset = self.current_offset();
+        let delta = self.compute_jump_delta(offset, target);
+        self.emit_i16(delta);
+    }
+
+    fn enter_frame(&mut self, captures: Vec<String>, return_type: Option<Type>) -> FrameState {
+        let capture_global_mutables = captures.iter().cloned().collect();
+        let prev = FrameState {
+            locals: std::mem::take(&mut self.locals),
+            local_types: std::mem::take(&mut self.local_types),
+            next_local: self.next_local,
+            captures: std::mem::take(&mut self.captures),
+            capture_global_mutables: std::mem::take(&mut self.capture_global_mutables),
+            main_scope: self.main_scope,
+            current_return_type: self.current_return_type.take(),
+        };
+        self.locals = vec![HashMap::new()];
+        self.local_types = vec![HashMap::new()];
+        self.next_local = 0;
+        self.captures = captures;
+        self.capture_global_mutables = capture_global_mutables;
+        self.main_scope = false;
+        self.current_return_type = return_type;
+        prev
+    }
+
+    fn leave_frame(&mut self, prev: FrameState) {
+        self.locals = prev.locals;
+        self.local_types = prev.local_types;
+        self.next_local = prev.next_local;
+        self.captures = prev.captures;
+        self.capture_global_mutables = prev.capture_global_mutables;
+        self.main_scope = prev.main_scope;
+        self.current_return_type = prev.current_return_type;
     }
 
     fn add_constant(&mut self, constant: Constant) -> u16 {
@@ -1240,7 +1319,18 @@ impl CodeGenerator {
     }
 
     fn add_constant_internal(&mut self, constant: Constant) -> u16 {
-        let index = self.constants.len() as u16;
+        let index = match u16::try_from(self.constants.len()) {
+            Ok(idx) => idx,
+            Err(_) => {
+                self.errors.push(CodegenError::GenericError {
+                    message: format!(
+                        "Constant pool overflow: exceeds maximum of {} constants",
+                        u16::MAX as usize + 1
+                    ),
+                });
+                return u16::MAX;
+            }
+        };
         self.constants.push(constant);
         index
     }
@@ -2817,30 +2907,24 @@ impl CodeGenerator {
                 ..
             } => {
                 // Find function index
-                let func_idx = self
-                    .functions
-                    .iter()
-                    .position(|f| f.name == *name)
-                    .unwrap_or_else(|| panic!("Function '{}' not found in function table", name));
+                let Some(func_idx) = self.functions.iter().position(|f| f.name == *name) else {
+                    self.errors.push(CodegenError::GenericError {
+                        message: format!(
+                            "Function '{}' not found in function table (nested functions inside blocks are not supported)",
+                            name
+                        ),
+                    });
+                    return;
+                };
 
-                // Save state
-                let prev_locals = std::mem::take(&mut self.locals);
-                let prev_next_local = self.next_local;
-                let prev_captures = std::mem::take(&mut self.captures);
-                let prev_capture_globals = std::mem::take(&mut self.capture_global_mutables);
-                let prev_main_scope = self.main_scope;
-                let prev_return_type = self.current_return_type.take();
-                self.locals = vec![HashMap::new()];
-                self.next_local = 0;
-                self.captures = self
+                // Save and initialize frame state
+                let captures = self
                     .function_global_captures
                     .get(name)
                     .cloned()
                     .unwrap_or_default();
-                self.capture_global_mutables = self.captures.iter().cloned().collect();
-                self.main_scope = false;
-                self.current_return_type =
-                    self.interface_adapted_type_expr(return_type.as_ref(), None);
+                let expected_return = self.interface_adapted_type_expr(return_type.as_ref(), None);
+                let prev_frame = self.enter_frame(captures, expected_return);
 
                 // Record function offset
                 let func_offset = self.current_offset();
@@ -2874,12 +2958,7 @@ impl CodeGenerator {
                 self.functions[func_idx].local_count = self.next_local;
 
                 // Restore state
-                self.locals = prev_locals;
-                self.next_local = prev_next_local;
-                self.captures = prev_captures;
-                self.capture_global_mutables = prev_capture_globals;
-                self.main_scope = prev_main_scope;
-                self.current_return_type = prev_return_type;
+                self.leave_frame(prev_frame);
             }
 
             StatementKind::Expression(expr) => {
@@ -2981,9 +3060,7 @@ impl CodeGenerator {
                 self.pop_scope();
 
                 // Jump back to condition
-                self.emit_opcode(Opcode::Jump);
-                let delta = (loop_start as i16) - (self.current_offset() as i16) - 2;
-                self.emit_i16(delta);
+                self.emit_jump_to(loop_start);
 
                 // Patch end jump
                 self.patch_jump(end_jump, self.current_offset());
@@ -3122,9 +3199,7 @@ impl CodeGenerator {
                     self.emit_opcode(Opcode::StoreLocal);
                     self.emit_u16(idx_slot);
 
-                    self.emit_opcode(Opcode::Jump);
-                    let delta = (loop_start as i16) - (self.current_offset() as i16) - 2;
-                    self.emit_i16(delta);
+                    self.emit_jump_to(loop_start);
 
                     let string_exit_target = self.current_offset();
                     self.patch_jump(exit_jump, string_exit_target);
@@ -3242,9 +3317,7 @@ impl CodeGenerator {
                 self.emit_u16(idx_slot);
 
                 // Jump back to loop start
-                self.emit_opcode(Opcode::Jump);
-                let delta = (loop_start as i16) - (self.current_offset() as i16) - 2;
-                self.emit_i16(delta);
+                self.emit_jump_to(loop_start);
 
                 // Patch exit jump
                 self.patch_jump(exit_jump, self.current_offset());
@@ -3278,9 +3351,7 @@ impl CodeGenerator {
                 self.pop_scope();
 
                 // Jump back
-                self.emit_opcode(Opcode::Jump);
-                let delta = (loop_start as i16) - (self.current_offset() as i16) - 2;
-                self.emit_i16(delta);
+                self.emit_jump_to(loop_start);
 
                 let loop_ctx = self
                     .loop_stack
@@ -3317,9 +3388,7 @@ impl CodeGenerator {
                 if let Some(loop_ctx) = self.loop_stack.last_mut() {
                     if let Some(continue_target) = loop_ctx.continue_target {
                         // Direct jump - patch immediately
-                        let delta = (continue_target as i16) - (jump_offset as i16) - 2;
-                        self.code[jump_offset] = (delta & 0xff) as u8;
-                        self.code[jump_offset + 1] = ((delta >> 8) & 0xff) as u8;
+                        self.patch_jump(jump_offset, continue_target);
                     } else {
                         // Deferred patch - will be patched when we know the target
                         loop_ctx.continue_patches.push(jump_offset);
@@ -3367,13 +3436,9 @@ impl CodeGenerator {
                             .insert(method_name.clone(), func_offset);
 
                         // Push scope for method body
-                        let prev_locals = std::mem::take(&mut self.locals);
-                        let prev_return_type = self.current_return_type.take();
-                        let prev_next_local = self.next_local;
-                        self.locals = vec![HashMap::new()];
-                        self.next_local = 0;
-                        self.current_return_type =
+                        let expected_return =
                             self.interface_adapted_type_expr(return_type.as_ref(), Some(name));
+                        let prev_frame = self.enter_frame(Vec::new(), expected_return);
 
                         // Add parameters as locals (self is first parameter)
                         for param in params {
@@ -3391,10 +3456,8 @@ impl CodeGenerator {
                             self.emit_opcode(Opcode::Return);
                         }
 
-                        // Restore locals
-                        self.locals = prev_locals;
-                        self.next_local = prev_next_local;
-                        self.current_return_type = prev_return_type;
+                        // Restore frame state
+                        self.leave_frame(prev_frame);
                     }
                 }
             }
@@ -3417,13 +3480,17 @@ impl CodeGenerator {
 
                         // Find the function index and update its code offset
                         let func_offset = self.current_offset();
-                        let func_idx = self
-                            .functions
-                            .iter()
-                            .position(|f| f.name == mangled_name)
-                            .unwrap_or_else(|| {
-                                panic!("Method function '{}' not found", mangled_name)
+                        let Some(func_idx) =
+                            self.functions.iter().position(|f| f.name == mangled_name)
+                        else {
+                            self.errors.push(CodegenError::GenericError {
+                                message: format!(
+                                    "Method function '{}' not found (nested impl blocks are not supported)",
+                                    mangled_name
+                                ),
                             });
+                            continue;
+                        };
                         self.functions[func_idx].code_offset = func_offset;
                         self.debug_info
                             .add_function_symbol(func_offset as u32, mangled_name.clone());
@@ -3435,15 +3502,9 @@ impl CodeGenerator {
                             .insert(method_name.clone(), func_offset);
 
                         // Push scope for method body
-                        let prev_locals = std::mem::take(&mut self.locals);
-                        let prev_local_types = std::mem::take(&mut self.local_types);
-                        let prev_return_type = self.current_return_type.take();
-                        let prev_next_local = self.next_local;
-                        self.locals = vec![HashMap::new()];
-                        self.local_types = vec![HashMap::new()];
-                        self.next_local = 0;
-                        self.current_return_type =
+                        let expected_return =
                             self.interface_adapted_type_expr(return_type.as_ref(), Some(&owner));
+                        let prev_frame = self.enter_frame(Vec::new(), expected_return);
 
                         // Add parameters as locals (self is first parameter if present)
                         for param in params {
@@ -3469,11 +3530,8 @@ impl CodeGenerator {
                         // Record local count
                         self.functions[func_idx].local_count = self.next_local;
 
-                        // Restore locals and local_types
-                        self.locals = prev_locals;
-                        self.local_types = prev_local_types;
-                        self.next_local = prev_next_local;
-                        self.current_return_type = prev_return_type;
+                        // Restore frame state
+                        self.leave_frame(prev_frame);
                     }
                 }
             }
@@ -3522,14 +3580,8 @@ impl CodeGenerator {
                             .insert(method_name.clone(), func_offset);
 
                         // Fresh local frame for the method body.
-                        let prev_locals = std::mem::take(&mut self.locals);
-                        let prev_local_types = std::mem::take(&mut self.local_types);
-                        let prev_return_type = self.current_return_type.take();
-                        let prev_next_local = self.next_local;
-                        self.locals = vec![HashMap::new()];
-                        self.local_types = vec![HashMap::new()];
-                        self.next_local = 0;
-                        self.current_return_type = self.interface_type_expr(return_type.as_ref());
+                        let expected_return = self.interface_type_expr(return_type.as_ref());
+                        let prev_frame = self.enter_frame(Vec::new(), expected_return);
 
                         for param in params {
                             self.define_local(&param.name);
@@ -3551,10 +3603,7 @@ impl CodeGenerator {
 
                         self.functions[func_idx].local_count = self.next_local;
 
-                        self.locals = prev_locals;
-                        self.local_types = prev_local_types;
-                        self.next_local = prev_next_local;
-                        self.current_return_type = prev_return_type;
+                        self.leave_frame(prev_frame);
                     }
                 }
                 self.current_class_name = prev_class;
@@ -6305,9 +6354,7 @@ impl CodeGenerator {
         self.emit_opcode(Opcode::StoreLocal);
         self.emit_u16(counter_slot);
 
-        self.emit_opcode(Opcode::Jump);
-        let delta = (loop_start as i16) - (self.current_offset() as i16) - 2;
-        self.emit_i16(delta);
+        self.emit_jump_to(loop_start);
 
         self.patch_jump(exit_jump, self.current_offset());
         let loop_ctx = self
@@ -7304,7 +7351,7 @@ mod tests {
     fn test_compound_assignment_add() {
         let bytecode = compile_source(
             r#"
-            let x = 10
+            var x = 10
             x += 5
         "#,
         )
@@ -7317,7 +7364,7 @@ mod tests {
     fn test_compound_assignment_sub() {
         let bytecode = compile_source(
             r#"
-            let x = 10
+            var x = 10
             x -= 5
         "#,
         )
@@ -8534,5 +8581,80 @@ mod tests {
             "var destructuring should compile: {:?}",
             result.err()
         );
+    }
+
+    #[test]
+    fn test_patch_jump_overflow_records_error_instead_of_wrapping() {
+        let mut generator = CodeGenerator::new();
+        generator.code.resize(40_000, 0);
+        generator.patch_jump(0, 40_000);
+        assert!(
+            generator
+                .errors
+                .iter()
+                .any(|e| e.message().contains("Jump offset")),
+            "expected jump overflow error, got: {:?}",
+            generator.errors
+        );
+
+        let mut generator_neg = CodeGenerator::new();
+        generator_neg.code.resize(40_000, 0);
+        generator_neg.patch_jump(39_990, 0);
+        assert!(
+            generator_neg
+                .errors
+                .iter()
+                .any(|e| e.message().contains("Jump offset")),
+            "expected negative jump overflow error, got: {:?}",
+            generator_neg.errors
+        );
+    }
+
+    #[test]
+    fn test_constant_pool_overflow_records_error() {
+        let mut generator = CodeGenerator::new();
+        generator.constants = vec![Constant::Null; u16::MAX as usize + 1];
+        let idx = generator.add_constant_internal(Constant::Int(1));
+        assert_eq!(idx, u16::MAX);
+        assert!(
+            generator
+                .errors
+                .iter()
+                .any(|e| e.message().contains("Constant pool overflow")),
+            "expected constant pool overflow error, got: {:?}",
+            generator.errors
+        );
+    }
+
+    #[test]
+    fn test_local_types_do_not_leak_across_functions() {
+        let bytecode = compile_source(
+            r#"
+            struct Alpha { v: int }
+            impl Alpha {
+                fn tag(self) -> int { return self.v + 1 }
+            }
+            struct Beta { v: int }
+            impl Beta {
+                fn tag(self) -> int { return self.v + 100 }
+            }
+            fn use_alpha(x: Alpha) -> int { return x.tag() }
+            fn use_beta(x: Beta) -> int { return x.tag() }
+            println(use_alpha(Alpha { v: 5 }))
+            println(use_beta(Beta { v: 5 }))
+            "#,
+        )
+        .expect("should compile without leaking local_types");
+        let (status, lines) = liravm::run_with_capture(&bytecode).expect("VM execution");
+        assert_eq!(status, 0);
+        assert_eq!(lines, vec!["6", "105"]);
+    }
+
+    #[test]
+    fn test_power_right_associativity_executes_to_512() {
+        let bytecode = compile_source("println(2 ** 3 ** 2)").expect("compile 2 ** 3 ** 2");
+        let (status, lines) = liravm::run_with_capture(&bytecode).expect("VM execution");
+        assert_eq!(status, 0);
+        assert_eq!(lines, vec!["512"]);
     }
 }

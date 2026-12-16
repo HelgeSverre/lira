@@ -188,10 +188,8 @@ impl Type {
         match (self, other) {
             (Type::Any, _) | (_, Type::Any) => true,
             (Type::Unknown, _) | (_, Type::Unknown) => true,
-            // TypeParam is compatible with itself (same name)
+            // TypeParam is only compatible with the same TypeParam
             (Type::TypeParam(a), Type::TypeParam(b)) => a == b,
-            // Any concrete type can be passed where TypeParam is expected (will be erased at runtime)
-            (_, Type::TypeParam(_)) => true,
             // Mutable containers are invariant. An unknown element still
             // participates in inference only while its fresh literal/builtin
             // result has not crossed an aliasing boundary.
@@ -1478,6 +1476,7 @@ pub struct TypeChecker {
     env: TypeEnv,
     current_function_return_type: Option<Type>,
     in_loop: bool,
+    block_depth: usize,
     current_type_name: Option<String>, // For resolving Self type in struct/class methods
     /// Current generic type parameters with their bounds (e.g., T -> [Eq, Hash])
     current_type_params: HashMap<String, Vec<String>>,
@@ -1516,6 +1515,7 @@ impl TypeChecker {
             current_function_return_type: None,
             current_type_name: None,
             in_loop: false,
+            block_depth: 0,
             current_type_params: HashMap::new(),
             generic_instantiations: HashSet::new(),
             sema: SemanticTables::new(),
@@ -2309,7 +2309,6 @@ impl TypeChecker {
             (Type::Any, _) | (_, Type::Any) => true,
             (Type::Unknown, _) | (_, Type::Unknown) => true,
             (Type::TypeParam(a), Type::TypeParam(b)) => a == b,
-            (_, Type::TypeParam(_)) => true,
             // Arrays and channels are mutable containers.  Treat their
             // element types invariantly at assignment/call boundaries so a
             // `[Dog]` or `Channel<Dog>` cannot be aliased as an
@@ -4669,13 +4668,23 @@ impl TypeChecker {
             }
 
             StatementKind::FnDecl {
-                name: _,
+                name,
                 type_params,
                 params,
                 return_type,
                 body,
                 ..
             } => {
+                if self.block_depth > 0 {
+                    self.env.error(
+                        &stmt.span,
+                        format!(
+                            "Nested function '{}' cannot be declared inside a block; use a closure instead",
+                            name
+                        ),
+                    );
+                    return;
+                }
                 // Function signature already registered in register_function_signature pass
                 // Here we just check the function body
 
@@ -4757,7 +4766,7 @@ impl TypeChecker {
                 let return_type = value
                     .as_ref()
                     .map(|e| self.check_expression(e))
-                    .unwrap_or(Type::Any);
+                    .unwrap_or(Type::Void);
 
                 if let Some(expected) = self.current_function_return_type.clone() {
                     let compatible = value.as_ref().is_some_and(|expression| {
@@ -4924,6 +4933,17 @@ impl TypeChecker {
                 // Import handling would go here
             }
 
+            StatementKind::ImplDecl { type_name, .. } => {
+                if self.block_depth > 0 {
+                    self.env.error(
+                        &stmt.span,
+                        format!(
+                            "Impl block for '{}' is only allowed at top level",
+                            type_name
+                        ),
+                    );
+                }
+            }
             // Type declarations are handled in collect_type_def
             StatementKind::ClassDecl { .. }
             | StatementKind::StructDecl { .. }
@@ -4931,15 +4951,16 @@ impl TypeChecker {
             | StatementKind::InterfaceDecl { .. }
             | StatementKind::TypeAlias { .. }
             | StatementKind::Use { .. }
-            | StatementKind::TraitDecl { .. }
-            | StatementKind::ImplDecl { .. } => {}
+            | StatementKind::TraitDecl { .. } => {}
         }
     }
 
     fn check_block(&mut self, block: &Block) {
+        self.block_depth += 1;
         for stmt in &block.statements {
             self.check_statement(stmt);
         }
+        self.block_depth -= 1;
     }
 
     /// Record [`FieldResolution`](crate::sema::FieldResolution) entries for
@@ -5456,189 +5477,7 @@ impl TypeChecker {
             ExpressionKind::Binary { left, op, right } => {
                 let left_type = self.check_expression(left);
                 let right_type = self.check_expression(right);
-
-                match op {
-                    BinaryOp::Add
-                    | BinaryOp::Sub
-                    | BinaryOp::Mul
-                    | BinaryOp::Div
-                    | BinaryOp::Mod
-                    | BinaryOp::Pow => {
-                        // String concatenation is always allowed (toString works on any type)
-                        if *op == BinaryOp::Add && left_type == Type::String {
-                            Type::String
-                        // Untyped (Any) operand: permissive — the tagged dynamic VM
-                        // dispatches at runtime. Concatenate if the other side is a
-                        // String, otherwise the result is Any.
-                        } else if left_type == Type::Any || right_type == Type::Any {
-                            if *op == BinaryOp::Add && right_type == Type::String {
-                                Type::String
-                            } else {
-                                Type::Any
-                            }
-                        // Bound-aware: a `Numeric`-bounded type parameter may use
-                        // arithmetic. The result keeps the generic type so that
-                        // `fn add<T: Numeric>(a: T, b: T) -> T { return a + b }`
-                        // checks against its declared return type.
-                        } else if self.type_param_satisfies_any_bound(&left_type, &["Numeric"])
-                            && (right_type == left_type
-                                || self.type_param_satisfies_any_bound(&right_type, &["Numeric"])
-                                || right_type.is_numeric())
-                        {
-                            left_type
-                        } else if self.type_param_satisfies_any_bound(&right_type, &["Numeric"])
-                            && left_type.is_numeric()
-                        {
-                            right_type
-                        // Reject unconstrained (or non-Numeric) type parameters for arithmetic
-                        } else if self.is_unsatisfied_type_param(&left_type, &["Numeric"])
-                            || self.is_unsatisfied_type_param(&right_type, &["Numeric"])
-                        {
-                            self.env.error(
-                                &expr.span,
-                                format!(
-                                    "Cannot use {:?} on unconstrained generic type. Add a numeric constraint or use concrete types.",
-                                    op
-                                ),
-                            );
-                            Type::Unknown
-                        } else if left_type.is_numeric() && right_type.is_numeric() {
-                            if left_type == Type::Float || right_type == Type::Float {
-                                Type::Float
-                            } else {
-                                Type::Int
-                            }
-                        } else {
-                            self.env.error(
-                                &expr.span,
-                                format!(
-                                    "Invalid operand types for {:?}: {:?} and {:?}",
-                                    op, left_type, right_type
-                                ),
-                            );
-                            Type::Unknown
-                        }
-                    }
-                    BinaryOp::Eq | BinaryOp::Ne => {
-                        if !self.equality_compatible(&left_type, &right_type) {
-                            self.env.error(
-                                &expr.span,
-                                format!(
-                                    "Cannot compare values of type '{}' and '{}' for equality",
-                                    left_type.display_name(),
-                                    right_type.display_name()
-                                ),
-                            );
-                        }
-                        Type::Bool
-                    }
-                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                        // Bound-aware: a `Comparable` (or `Ord`) bounded type
-                        // parameter may use ordering comparisons.
-                        let ordering_bounds = ["Comparable", "Ord"];
-                        let left_ordered =
-                            self.type_param_satisfies_any_bound(&left_type, &ordering_bounds);
-                        let right_ordered =
-                            self.type_param_satisfies_any_bound(&right_type, &ordering_bounds);
-
-                        if left_type == Type::Any || right_type == Type::Any {
-                            // Untyped (Any) operand: permissive dynamic comparison.
-                        } else if left_ordered || right_ordered {
-                            // Permitted: at least one operand is an ordering-bounded
-                            // type parameter. The other must be compatible (the same
-                            // type parameter or numeric).
-                        } else if self.is_unsatisfied_type_param(&left_type, &ordering_bounds)
-                            || self.is_unsatisfied_type_param(&right_type, &ordering_bounds)
-                        {
-                            self.env.error(
-                                &expr.span,
-                                format!(
-                                    "Cannot use {:?} on unconstrained generic type. Add a Comparable constraint.",
-                                    op
-                                ),
-                            );
-                        } else if !left_type.is_numeric() || !right_type.is_numeric() {
-                            self.env.error(
-                                &expr.span,
-                                format!(
-                                    "Comparison requires numeric types, got {:?} and {:?}",
-                                    left_type, right_type
-                                ),
-                            );
-                        }
-                        Type::Bool
-                    }
-                    BinaryOp::And | BinaryOp::Or => {
-                        // Untyped (Any) operands are permitted (dynamic dispatch).
-                        let left_ok = left_type == Type::Bool || left_type == Type::Any;
-                        let right_ok = right_type == Type::Bool || right_type == Type::Any;
-                        if !left_ok || !right_ok {
-                            self.env.record_error(CheckerError::RequiresBoolOperand {
-                                arity: crate::errors::OperandArity::Multiple,
-                                span: expr.span.clone(),
-                            });
-                        }
-                        Type::Bool
-                    }
-                    BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor
-                    | BinaryOp::Shl
-                    | BinaryOp::Shr
-                    | BinaryOp::UShr => {
-                        // Bound-aware: a `Numeric`-bounded type parameter may use
-                        // bitwise operators.
-                        let bitwise_bounds = ["Numeric"];
-                        let left_ok =
-                            self.type_param_satisfies_any_bound(&left_type, &bitwise_bounds);
-                        let right_ok =
-                            self.type_param_satisfies_any_bound(&right_type, &bitwise_bounds);
-
-                        if left_type == Type::Any || right_type == Type::Any {
-                            // Untyped (Any) operand: permissive — dynamic dispatch.
-                        } else if left_ok || right_ok {
-                            // Permitted: at least one operand is a Numeric-bounded
-                            // type parameter.
-                        } else if self.is_unsatisfied_type_param(&left_type, &bitwise_bounds)
-                            || self.is_unsatisfied_type_param(&right_type, &bitwise_bounds)
-                        {
-                            self.env.error(
-                                &expr.span,
-                                "Cannot use bitwise operators on unconstrained generic types"
-                                    .to_string(),
-                            );
-                        } else if !left_type.is_integer() || !right_type.is_integer() {
-                            self.env.record_error(CheckerError::RequiresIntegerOperand {
-                                arity: crate::errors::OperandArity::Multiple,
-                                span: expr.span.clone(),
-                            });
-                        }
-                        Type::Int
-                    }
-                    BinaryOp::NullCoalesce => {
-                        // `T? ?? fallback` yields `T`, not merely the fallback's
-                        // concrete subtype. This matters when `T` is an
-                        // interface: the present and fallback branches must
-                        // agree on the interface representation.
-                        let result = match &left_type {
-                            Type::Optional(inner) => (**inner).clone(),
-                            Type::Null => right_type.clone(),
-                            Type::Any => Type::Any,
-                            other => other.clone(),
-                        };
-                        if !self.types_compatible(&right_type, &result) {
-                            self.env.error(
-                                &expr.span,
-                                format!(
-                                    "Null-coalescing fallback has type '{}', expected '{}'",
-                                    right_type.display_name(),
-                                    result.display_name()
-                                ),
-                            );
-                        }
-                        result
-                    }
-                }
+                self.check_binary_op(&left_type, *op, &right_type, &expr.span)
             }
 
             ExpressionKind::Unary { op, operand } => {
@@ -6126,21 +5965,59 @@ impl TypeChecker {
                 resolved_type
             }
 
-            ExpressionKind::OptionalAccess { object, field: _ } => {
+            ExpressionKind::OptionalAccess { object, field } => {
                 let obj_type = self.check_expression(object);
 
-                // Optional access always returns Optional type
-                // If object is null, it returns null (which is compatible with Optional)
                 match obj_type {
-                    Type::Null => Type::Null, // Accessing null?.field returns null
-                    Type::Optional(inner) => Type::Optional(inner),
-                    Type::Struct(_) | Type::Class(_) | Type::Any | Type::Unknown => {
-                        // Regular object, wrap result in Optional
-                        Type::Optional(Box::new(Type::Any))
+                    Type::Null => Type::Null,
+                    Type::Any => Type::Optional(Box::new(Type::Any)),
+                    Type::Unknown => Type::Unknown,
+                    Type::Optional(inner) => {
+                        let field_type =
+                            self.resolve_field_access(&inner, object, field, &expr.span);
+                        self.sema.field_resolution.insert(
+                            expr.id,
+                            crate::sema::FieldResolution {
+                                owner_type: *inner,
+                                field_name: field.clone(),
+                                is_method: matches!(&field_type, Type::Function { .. }),
+                                resolved_type: field_type.clone(),
+                            },
+                        );
+                        match field_type {
+                            Type::Unknown => Type::Unknown,
+                            Type::Optional(_) => field_type,
+                            other => Type::Optional(Box::new(other)),
+                        }
                     }
-                    _ => {
-                        // For other types, still allow but return Optional<Any>
-                        Type::Optional(Box::new(Type::Any))
+                    Type::Struct(_) | Type::Class(_) => {
+                        let field_type =
+                            self.resolve_field_access(&obj_type, object, field, &expr.span);
+                        self.sema.field_resolution.insert(
+                            expr.id,
+                            crate::sema::FieldResolution {
+                                owner_type: obj_type,
+                                field_name: field.clone(),
+                                is_method: matches!(&field_type, Type::Function { .. }),
+                                resolved_type: field_type.clone(),
+                            },
+                        );
+                        match field_type {
+                            Type::Unknown => Type::Unknown,
+                            Type::Optional(_) => field_type,
+                            other => Type::Optional(Box::new(other)),
+                        }
+                    }
+                    other => {
+                        self.env.error(
+                            &expr.span,
+                            format!(
+                                "Cannot use optional access '?.{}' on non-optional type '{}'",
+                                field,
+                                other.display_name()
+                            ),
+                        );
+                        Type::Unknown
                     }
                 }
             }
@@ -6469,23 +6346,8 @@ impl TypeChecker {
                 let unresolved_channel_rebinding =
                     self.is_unresolved_channel_rebinding(&target_type, &value_type, value);
 
-                let indexed_storage = match &target.kind {
-                    ExpressionKind::Index { object, .. } => {
-                        match self.sema.expr_types.get(&object.id) {
-                            Some(Type::Tuple(_)) => {
-                                self.env.error(
-                                    &target.span,
-                                    "Cannot assign to tuple index; tuples are immutable"
-                                        .to_string(),
-                                );
-                                false
-                            }
-                            Some(Type::Array(_) | Type::Map(_, _)) => true,
-                            _ => false,
-                        }
-                    }
-                    _ => false,
-                };
+                let (indexed_storage, mutable_target) =
+                    self.check_assign_target(target, &expr.span);
 
                 let compatible = if unresolved_channel_rebinding {
                     true
@@ -6508,20 +6370,6 @@ impl TypeChecker {
                     });
                 }
 
-                // Check if target is mutable
-                let mut mutable_target = true;
-                if let ExpressionKind::Identifier(name) = &target.kind {
-                    if let Some(symbol) = self.env.lookup(name) {
-                        if !symbol.mutable {
-                            mutable_target = false;
-                            self.env.error(
-                                &expr.span,
-                                format!("Cannot assign to immutable variable: {}", name),
-                            );
-                        }
-                    }
-                }
-
                 if compatible && mutable_target && unresolved_channel_rebinding {
                     self.rebind_unresolved_channel_alias(target, value);
                 }
@@ -6531,34 +6379,12 @@ impl TypeChecker {
 
             ExpressionKind::CompoundAssign { target, op, value } => {
                 let target_type = self.check_expression(target);
-                let _value_type = self.check_expression(value);
+                let value_type = self.check_expression(value);
 
-                let indexed_storage = if let ExpressionKind::Index { object, .. } = &target.kind {
-                    match self.sema.expr_types.get(&object.id) {
-                        Some(Type::Tuple(_)) => {
-                            self.env.error(
-                                &target.span,
-                                "Cannot assign to tuple index; tuples are immutable".to_string(),
-                            );
-                            false
-                        }
-                        Some(Type::Array(_) | Type::Map(_, _)) => true,
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
+                let (indexed_storage, _mutable_target) =
+                    self.check_assign_target(target, &expr.span);
 
-                // Similar to binary op checking
-                let result_type = self.check_expression(&Expression {
-                    id: crate::ids::NodeId::new(0), // Synthetic expression, no real ID
-                    kind: ExpressionKind::Binary {
-                        left: target.clone(),
-                        op: *op,
-                        right: value.clone(),
-                    },
-                    span: expr.span.clone(),
-                });
+                let result_type = self.check_binary_op(&target_type, *op, &value_type, &expr.span);
 
                 let compatible = if indexed_storage {
                     self.storage_value_compatible(&result_type, &target_type)
@@ -6916,6 +6742,236 @@ impl TypeChecker {
                 missing,
                 span: span.clone(),
             });
+        }
+    }
+
+    /// Validate an assignment target for both `=` and compound assignments (`+=`, etc.).
+    /// Returns `(indexed_storage, mutable_target)`.
+    fn check_assign_target(&mut self, target: &Expression, assign_span: &Span) -> (bool, bool) {
+        let indexed_storage = match &target.kind {
+            ExpressionKind::Index { object, .. } => match self.sema.expr_types.get(&object.id) {
+                Some(Type::Tuple(_)) => {
+                    self.env.error(
+                        &target.span,
+                        "Cannot assign to tuple index; tuples are immutable".to_string(),
+                    );
+                    false
+                }
+                Some(Type::Array(_) | Type::Map(_, _)) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+
+        let mut mutable_target = true;
+        if let ExpressionKind::Identifier(name) = &target.kind {
+            if let Some(symbol) = self.env.lookup(name) {
+                if !symbol.mutable {
+                    mutable_target = false;
+                    self.env.error(
+                        assign_span,
+                        format!("Cannot assign to immutable variable: {}", name),
+                    );
+                }
+            }
+        }
+
+        (indexed_storage, mutable_target)
+    }
+
+    /// Type-check a binary operator given already-checked operand types.
+    fn check_binary_op(
+        &mut self,
+        left_type: &Type,
+        op: BinaryOp,
+        right_type: &Type,
+        span: &Span,
+    ) -> Type {
+        match op {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Pow => {
+                // String concatenation is always allowed (toString works on any type)
+                if op == BinaryOp::Add && *left_type == Type::String {
+                    Type::String
+                // Untyped (Any) operand: permissive — the tagged dynamic VM
+                // dispatches at runtime. Concatenate if the other side is a
+                // String, otherwise the result is Any.
+                } else if *left_type == Type::Any || *right_type == Type::Any {
+                    if op == BinaryOp::Add && *right_type == Type::String {
+                        Type::String
+                    } else {
+                        Type::Any
+                    }
+                // Bound-aware: a `Numeric`-bounded type parameter may use
+                // arithmetic. The result keeps the generic type so that
+                // `fn add<T: Numeric>(a: T, b: T) -> T { return a + b }`
+                // checks against its declared return type.
+                } else if self.type_param_satisfies_any_bound(left_type, &["Numeric"])
+                    && (right_type == left_type
+                        || self.type_param_satisfies_any_bound(right_type, &["Numeric"])
+                        || right_type.is_numeric())
+                {
+                    left_type.clone()
+                } else if self.type_param_satisfies_any_bound(right_type, &["Numeric"])
+                    && left_type.is_numeric()
+                {
+                    right_type.clone()
+                // Reject unconstrained (or non-Numeric) type parameters for arithmetic
+                } else if self.is_unsatisfied_type_param(left_type, &["Numeric"])
+                    || self.is_unsatisfied_type_param(right_type, &["Numeric"])
+                {
+                    self.env.error(
+                        span,
+                        format!(
+                            "Cannot use {:?} on unconstrained generic type. Add a numeric constraint or use concrete types.",
+                            op
+                        ),
+                    );
+                    Type::Unknown
+                } else if left_type.is_numeric() && right_type.is_numeric() {
+                    if *left_type == Type::Float || *right_type == Type::Float {
+                        Type::Float
+                    } else {
+                        Type::Int
+                    }
+                } else {
+                    self.env.error(
+                        span,
+                        format!(
+                            "Invalid operand types for {:?}: {:?} and {:?}",
+                            op, left_type, right_type
+                        ),
+                    );
+                    Type::Unknown
+                }
+            }
+            BinaryOp::Eq | BinaryOp::Ne => {
+                if !self.equality_compatible(left_type, right_type) {
+                    self.env.error(
+                        span,
+                        format!(
+                            "Cannot compare values of type '{}' and '{}' for equality",
+                            left_type.display_name(),
+                            right_type.display_name()
+                        ),
+                    );
+                }
+                Type::Bool
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                // Bound-aware: a `Comparable` (or `Ord`) bounded type
+                // parameter may use ordering comparisons.
+                let ordering_bounds = ["Comparable", "Ord"];
+                let left_ordered = self.type_param_satisfies_any_bound(left_type, &ordering_bounds);
+                let right_ordered =
+                    self.type_param_satisfies_any_bound(right_type, &ordering_bounds);
+
+                if *left_type == Type::Any || *right_type == Type::Any {
+                    // Untyped (Any) operand: permissive dynamic comparison.
+                } else if left_ordered || right_ordered {
+                    // Permitted: at least one operand is an ordering-bounded
+                    // type parameter. The other must be compatible (the same
+                    // type parameter or numeric).
+                } else if self.is_unsatisfied_type_param(left_type, &ordering_bounds)
+                    || self.is_unsatisfied_type_param(right_type, &ordering_bounds)
+                {
+                    self.env.error(
+                        span,
+                        format!(
+                            "Cannot use {:?} on unconstrained generic type. Add a Comparable constraint.",
+                            op
+                        ),
+                    );
+                } else if !left_type.is_numeric() || !right_type.is_numeric() {
+                    self.env.error(
+                        span,
+                        format!(
+                            "Comparison requires numeric types, got {:?} and {:?}",
+                            left_type, right_type
+                        ),
+                    );
+                }
+                Type::Bool
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                // Untyped (Any) operands are permitted (dynamic dispatch).
+                let left_ok = *left_type == Type::Bool || *left_type == Type::Any;
+                let right_ok = *right_type == Type::Bool || *right_type == Type::Any;
+                if !left_ok || !right_ok {
+                    self.env.record_error(CheckerError::RequiresBoolOperand {
+                        arity: crate::errors::OperandArity::Multiple,
+                        span: span.clone(),
+                    });
+                }
+                Type::Bool
+            }
+            BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::UShr => {
+                // Bound-aware: a `Numeric`-bounded type parameter may use
+                // bitwise operators.
+                let bitwise_bounds = ["Numeric"];
+                let left_ok = self.type_param_satisfies_any_bound(left_type, &bitwise_bounds);
+                let right_ok = self.type_param_satisfies_any_bound(right_type, &bitwise_bounds);
+
+                if *left_type == Type::Any || *right_type == Type::Any {
+                    // Untyped (Any) operand: permissive — dynamic dispatch.
+                    Type::Int
+                } else if left_ok {
+                    // Preserve the Numeric-bounded type parameter so
+                    // `fn mask<T: Numeric>(a: T, b: T) -> T { return a & b }`
+                    // checks against its declared return type.
+                    left_type.clone()
+                } else if right_ok && left_type.is_integer() {
+                    right_type.clone()
+                } else if self.is_unsatisfied_type_param(left_type, &bitwise_bounds)
+                    || self.is_unsatisfied_type_param(right_type, &bitwise_bounds)
+                {
+                    self.env.error(
+                        span,
+                        "Cannot use bitwise operators on unconstrained generic types".to_string(),
+                    );
+                    Type::Int
+                } else if !left_type.is_integer() || !right_type.is_integer() {
+                    self.env.record_error(CheckerError::RequiresIntegerOperand {
+                        arity: crate::errors::OperandArity::Multiple,
+                        span: span.clone(),
+                    });
+                    Type::Int
+                } else {
+                    Type::Int
+                }
+            }
+            BinaryOp::NullCoalesce => {
+                // `T? ?? fallback` yields `T`, not merely the fallback's
+                // concrete subtype. This matters when `T` is an
+                // interface: the present and fallback branches must
+                // agree on the interface representation.
+                let result = match left_type {
+                    Type::Optional(inner) => (**inner).clone(),
+                    Type::Null => right_type.clone(),
+                    Type::Any => Type::Any,
+                    other => other.clone(),
+                };
+                if !self.types_compatible(right_type, &result) {
+                    self.env.error(
+                        span,
+                        format!(
+                            "Null-coalescing fallback has type '{}', expected '{}'",
+                            right_type.display_name(),
+                            result.display_name()
+                        ),
+                    );
+                }
+                result
+            }
         }
     }
 
@@ -10729,7 +10785,7 @@ mod tests {
             r#"
             trait Default {}
 
-            fn make_default<T>() -> T where T: Default => null
+            fn make_default<T>() -> T? where T: Default => null
             "#
         )
         .is_ok());
@@ -11962,6 +12018,148 @@ mod tests {
                 .any(|e| e.message().contains("Missing value for parameter 'a'")),
             "expected missing-parameter error, got: {:?}",
             errors
+        );
+    }
+
+    #[test]
+    fn test_nested_fn_inside_block_is_rejected() {
+        let errors = collect_errors(
+            r#"
+            fn outer() {
+                fn inner() -> int { return 1 }
+            }
+            "#,
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message().contains("Nested function 'inner'")),
+            "expected nested function error, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_nested_impl_inside_block_is_rejected() {
+        let errors = collect_errors(
+            r#"
+            struct S { x: int }
+            fn outer() {
+                impl S {
+                    fn get(self) -> int { return self.x }
+                }
+            }
+            "#,
+        );
+        assert!(
+            errors.iter().any(|e| e
+                .message()
+                .contains("Impl block for 'S' is only allowed at top level")),
+            "expected nested impl error, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_bare_return_rejected_in_non_void_function() {
+        let err = check_source("fn f() -> int { return }");
+        assert!(err.is_err(), "bare return in -> int function must fail");
+
+        assert!(
+            check_source("fn f() { return }").is_ok(),
+            "bare return in untyped void function should succeed"
+        );
+        assert!(
+            check_source("fn f() -> void { return }").is_ok(),
+            "bare return in -> void function should succeed"
+        );
+    }
+
+    #[test]
+    fn test_compound_assignment_enforces_immutability_and_preserves_sema() {
+        let let_errors = collect_errors("let x = 1\nx += 2");
+        assert!(
+            let_errors.iter().any(|e| e
+                .message()
+                .contains("Cannot assign to immutable variable: x")),
+            "expected immutable variable error for let +=, got: {:?}",
+            let_errors
+        );
+
+        let const_errors = collect_errors("const C = 1\nC += 2");
+        assert!(
+            const_errors.iter().any(|e| e
+                .message()
+                .contains("Cannot assign to immutable variable: C")),
+            "expected immutable variable error for const +=, got: {:?}",
+            const_errors
+        );
+
+        let checker = check_source_and_get_checker("var x = 1\nx += 2").unwrap();
+        assert!(
+            !checker.sema.expr_types.contains_key(&NodeId::new(0)),
+            "compound assignment must not clobber sema.expr_types[NodeId(0)]"
+        );
+    }
+
+    #[test]
+    fn test_optional_access_resolves_field_type_and_rejects_invalid_access() {
+        // Positive: Person?.name has type string?
+        assert!(
+            check_source(
+                r#"
+                struct Person { name: string, age: int }
+                fn f(p: Person?) -> string? { return p?.name }
+                "#
+            )
+            .is_ok(),
+            "Person?.name should have type string?"
+        );
+
+        // Negative: assigning Person?.name (string?) to int? must fail
+        assert!(
+            check_source(
+                r#"
+                struct Person { name: string, age: int }
+                fn f(p: Person?) -> int? { return p?.name }
+                "#
+            )
+            .is_err(),
+            "Person?.name must not be compatible with int?"
+        );
+
+        // Negative: missing field on Person?
+        assert!(
+            check_source(
+                r#"
+                struct Person { name: string }
+                fn f(p: Person?) { let x = p?.missing }
+                "#
+            )
+            .is_err(),
+            "missing field via ?. must fail"
+        );
+
+        // Negative: ?. on non-optional primitive
+        assert!(
+            check_source("let x = 42\nlet y = x?.foo").is_err(),
+            "?. on int must fail"
+        );
+    }
+
+    #[test]
+    fn test_generic_type_param_cannot_be_satisfied_by_concrete_type() {
+        assert!(
+            check_source(r#"fn bad<T>() -> T { return "str" }"#).is_err(),
+            "returning string for unconstrained T must fail"
+        );
+        assert!(
+            check_source(r#"fn bad2<T>(x: T) -> T { return 42 }"#).is_err(),
+            "returning int for unconstrained T must fail"
+        );
+        assert!(
+            check_source(r#"fn id<T>(x: T) -> T { return x }"#).is_ok(),
+            "returning T for T should succeed"
         );
     }
 }
