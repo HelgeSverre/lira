@@ -262,15 +262,23 @@ fn one_error(message: String, line: Option<u32>, column: Option<u32>) -> Vec<Com
     }]
 }
 
-/// Create a VM, run it with the given breakpoints, and classify the outcome:
-/// completion, a breakpoint pause, a runtime error (with recovered location),
-/// or a VM-construction failure. Shared by the `run` and `step` endpoints.
-fn run_with_breakpoints(bytecode: &[u8], breakpoints: Vec<u32>, start: Instant) -> RunResponse {
+/// Create a sandboxed VM, run it with the given breakpoints and cancellation
+/// flag, and classify the outcome: completion, a breakpoint pause, a runtime
+/// error (with recovered location), or a VM-construction failure. Shared by
+/// the `run` and `step` endpoints.
+fn run_with_breakpoints(
+    bytecode: &[u8],
+    breakpoints: Vec<u32>,
+    pause_flag: liravm::PauseFlag,
+    start: Instant,
+) -> RunResponse {
     let mut vm = match liravm::create_vm(bytecode) {
         Ok(vm) => vm,
         Err(e) => return RunResponse::failed(vec![], one_error(e, None, None), start),
     };
     vm.set_capture_output(true);
+    vm.set_sandbox_policy(liravm::SandboxPolicy::sandboxed());
+    vm.set_pause_flag(pause_flag);
     vm.set_breakpoints(breakpoints);
 
     match vm.run() {
@@ -312,6 +320,8 @@ pub async fn run(Json(req): Json<RunRequest>) -> impl IntoResponse {
     let source = req.source;
     let breakpoints = req.breakpoints;
     let timeout = Duration::from_secs(EXECUTION_TIMEOUT_SECS);
+    let pause_flag = liravm::PauseFlag::new();
+    let task_pause_flag = pause_flag.clone();
 
     match tokio::time::timeout(
         timeout,
@@ -322,7 +332,11 @@ pub async fn run(Json(req): Json<RunRequest>) -> impl IntoResponse {
             };
 
             if breakpoints.is_empty() {
-                match liravm::run_with_capture_structured(&bytecode) {
+                match liravm::run_with_capture_structured_sandboxed(
+                    &bytecode,
+                    liravm::SandboxPolicy::sandboxed(),
+                    Some(task_pause_flag),
+                ) {
                     Ok((exit_code, output)) => RunResponse::finished(output, exit_code, start),
                     Err((output, err)) => RunResponse::failed(
                         output,
@@ -331,7 +345,7 @@ pub async fn run(Json(req): Json<RunRequest>) -> impl IntoResponse {
                     ),
                 }
             } else {
-                run_with_breakpoints(&bytecode, breakpoints, start)
+                run_with_breakpoints(&bytecode, breakpoints, task_pause_flag, start)
             }
         }),
     )
@@ -342,13 +356,16 @@ pub async fn run(Json(req): Json<RunRequest>) -> impl IntoResponse {
             "Internal execution error (panic)".to_string(),
             start,
         )),
-        Err(_) => Json(run_error_response(
-            format!(
-                "Execution timed out after {} seconds",
-                EXECUTION_TIMEOUT_SECS
-            ),
-            start,
-        )),
+        Err(_) => {
+            pause_flag.request();
+            Json(run_error_response(
+                format!(
+                    "Execution timed out after {} seconds",
+                    EXECUTION_TIMEOUT_SECS
+                ),
+                start,
+            ))
+        }
     }
 }
 
@@ -489,6 +506,8 @@ pub async fn step(Json(req): Json<StepRequest>) -> impl IntoResponse {
     let step_type = req.step_type;
     let breakpoints = req.breakpoints;
     let timeout = Duration::from_secs(EXECUTION_TIMEOUT_SECS);
+    let pause_flag = liravm::PauseFlag::new();
+    let task_pause_flag = pause_flag.clone();
 
     match tokio::time::timeout(
         timeout,
@@ -504,7 +523,7 @@ pub async fn step(Json(req): Json<StepRequest>) -> impl IntoResponse {
             let effective_breakpoints =
                 effective_step_breakpoints(current_line, &step_type, &breakpoints);
 
-            run_with_breakpoints(&bytecode, effective_breakpoints, start)
+            run_with_breakpoints(&bytecode, effective_breakpoints, task_pause_flag, start)
         }),
     )
     .await
@@ -514,13 +533,16 @@ pub async fn step(Json(req): Json<StepRequest>) -> impl IntoResponse {
             "Internal step execution error (panic)".to_string(),
             start,
         )),
-        Err(_) => Json(run_error_response(
-            format!(
-                "Step execution timed out after {} seconds",
-                EXECUTION_TIMEOUT_SECS
-            ),
-            start,
-        )),
+        Err(_) => {
+            pause_flag.request();
+            Json(run_error_response(
+                format!(
+                    "Step execution timed out after {} seconds",
+                    EXECUTION_TIMEOUT_SECS
+                ),
+                start,
+            ))
+        }
     }
 }
 
@@ -922,6 +944,66 @@ mod tests {
         assert_eq!(
             effective_step_breakpoints(10, &StepType::Into, &[5, 12, 20]),
             vec![11, 12, 13, 20]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_handler_enforces_sandbox_for_fs_http_and_env() {
+        for (source, expected) in [
+            ("println(file_exists(\"/tmp\"))", "filesystem"),
+            ("println(http_get(\"http://127.0.0.1/\"))", "network"),
+            ("println(env_get(\"PATH\"))", "environment"),
+        ] {
+            let req = Json(RunRequest {
+                source: source.to_string(),
+                breakpoints: vec![],
+            });
+            let v = body_json(run(req).await).await;
+            assert_eq!(
+                v["success"], false,
+                "expected sandbox rejection for {source}: {v:?}"
+            );
+            let msg = v["errors"][0]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("sandbox") && msg.contains(expected),
+                "expected sandbox {expected} error for {source}, got: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_flag_cancels_blocking_infinite_loop_thread() {
+        let (_, bytecode) = compile_source("while true {}").expect("compile infinite loop");
+        let pause_flag = liravm::PauseFlag::new();
+        let task_flag = pause_flag.clone();
+
+        let mut handle = tokio::task::spawn_blocking(move || {
+            liravm::run_with_capture_structured_sandboxed(
+                &bytecode,
+                liravm::SandboxPolicy::sandboxed(),
+                Some(task_flag),
+            )
+        });
+
+        let timed_out = tokio::time::timeout(Duration::from_millis(50), &mut handle)
+            .await
+            .is_err();
+        assert!(
+            timed_out,
+            "infinite loop must still be running before cancel"
+        );
+
+        pause_flag.request();
+
+        let join_res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("blocking thread must terminate promptly after pause_flag.request()")
+            .expect("blocking thread must not panic");
+        let (_, err) = join_res.expect_err("cancelled VM must return error");
+        assert!(
+            err.message.contains("interrupted"),
+            "expected interrupted error, got: {}",
+            err.message
         );
     }
 }

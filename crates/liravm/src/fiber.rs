@@ -473,6 +473,16 @@ impl Scheduler {
         }
     }
 
+    /// Reset the time slice counter to the default quantum without rescheduling.
+    pub fn reset_time_slice(&mut self) {
+        self.time_slice = self.default_time_slice;
+    }
+
+    /// Returns true if at least one other fiber is waiting in the ready queue.
+    pub fn has_ready(&self) -> bool {
+        !self.ready_queue.is_empty()
+    }
+
     /// Schedule the next fiber to run
     pub fn schedule(&mut self) -> Option<FiberId> {
         // Reset time slice

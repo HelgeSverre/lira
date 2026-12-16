@@ -478,6 +478,46 @@ fn bounded_regex_replace(
     Some(output)
 }
 
+/// Capability policy controlling host resource access in the VM runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxPolicy {
+    /// Allow host filesystem syscalls (`file_*`, `getcwd`, `chdir`, `mkdir`,
+    /// `listdir`, `remove`, `rename`, `copy`, etc.).
+    pub allow_fs: bool,
+    /// Allow outbound TCP/DNS/HTTP syscalls (`tcp_*`, `dns_lookup`, `http_*`).
+    pub allow_net: bool,
+    /// Allow reading host environment variables, process args, and host paths
+    /// (`env_get`, `env_has`, `env_all`, `env_keys`, `env_args`, `env_exe`,
+    /// `env_temp_dir`, `env_home_dir`).
+    pub allow_env: bool,
+}
+
+impl SandboxPolicy {
+    /// Unrestricted policy allowing filesystem, network, and environment access.
+    pub const fn unrestricted() -> Self {
+        Self {
+            allow_fs: true,
+            allow_net: true,
+            allow_env: true,
+        }
+    }
+
+    /// Fully sandboxed policy denying filesystem, network, and host environment access.
+    pub const fn sandboxed() -> Self {
+        Self {
+            allow_fs: false,
+            allow_net: false,
+            allow_env: false,
+        }
+    }
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self::unrestricted()
+    }
+}
+
 /// Runtime context for built-in function calls
 pub struct Runtime {
     /// Standard output buffer
@@ -493,6 +533,8 @@ pub struct Runtime {
     next_socket_id: i64,
     /// Per-VM environment overrides (`Some(v)` = set, `None` = removed).
     env_overrides: HashMap<String, Option<String>>,
+    /// Sandbox capability policy restricting host FS, network, and env access.
+    sandbox: SandboxPolicy,
 }
 
 impl Runtime {
@@ -504,7 +546,24 @@ impl Runtime {
             tcp_sockets: HashMap::new(),
             next_socket_id: 100, // Start at 100 to distinguish from file handles
             env_overrides: HashMap::new(),
+            sandbox: SandboxPolicy::unrestricted(),
         }
+    }
+
+    /// Get the active sandbox capability policy.
+    pub fn sandbox_policy(&self) -> SandboxPolicy {
+        self.sandbox
+    }
+
+    /// Set the sandbox capability policy for this runtime.
+    pub fn set_sandbox_policy(&mut self, policy: SandboxPolicy) {
+        self.sandbox = policy;
+    }
+
+    /// Whether `name` has an explicit per-VM override (set or removed by the
+    /// script or host caller).
+    pub(crate) fn has_env_override(&self, name: &str) -> bool {
+        self.env_overrides.contains_key(name)
     }
 
     /// Print a value to stdout
@@ -746,6 +805,9 @@ impl Runtime {
     /// Open a file and return a handle
     /// mode: 0 = read, 1 = write, 2 = append, 3 = read+write
     pub fn file_open(&mut self, path: &str, mode: i64) -> Result<FileHandle, String> {
+        if !self.sandbox.allow_fs {
+            return Err("sandbox: filesystem access is disabled".to_string());
+        }
         let file = Self::open_file_blocking(path, mode)?;
         let fd = self.next_fd;
         self.next_fd += 1;
@@ -755,6 +817,9 @@ impl Runtime {
 
     /// Read bytes from file into a string (up to max_bytes)
     pub fn file_read(&mut self, fd: FileHandle, max_bytes: i64) -> Result<String, String> {
+        if !self.sandbox.allow_fs {
+            return Err("sandbox: filesystem access is disabled".to_string());
+        }
         let file = self
             .files
             .get_mut(&fd)
@@ -771,6 +836,9 @@ impl Runtime {
 
     /// Write a string to a file, return bytes written
     pub fn file_write(&mut self, fd: FileHandle, data: &str) -> Result<i64, String> {
+        if !self.sandbox.allow_fs {
+            return Err("sandbox: filesystem access is disabled".to_string());
+        }
         let file = self
             .files
             .get_mut(&fd)
@@ -785,6 +853,9 @@ impl Runtime {
 
     /// Close a file handle
     pub fn file_close(&mut self, fd: FileHandle) -> Result<(), String> {
+        if !self.sandbox.allow_fs {
+            return Err("sandbox: filesystem access is disabled".to_string());
+        }
         self.files
             .remove(&fd)
             .ok_or_else(|| format!("Invalid file handle: {}", fd))?;
@@ -793,11 +864,17 @@ impl Runtime {
 
     /// Check if a file exists
     pub fn file_exists(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::path::Path::new(path).exists()
     }
 
     /// Get file size in bytes
     pub fn file_size(&self, path: &str) -> Result<i64, String> {
+        if !self.sandbox.allow_fs {
+            return Err("sandbox: filesystem access is disabled".to_string());
+        }
         std::fs::metadata(path)
             .map(|m| m.len() as i64)
             .map_err(|e| format!("Failed to get file size: {}", e))
@@ -805,6 +882,9 @@ impl Runtime {
 
     /// Seek in file, return new position
     pub fn file_seek(&mut self, fd: FileHandle, offset: i64, whence: i64) -> Result<i64, String> {
+        if !self.sandbox.allow_fs {
+            return Err("sandbox: filesystem access is disabled".to_string());
+        }
         let file = self
             .files
             .get_mut(&fd)
@@ -830,7 +910,8 @@ impl Runtime {
     pub fn env_get(&self, name: &str) -> Option<String> {
         match self.env_overrides.get(name) {
             Some(value) => value.clone(),
-            None => std::env::var(name).ok(),
+            None if self.sandbox.allow_env => std::env::var(name).ok(),
+            None => None,
         }
     }
 
@@ -841,6 +922,9 @@ impl Runtime {
 
     /// Get command line arguments
     pub fn env_args(&self) -> Vec<String> {
+        if !self.sandbox.allow_env {
+            return Vec::new();
+        }
         std::env::args().collect()
     }
 
@@ -865,7 +949,11 @@ impl Runtime {
 
     /// Get all environment variables as key=value pairs
     pub fn env_all(&self) -> Vec<String> {
-        let mut vars: HashMap<String, String> = std::env::vars().collect();
+        let mut vars: HashMap<String, String> = if self.sandbox.allow_env {
+            std::env::vars().collect()
+        } else {
+            HashMap::new()
+        };
         for (k, v) in &self.env_overrides {
             match v {
                 Some(val) => {
@@ -883,8 +971,11 @@ impl Runtime {
 
     /// Get all environment variable names
     pub fn env_keys(&self) -> Vec<String> {
-        let mut keys: std::collections::HashSet<String> =
-            std::env::vars().map(|(k, _)| k).collect();
+        let mut keys: std::collections::HashSet<String> = if self.sandbox.allow_env {
+            std::env::vars().map(|(k, _)| k).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         for (k, v) in &self.env_overrides {
             match v {
                 Some(_) => {
@@ -902,12 +993,16 @@ impl Runtime {
     pub fn env_has(&self, name: &str) -> bool {
         match self.env_overrides.get(name) {
             Some(value) => value.is_some(),
-            None => std::env::var(name).is_ok(),
+            None if self.sandbox.allow_env => std::env::var(name).is_ok(),
+            None => false,
         }
     }
 
     /// Get executable path
     pub fn env_exe(&self) -> String {
+        if !self.sandbox.allow_env {
+            return String::new();
+        }
         std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default()
@@ -915,11 +1010,17 @@ impl Runtime {
 
     /// Get temp directory
     pub fn env_temp_dir(&self) -> String {
+        if !self.sandbox.allow_env {
+            return String::new();
+        }
         std::env::temp_dir().to_string_lossy().to_string()
     }
 
     /// Get home directory
     pub fn env_home_dir(&self) -> String {
+        if !self.sandbox.allow_env {
+            return String::new();
+        }
         dirs::home_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default()
@@ -1394,6 +1495,9 @@ impl Runtime {
 
     /// Connect to TCP server, returns socket id or -1 on error
     pub fn tcp_connect(&mut self, host: &str, port: i64) -> i64 {
+        if !self.sandbox.allow_net {
+            return -1;
+        }
         match Self::tcp_connect_blocking(host, port) {
             Some(stream) => {
                 let id = self.next_socket_id;
@@ -1407,6 +1511,9 @@ impl Runtime {
 
     /// Write data to socket, returns bytes written or -1
     pub fn tcp_write(&mut self, socket_id: i64, data: &str) -> i64 {
+        if !self.sandbox.allow_net {
+            return -1;
+        }
         match self.tcp_sockets.get_mut(&socket_id) {
             Some(stream) => Self::tcp_write_blocking(stream, data),
             None => -1,
@@ -1415,6 +1522,9 @@ impl Runtime {
 
     /// Read data from socket (up to max_bytes)
     pub fn tcp_read(&mut self, socket_id: i64, max_bytes: i64) -> String {
+        if !self.sandbox.allow_net {
+            return String::new();
+        }
         match self.tcp_sockets.get_mut(&socket_id) {
             Some(stream) => Self::tcp_read_blocking(stream, max_bytes),
             None => String::new(),
@@ -1423,6 +1533,9 @@ impl Runtime {
 
     /// Read a line from socket
     pub fn tcp_read_line(&mut self, socket_id: i64) -> String {
+        if !self.sandbox.allow_net {
+            return String::new();
+        }
         if let Some(stream) = self.tcp_sockets.get_mut(&socket_id) {
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
@@ -1437,11 +1550,17 @@ impl Runtime {
 
     /// Close socket
     pub fn tcp_close(&mut self, socket_id: i64) -> bool {
+        if !self.sandbox.allow_net {
+            return false;
+        }
         self.tcp_sockets.remove(&socket_id).is_some()
     }
 
     /// DNS lookup - resolve hostname to IP
     pub fn dns_lookup(&self, hostname: &str) -> String {
+        if !self.sandbox.allow_net {
+            return String::new();
+        }
         Self::dns_lookup_blocking(hostname)
     }
 
@@ -1461,6 +1580,9 @@ impl Runtime {
 
     /// Get current working directory
     pub fn os_getcwd(&self) -> String {
+        if !self.sandbox.allow_fs {
+            return String::new();
+        }
         std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default()
@@ -1468,36 +1590,57 @@ impl Runtime {
 
     /// Change current directory
     pub fn os_chdir(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::env::set_current_dir(path).is_ok()
     }
 
     /// Create directory
     pub fn os_mkdir(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::fs::create_dir(path).is_ok()
     }
 
     /// Create directory and parents
     pub fn os_mkdir_all(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::fs::create_dir_all(path).is_ok()
     }
 
     /// Remove empty directory
     pub fn os_rmdir(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::fs::remove_dir(path).is_ok()
     }
 
     /// Remove file
     pub fn os_remove(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::fs::remove_file(path).is_ok()
     }
 
     /// Remove directory and all contents
     pub fn os_remove_all(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::fs::remove_dir_all(path).is_ok()
     }
 
     /// List directory contents
     pub fn os_listdir(&self, path: &str) -> Vec<String> {
+        if !self.sandbox.allow_fs {
+            return Vec::new();
+        }
         std::fs::read_dir(path)
             .map(|entries| {
                 entries
@@ -1510,21 +1653,33 @@ impl Runtime {
 
     /// Check if path is a directory
     pub fn os_is_dir(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::path::Path::new(path).is_dir()
     }
 
     /// Check if path is a file
     pub fn os_is_file(&self, path: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::path::Path::new(path).is_file()
     }
 
     /// Rename/move file or directory
     pub fn os_rename(&self, from: &str, to: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::fs::rename(from, to).is_ok()
     }
 
     /// Copy file
     pub fn os_copy(&self, from: &str, to: &str) -> bool {
+        if !self.sandbox.allow_fs {
+            return false;
+        }
         std::fs::copy(from, to).is_ok()
     }
 
@@ -1702,6 +1857,9 @@ impl Runtime {
 
     /// HTTP GET request. Returns (status_code, headers, body) or error.
     pub fn http_get(&self, url: &str) -> Result<(i64, String, String), String> {
+        if !self.sandbox.allow_net {
+            return Err("sandbox: network access is disabled".to_string());
+        }
         Self::http_get_blocking(url)
     }
 
@@ -1727,6 +1885,9 @@ impl Runtime {
         body: &str,
         content_type: &str,
     ) -> Result<(i64, String, String), String> {
+        if !self.sandbox.allow_net {
+            return Err("sandbox: network access is disabled".to_string());
+        }
         Self::http_post_blocking(url, body, content_type)
     }
 
@@ -1757,6 +1918,9 @@ impl Runtime {
         headers_str: &str,
         body: &str,
     ) -> Result<(i64, String), String> {
+        if !self.sandbox.allow_net {
+            return Err("sandbox: network access is disabled".to_string());
+        }
         Self::http_request_blocking(method, url, headers_str, body)
     }
 

@@ -7,6 +7,7 @@
 use crate::bytecode::{load, Program};
 use crate::debug::{DebugSnapshot, PauseFlag, StepOutcome};
 use crate::fiber::FiberEvent;
+use crate::runtime::SandboxPolicy;
 use crate::vm::VM;
 use crate::vm_snapshot::SchedulerSnapshot;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -87,6 +88,8 @@ pub struct DebugSession {
     /// (the stepping path does not drive fibers), and the final scheduler state
     /// is exposed via [`DebugSession::scheduler_snapshot`].
     fiber_mode: RwLock<bool>,
+    /// Sandbox capability policy applied to every VM built by this session.
+    sandbox_policy: RwLock<SandboxPolicy>,
 }
 
 impl DebugSession {
@@ -101,21 +104,38 @@ impl DebugSession {
             pause_flag: PauseFlag::new(),
             output: RwLock::new(Vec::new()),
             fiber_mode: RwLock::new(false),
+            sandbox_policy: RwLock::new(SandboxPolicy::unrestricted()),
         }
     }
 
     /// Build a configured VM instance wired with this session's pause flag,
-    /// fiber event channel, fiber mode, and breakpoints.
+    /// fiber event channel, fiber mode, sandbox policy, and breakpoints.
     fn build_vm(&self, program: Program) -> VM {
         let mut vm = VM::new(program);
         vm.prepare();
         vm.set_capture_output(true);
         vm.set_fiber_mode(*read_or_recover(&self.fiber_mode));
+        vm.set_sandbox_policy(*read_or_recover(&self.sandbox_policy));
         vm.set_pause_flag(self.pause_flag.clone());
         vm.enable_fiber_events();
         let breakpoints = read_or_recover(&self.breakpoints).clone();
         vm.set_breakpoints(breakpoints);
         vm
+    }
+
+    /// Set the sandbox capability policy for this session (also applied
+    /// immediately to any already-loaded VM).
+    pub fn set_sandbox_policy(&self, policy: SandboxPolicy) {
+        *write_or_recover(&self.sandbox_policy) = policy;
+
+        if let Some(ref mut vm) = *lock_or_recover(&self.vm) {
+            vm.set_sandbox_policy(policy);
+        }
+    }
+
+    /// Get the active sandbox capability policy for this session.
+    pub fn sandbox_policy(&self) -> SandboxPolicy {
+        *read_or_recover(&self.sandbox_policy)
     }
 
     /// Enable or disable fiber (concurrent) mode for subsequently loaded/started

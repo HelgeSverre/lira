@@ -8,7 +8,7 @@ use std::panic::AssertUnwindSafe;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use liravm::DebugSession;
+use liravm::{DebugSession, SandboxPolicy};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::protocol::{ClientMessage, ServerMessage};
@@ -147,6 +147,13 @@ impl Drop for VmThreadHandle {
     }
 }
 
+/// Create a sandboxed `DebugSession` for playground WebSocket execution.
+fn new_sandboxed_session() -> DebugSession {
+    let session = DebugSession::new();
+    session.set_sandbox_policy(SandboxPolicy::sandboxed());
+    session
+}
+
 /// Main loop for the VM thread
 fn vm_thread_main(mut command_rx: mpsc::Receiver<VmCommand>) {
     // Create a single-threaded tokio runtime for channel operations
@@ -156,7 +163,7 @@ fn vm_thread_main(mut command_rx: mpsc::Receiver<VmCommand>) {
         .expect("Failed to create tokio runtime in VM thread");
 
     // Create the debug session (owns the non-Send VM)
-    let mut session = DebugSession::new();
+    let mut session = new_sandboxed_session();
 
     rt.block_on(async {
         // Process commands until shutdown or channel close
@@ -184,7 +191,7 @@ fn vm_thread_main(mut command_rx: mpsc::Receiver<VmCommand>) {
                             tracing::error!("VM panic: {}", panic_msg);
 
                             // Reset session after panic
-                            session = DebugSession::new();
+                            session = new_sandboxed_session();
 
                             VmResponse {
                                 messages: vec![ServerMessage::RuntimeError {
@@ -250,5 +257,28 @@ mod tests {
 
         // Let the dummy thread exit cleanly so it isn't leaked.
         let _ = release_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn vm_thread_session_enforces_sandbox() {
+        let mut handle = VmThreadHandle::spawn();
+        let resp = handle
+            .send_command(ClientMessage::Run {
+                source: "println(file_exists(\"/tmp\"))".to_string(),
+                fiber_mode: false,
+            })
+            .await
+            .expect("run completes with sandbox error");
+        assert!(
+            resp.messages.iter().any(|m| matches!(
+                m,
+                ServerMessage::RuntimeError { message, .. }
+                    if message.contains("sandbox") && message.contains("filesystem")
+            )),
+            "expected sandbox RuntimeError, got: {:?}",
+            resp.messages
+        );
+
+        handle.shutdown().await;
     }
 }

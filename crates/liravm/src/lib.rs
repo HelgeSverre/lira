@@ -25,6 +25,7 @@ pub use debug::{
 };
 pub use debug_session::{DebugEvent, DebugSession, SessionState};
 pub use fiber::{FiberEvent, FiberState};
+pub use runtime::SandboxPolicy;
 pub use value::{ChannelId, FiberId, Value};
 pub use vm::{RuntimeError, StepResult, VM};
 pub use vm_snapshot::{
@@ -82,6 +83,17 @@ pub fn run_with_capture(bytecode: &[u8]) -> Result<(i32, Vec<String>), String> {
 pub fn run_with_capture_structured(
     bytecode: &[u8],
 ) -> Result<(i32, Vec<String>), (Vec<String>, RuntimeError)> {
+    run_with_capture_structured_sandboxed(bytecode, SandboxPolicy::unrestricted(), None)
+}
+
+/// Run bytecode with an explicit [`SandboxPolicy`] and optional external
+/// [`PauseFlag`] for cancellation, capturing output and returning a structured
+/// [`RuntimeError`] on failure.
+pub fn run_with_capture_structured_sandboxed(
+    bytecode: &[u8],
+    policy: SandboxPolicy,
+    pause_flag: Option<PauseFlag>,
+) -> Result<(i32, Vec<String>), (Vec<String>, RuntimeError)> {
     let program = bytecode::load(bytecode).map_err(|message| {
         (
             vec![],
@@ -97,6 +109,10 @@ pub fn run_with_capture_structured(
     let mut vm = vm::VM::new(program);
     vm.set_fiber_mode(true);
     vm.set_capture_output(true);
+    vm.set_sandbox_policy(policy);
+    if let Some(flag) = pause_flag {
+        vm.set_pause_flag(flag);
+    }
 
     match vm.run_inner() {
         Ok(exit_code) => Ok((exit_code, vm.get_output().to_vec())),
