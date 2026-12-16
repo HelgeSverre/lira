@@ -7,15 +7,19 @@
 //! JSON entry points can be enabled independently while the native runtime
 //! ABI is still settling.
 
+use crate::abi::{
+    invalid_abi_abort, lira_rt_any_array_at, lira_rt_any_box_array, lira_rt_any_box_bool,
+    lira_rt_any_box_float, lira_rt_any_box_int, lira_rt_any_box_map, lira_rt_any_box_string,
+    lira_rt_any_null, lira_rt_any_object_at, lira_rt_array_get, lira_rt_array_len,
+    lira_rt_array_new, lira_rt_array_push, lira_rt_map_keys, lira_rt_map_len, lira_rt_map_new,
+    lira_rt_map_set, new_str, panic_runtime_abort, read_str,
+};
 pub use crate::{LiraAny, LiraArray, LiraStr};
 use serde_json::{Map, Number, Value};
 use std::collections::HashSet;
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::slice;
-use std::str;
 
-const LIRA_KIND_STRING: u32 = 1;
 const LIRA_KIND_ANY: u32 = 7;
 const LIRA_ANY_NULL: i64 = 0;
 const LIRA_ANY_BOOL: i64 = 1;
@@ -37,71 +41,12 @@ const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JSON_NODES: usize = 1_000_000;
 const MAX_JSON_DEPTH: usize = 128;
 const MAX_JSON_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ABI_BYTES: i64 = isize::MAX as i64 - 24;
 const JSON_SIZE_LIMIT_ERROR: &str = "input exceeds JSON size limit";
 const JSON_RESOURCE_LIMIT_ERROR: &str = "input exceeds JSON resource limit";
 
-extern "C" {
-    fn lira_rt_panic(message: *const c_char);
-    fn lira_rt_str_new(bytes: *const c_char, len: i64) -> *mut LiraStr;
-    fn lira_rt_array_new(capacity: i64) -> *mut LiraArray;
-    fn lira_rt_array_push(array: *mut LiraArray, value: i64);
-    fn lira_rt_array_len(array: *const LiraArray) -> i64;
-    fn lira_rt_array_get(array: *const LiraArray, index: i64) -> i64;
-    fn lira_rt_map_new() -> *mut c_void;
-    fn lira_rt_map_set(map: *mut c_void, key: *mut LiraStr, value: i64);
-    fn lira_rt_map_len(map: *mut c_void) -> i64;
-    fn lira_rt_map_keys(map: *mut c_void) -> *mut LiraArray;
-
-    fn lira_rt_any_null() -> *mut LiraAny;
-    fn lira_rt_any_box_bool(value: i8) -> *mut LiraAny;
-    fn lira_rt_any_box_int(value: i64) -> *mut LiraAny;
-    fn lira_rt_any_box_float(value: f64) -> *mut LiraAny;
-    fn lira_rt_any_box_string(value: *mut LiraStr) -> *mut LiraAny;
-    fn lira_rt_any_box_array(value: *mut LiraArray) -> *mut LiraAny;
-    fn lira_rt_any_box_map(value: *mut c_void) -> *mut LiraAny;
-    fn lira_rt_any_array_at(value: *const LiraAny, index: i64) -> *mut LiraAny;
-    fn lira_rt_any_object_at(value: *const LiraAny, key: *const LiraStr) -> *mut LiraAny;
-}
-
-/// Borrow an ABI string after validating its header, length, and UTF-8.
-///
-/// # Safety
-///
-/// The pointer must refer to a live native `LiraStr` allocation.  Generated
-/// code satisfies that contract; this check additionally rejects malformed
-/// headers and lengths before constructing the Rust slice.
-unsafe fn read_str<'a>(value: *const LiraStr) -> Option<&'a str> {
-    if value.is_null() || !(value as usize).is_multiple_of(std::mem::align_of::<LiraStr>()) {
-        return None;
-    }
-    let string = &*value;
-    if string.hdr.kind != LIRA_KIND_STRING
-        || !(0..=MAX_ABI_BYTES).contains(&string.len)
-        || (string.len as usize) > isize::MAX as usize
-    {
-        return None;
-    }
-    let bytes = slice::from_raw_parts(string.data.as_ptr(), string.len as usize);
-    str::from_utf8(bytes).ok()
-}
-
-unsafe fn new_str(value: &str) -> *mut LiraStr {
-    lira_rt_str_new(value.as_ptr().cast::<c_char>(), value.len() as i64)
-}
-
-unsafe fn panic_runtime(message: &str) -> ! {
-    let mut message = message.as_bytes().to_vec();
-    message.push(0);
-    lira_rt_panic(message.as_ptr().cast::<c_char>());
-    // The bundled C runtime exits.  Keep this boundary non-returning even if
-    // a test double unexpectedly returns from lira_rt_panic.
-    std::process::abort()
-}
-
 fn invalid_abi() -> ! {
     // This is an ABI violation, not a JSON parse failure.
-    unsafe { panic_runtime("invalid Lira JSON string") }
+    invalid_abi_abort(c"invalid Lira JSON string")
 }
 
 #[derive(Debug)]
@@ -501,7 +446,7 @@ pub extern "C" fn lira_rt_json_parse(value: *const LiraStr) -> *mut LiraAny {
         }
     })) {
         Ok(value) => value,
-        Err(_) => unsafe { panic_runtime("json runtime panic") },
+        Err(_) => unsafe { panic_runtime_abort(c"json runtime panic") },
     }
 }
 
@@ -510,7 +455,7 @@ pub extern "C" fn lira_rt_json_parse(value: *const LiraStr) -> *mut LiraAny {
 pub extern "C" fn lira_rt_json_stringify(value: *const LiraAny) -> *mut LiraStr {
     match catch_unwind(AssertUnwindSafe(|| unsafe { stringify(value, false) })) {
         Ok(value) => value,
-        Err(_) => unsafe { panic_runtime("json runtime panic") },
+        Err(_) => unsafe { panic_runtime_abort(c"json runtime panic") },
     }
 }
 
@@ -519,7 +464,7 @@ pub extern "C" fn lira_rt_json_stringify(value: *const LiraAny) -> *mut LiraStr 
 pub extern "C" fn lira_rt_json_stringify_pretty(value: *const LiraAny) -> *mut LiraStr {
     match catch_unwind(AssertUnwindSafe(|| unsafe { stringify(value, true) })) {
         Ok(value) => value,
-        Err(_) => unsafe { panic_runtime("json runtime panic") },
+        Err(_) => unsafe { panic_runtime_abort(c"json runtime panic") },
     }
 }
 

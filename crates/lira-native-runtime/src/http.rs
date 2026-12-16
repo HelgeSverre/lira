@@ -8,35 +8,19 @@
 //! called from a fiber. Worker results remain opaque Rust-owned data until the
 //! scheduler-thread completion callback materialises the public Lira array.
 
+use crate::abi::{
+    invalid_abi_abort, lira_io_cancelled, lira_io_test_fail_result_alloc, lira_rt_array_new,
+    lira_rt_array_push, lira_rt_io_submit_current, lira_rt_io_wake, new_str, panic_runtime_abort,
+    read_str,
+};
 pub use crate::{LiraArray, LiraStr};
 use std::ffi::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::slice;
-use std::str;
 use std::time::Duration;
 
-const LIRA_KIND_STRING: u32 = 1;
-const MAX_ABI_BYTES: i64 = isize::MAX as i64 - 24;
 const MAX_RESPONSE_BODY_BYTES: u64 = 10 * 1024 * 1024;
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-extern "C" {
-    fn lira_rt_str_new(bytes: *const c_char, len: i64) -> *mut LiraStr;
-    fn lira_rt_array_new(cap: i64) -> *mut LiraArray;
-    fn lira_rt_array_push(array: *mut LiraArray, value: i64);
-    fn lira_rt_panic(message: *const c_char);
-    fn lira_rt_io_submit_current(
-        work: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
-        arg: *mut c_void,
-        destroy_arg: unsafe extern "C" fn(*mut c_void),
-        complete: unsafe extern "C" fn(*mut c_void, u64, *mut c_void, i32, *mut c_void),
-        destroy_result: unsafe extern "C" fn(*mut c_void),
-    ) -> i8;
-    fn lira_rt_io_wake(owner: *mut c_void, generation: u64, status: i32) -> i8;
-    fn lira_io_cancelled() -> i32;
-    fn lira_io_test_fail_result_alloc(name: *const c_char) -> i32;
-}
 
 #[derive(Clone, Copy)]
 enum RequestKind {
@@ -60,55 +44,21 @@ struct OwnedHttpResult {
     result: Result<(i64, String), String>,
 }
 
-/// Borrow a UTF-8 Lira string for the duration of one native call.
-///
-/// # Safety
-///
-/// The pointer must identify a live, correctly laid-out Lira string whose
-/// trailing allocation contains `len` bytes.  This is guaranteed for values
-/// produced by the generated runtime; malformed values are rejected before
-/// slicing.
-unsafe fn read_str<'a>(value: *const LiraStr) -> Option<&'a str> {
-    if value.is_null() || !(value as usize).is_multiple_of(std::mem::align_of::<LiraStr>()) {
-        return None;
-    }
-    let value_ref = &*value;
-    if value_ref.hdr.kind != LIRA_KIND_STRING || !(0..=MAX_ABI_BYTES).contains(&value_ref.len) {
-        return None;
-    }
-    let bytes = slice::from_raw_parts(value_ref.data.as_ptr(), value_ref.len as usize);
-    str::from_utf8(bytes).ok()
-}
-
-unsafe fn new_string(value: &str) -> *mut LiraStr {
-    lira_rt_str_new(value.as_ptr().cast::<c_char>(), value.len() as i64)
-}
-
 unsafe fn new_result(status: i64, body: &str) -> *mut LiraArray {
     let result = lira_rt_array_new(2);
     lira_rt_array_push(result, status);
-    lira_rt_array_push(result, new_string(body).cast::<()>() as usize as i64);
+    lira_rt_array_push(result, new_str(body).cast::<()>() as usize as i64);
     result
 }
 
-unsafe fn panic_runtime(message: &str) -> ! {
-    let mut message_bytes = Vec::with_capacity(message.len() + 1);
-    message_bytes.extend_from_slice(message.as_bytes());
-    message_bytes.push(0);
-    lira_rt_panic(message_bytes.as_ptr().cast::<c_char>());
-    // The bundled C implementation terminates.  Aborting here also prevents
-    // an embedding test implementation from allowing unwinding across FFI.
-    std::process::abort()
-}
-
 fn invalid_abi() -> ! {
-    unsafe { panic_runtime("invalid Lira string") }
+    invalid_abi_abort(c"invalid Lira string")
 }
 
 fn ffi_call(operation: impl FnOnce() -> *mut LiraArray) -> *mut LiraArray {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(value) => value,
-        Err(_) => unsafe { panic_runtime("HTTP runtime panic") },
+        Err(_) => unsafe { panic_runtime_abort(c"HTTP runtime panic") },
     }
 }
 
@@ -284,7 +234,7 @@ unsafe extern "C" fn http_complete(
         lira_rt_io_wake(owner, generation, 0);
     }));
     if completed.is_err() {
-        panic_runtime("HTTP runtime panic");
+        panic_runtime_abort(c"HTTP runtime panic");
     }
 }
 
@@ -312,7 +262,7 @@ fn async_request(mut request: OwnedHttpRequest) -> *mut LiraArray {
         }
         _ => {
             unsafe { drop(Box::from_raw(raw)) };
-            unsafe { panic_runtime("I/O worker pool is unavailable or full") }
+            unsafe { panic_runtime_abort(c"I/O worker pool is unavailable or full") }
         }
     }
 }

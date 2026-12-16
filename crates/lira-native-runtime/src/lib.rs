@@ -9,20 +9,16 @@
 
 include!(concat!(env!("OUT_DIR"), "/archive_marker.rs"));
 
+mod abi;
 mod http;
 mod json;
 
 pub use http::{lira_rt_http_get, lira_rt_http_post, lira_rt_http_request};
 pub use json::{lira_rt_json_parse, lira_rt_json_stringify, lira_rt_json_stringify_pretty};
 
+use abi::{invalid_abi, lira_rt_array_new, lira_rt_array_push, new_str, panic_runtime, read_str};
 use regex::{Captures, Regex, RegexBuilder};
-use std::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::slice;
-use std::str;
-
-const LIRA_KIND_STRING: u32 = 1;
-const MAX_ABI_BYTES: i64 = isize::MAX as i64 - 24;
 
 // Regex operations are bounded so a program cannot turn one builtin call into
 // an unaccounted allocation storm. These values are part of the native ABI's
@@ -67,70 +63,18 @@ pub struct LiraAny {
     pub payload: u64,
 }
 
-extern "C" {
-    fn lira_rt_str_new(bytes: *const c_char, len: i64) -> *mut LiraStr;
-    fn lira_rt_array_new(cap: i64) -> *mut LiraArray;
-    fn lira_rt_array_push(array: *mut LiraArray, value: i64);
-    fn lira_rt_panic(message: *const c_char);
-}
-
-/// Borrow a string supplied by the native ABI.
-///
-/// # Safety
-///
-/// `value` must point to a live `LiraStr` allocation whose flexible tail has
-/// at least `len` bytes. The generated runtime owns those allocations and
-/// keeps them live for the duration of each call.
-unsafe fn read_str<'a>(value: *const LiraStr) -> Option<&'a str> {
-    if value.is_null() {
-        return None;
-    }
-    if !(value as usize).is_multiple_of(std::mem::align_of::<LiraStr>()) {
-        return None;
-    }
-    // A malformed length must be rejected before pointer arithmetic. The
-    // native ABI promises a live allocation containing this many bytes; this
-    // check prevents integer overflow and impossible slices at the boundary.
-    let kind = (*value).hdr.kind;
-    let len = (*value).len;
-    if !(0..=MAX_ABI_BYTES).contains(&len) || kind != LIRA_KIND_STRING {
-        return None;
-    }
-    let bytes = slice::from_raw_parts((*value).data.as_ptr(), len as usize);
-    str::from_utf8(bytes).ok()
-}
-
-unsafe fn call_str_new(value: &str) -> *mut LiraStr {
-    // `str` is UTF-8 and remains borrowed until the helper returns.
-    lira_rt_str_new(value.as_ptr().cast::<c_char>(), value.len() as i64)
-}
-
 unsafe fn call_array_new(capacity: usize) -> *mut LiraArray {
     lira_rt_array_new(capacity.min(i64::MAX as usize) as i64)
 }
 
 unsafe fn push_str(array: *mut LiraArray, value: &str) {
-    let string = call_str_new(value);
+    let string = new_str(value);
     lira_rt_array_push(array, string.cast::<()>() as usize as i64);
-}
-
-unsafe fn panic_runtime(message: &str) {
-    // `lira_rt_panic` takes a conventional NUL-terminated C string (unlike
-    // `lira_rt_str_new`, which takes an explicit length).
-    let mut nul_terminated = Vec::with_capacity(message.len() + 1);
-    nul_terminated.extend_from_slice(message.as_bytes());
-    nul_terminated.push(0);
-    lira_rt_panic(nul_terminated.as_ptr().cast::<c_char>());
-}
-
-fn invalid_abi() {
-    // Invalid pointers are an ABI violation, not a user-level regex error.
-    unsafe { panic_runtime("invalid Lira string") }
 }
 
 fn fallback_str(value: Option<&str>) -> *mut LiraStr {
     // The fallback is itself within the export's catch_unwind closure.
-    unsafe { call_str_new(value.unwrap_or_default()) }
+    unsafe { new_str(value.unwrap_or_default()) }
 }
 
 fn fallback_array(values: &[&str]) -> *mut LiraArray {
@@ -147,7 +91,7 @@ fn with_bool(operation: impl FnOnce() -> bool) -> i8 {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(value) => value as i8,
         Err(_) => {
-            unsafe { panic_runtime("regex runtime panic") };
+            unsafe { panic_runtime(c"regex runtime panic") };
             0
         }
     }
@@ -157,7 +101,7 @@ fn with_str(operation: impl FnOnce() -> *mut LiraStr) -> *mut LiraStr {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(value) => value,
         Err(_) => {
-            unsafe { panic_runtime("regex runtime panic") };
+            unsafe { panic_runtime(c"regex runtime panic") };
             fallback_str(None)
         }
     }
@@ -167,7 +111,7 @@ fn with_array(operation: impl FnOnce() -> *mut LiraArray) -> *mut LiraArray {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(value) => value,
         Err(_) => {
-            unsafe { panic_runtime("regex runtime panic") };
+            unsafe { panic_runtime(c"regex runtime panic") };
             fallback_array(&[])
         }
     }
@@ -381,12 +325,12 @@ pub extern "C" fn lira_rt_regex_replace(
         match (read_str(pattern), read_str(text), read_str(replacement)) {
             (Some(pattern), Some(text), Some(replacement)) => {
                 if !valid_input(pattern, text) || replacement.len() > MAX_REGEX_INPUT_BYTES {
-                    call_str_new(text)
+                    new_str(text)
                 } else {
                     let result = build_regex(pattern)
                         .and_then(|regex| bounded_replace(&regex, text, replacement, false))
                         .unwrap_or_else(|| text.to_owned());
-                    call_str_new(&result)
+                    new_str(&result)
                 }
             }
             _ => {
@@ -408,12 +352,12 @@ pub extern "C" fn lira_rt_regex_replace_all(
         match (read_str(pattern), read_str(text), read_str(replacement)) {
             (Some(pattern), Some(text), Some(replacement)) => {
                 if !valid_input(pattern, text) || replacement.len() > MAX_REGEX_INPUT_BYTES {
-                    call_str_new(text)
+                    new_str(text)
                 } else {
                     let result = build_regex(pattern)
                         .and_then(|regex| bounded_replace(&regex, text, replacement, true))
                         .unwrap_or_else(|| text.to_owned());
-                    call_str_new(&result)
+                    new_str(&result)
                 }
             }
             _ => {

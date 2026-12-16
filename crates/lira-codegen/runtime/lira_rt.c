@@ -795,6 +795,20 @@ int64_t lira_rt_imod(int64_t a, int64_t b) {
     return a % b;
 }
 
+uint64_t lira_rt_udiv(uint64_t a, uint64_t b) {
+    if (b == 0) {
+        lira_rt_panic("division by zero");
+    }
+    return a / b;
+}
+
+uint64_t lira_rt_umod(uint64_t a, uint64_t b) {
+    if (b == 0) {
+        lira_rt_panic("modulo by zero");
+    }
+    return a % b;
+}
+
 int64_t lira_rt_ipow(int64_t base, int64_t exp) {
     if (exp < 0) {
         lira_rt_panic("Negative exponent not supported for integers");

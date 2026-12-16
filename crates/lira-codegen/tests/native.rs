@@ -4435,3 +4435,139 @@ fn the_output_binary_is_executable() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "hi\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aliased_narrow_struct_and_class_fields_round_trip() {
+    assert_lines(
+        r#"
+        type Flag = bool
+        type Tiny = int8
+        type Half = int32
+        struct PackedAlias {
+            flag: Flag
+            tiny: Tiny
+            half: Half
+            wide: int
+        }
+        class BoxedAlias {
+            flag: Flag
+            tiny: Tiny
+        }
+        let p = PackedAlias { flag: true, tiny: -7, half: 100000, wide: 42 }
+        println(p.flag)
+        println(p.tiny)
+        println(p.half)
+        println(p.wide)
+        let b = BoxedAlias { flag: false, tiny: -12 }
+        println(b.flag)
+        println(b.tiny)
+        "#,
+        &["true", "-7", "100000", "42", "false", "-12"],
+    );
+}
+
+#[test]
+fn try_operator_propagates_optional_into_any_and_result() {
+    assert_lines(
+        r#"
+        fn maybe(flag: bool) -> int? {
+            if flag {
+                return 7
+            }
+            return null
+        }
+
+        fn try_opt_as_any(flag: bool) -> any {
+            let v = maybe(flag)?
+            return v + 1
+        }
+
+        fn fallible(flag: bool) -> Result<int, string> {
+            if flag {
+                return Result::Ok(10)
+            }
+            return Result::Err("boom")
+        }
+
+        fn try_res(flag: bool) -> Result<int, string> {
+            let v = fallible(flag)?
+            return Result::Ok(v * 2)
+        }
+
+        let none_val = try_opt_as_any(false)
+        println(none_val == null)
+        println(try_opt_as_any(true))
+
+        match try_res(false) {
+            Result::Ok(n) => println(n),
+            Result::Err(msg) => println(msg),
+        }
+        match try_res(true) {
+            Result::Ok(n) => println(n),
+            Result::Err(msg) => println(msg),
+        }
+        "#,
+        &["true", "8", "boom", "20"],
+    );
+}
+
+#[test]
+fn unsigned_64bit_shifts_div_mod_and_narrowing_casts_work() {
+    assert_lines(
+        r#"
+        let umax: uint64 = (-1) as uint64
+        let half: uint64 = umax >> 1
+        println(half)
+        let two: uint64 = 2 as uint64
+        println(umax / two)
+        println(umax % two)
+
+        let ufloat: float = umax as float
+        println(ufloat > 0.0)
+        let big: uint64 = 10000000000000000000.0 as uint64
+        println(big > half)
+
+        println(300 as uint8)
+        println(200 as int8)
+        println((-1) as uint8)
+        println(70000 as uint16)
+        println(40000 as int16)
+        println((-1) as uint32)
+        "#,
+        &[
+            "9223372036854775807",
+            "9223372036854775807",
+            "1",
+            "true",
+            "true",
+            "44",
+            "-56",
+            "255",
+            "4464",
+            "-25536",
+            "4294967295",
+        ],
+    );
+}
+
+#[test]
+fn generic_channel_substitution_and_normalized_composite_types_run() {
+    assert_lines(
+        r#"
+        enum Color { Red, Blue }
+        type Paint = Color
+        fn send_and_recv<T>(ch: Channel<T>, value: T) -> T {
+            send(ch, value)
+            return recv(ch)
+        }
+        let ch: Channel<int> = chan(1)
+        println(send_and_recv(ch, 99))
+        let pair: (Paint, int) = (Color::Blue, 5)
+        match pair[0] {
+            Color::Red => println("red"),
+            Color::Blue => println("blue"),
+        }
+        "#,
+        &["99", "blue"],
+    );
+}

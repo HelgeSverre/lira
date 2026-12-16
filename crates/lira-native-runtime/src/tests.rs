@@ -1,4 +1,5 @@
 use super::*;
+use crate::abi::LIRA_KIND_STRING;
 use std::ffi::c_char;
 use std::ptr;
 
@@ -254,5 +255,62 @@ fn regex_replacement_output_limit_preserves_input() {
             replacement,
         ));
         assert_eq!(output, input_text);
+    }
+}
+
+#[test]
+fn abi_read_str_validates_alignment_kind_length_and_utf8() {
+    unsafe {
+        assert_eq!(abi::read_str(std::ptr::null()), None);
+
+        let valid = test_string("hello");
+        assert_eq!(abi::read_str(valid), Some("hello"));
+
+        let misaligned = (valid as usize + 1) as *const LiraStr;
+        assert_eq!(abi::read_str(misaligned), None);
+
+        let wrong_kind = LiraStr {
+            hdr: LiraHeader {
+                kind: LIRA_KIND_STRING + 1,
+                flags: 0,
+                rc: 1,
+            },
+            len: 0,
+            data: [0],
+        };
+        assert_eq!(abi::read_str(&wrong_kind), None);
+
+        let negative_len = LiraStr {
+            hdr: LiraHeader {
+                kind: LIRA_KIND_STRING,
+                flags: 0,
+                rc: 1,
+            },
+            len: -1,
+            data: [0],
+        };
+        assert_eq!(abi::read_str(&negative_len), None);
+
+        let overlong = LiraStr {
+            hdr: LiraHeader {
+                kind: LIRA_KIND_STRING,
+                flags: 0,
+                rc: 1,
+            },
+            len: abi::MAX_ABI_BYTES + 1,
+            data: [0],
+        };
+        assert_eq!(abi::read_str(&overlong), None);
+
+        let bad_utf8 = LiraStr {
+            hdr: LiraHeader {
+                kind: LIRA_KIND_STRING,
+                flags: 0,
+                rc: 1,
+            },
+            len: 1,
+            data: [0xff],
+        };
+        assert_eq!(abi::read_str(&bad_utf8), None);
     }
 }

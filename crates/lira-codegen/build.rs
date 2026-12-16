@@ -239,7 +239,11 @@ fn find_native_runtime_archive(
             out_dir.display()
         )
     })?;
-    let expected_archive_dir = profile_dir.join("deps");
+    let expected_archive_dir = if profile_dir.join("deps").is_dir() {
+        profile_dir.join("deps")
+    } else {
+        profile_dir.join("build").join("lira-native-runtime")
+    };
     let (prefix, suffix) = archive_pattern(target_os, target_env);
     if let Some(override_path) = std::env::var_os("LIRA_NATIVE_RUNTIME_ARCHIVE") {
         let path = PathBuf::from(override_path);
@@ -263,38 +267,58 @@ fn find_native_runtime_archive(
     ensure_same_directory(&expected_archive_dir, &archive_dir)?;
 
     println!("cargo:rerun-if-changed={}", archive_dir.display());
-    let entries = fs::read_dir(&archive_dir)
-        .map_err(|error| format!("cannot read {}: {error}", archive_dir.display()))?;
+    let mut scan_dirs = vec![archive_dir.clone()];
+    // Cargo 1.100+ stores per-unit staticlib archives under
+    // `target[/<triple>]/<profile>/build/lira-native-runtime/<hash>/out/`.
+    if archive_dir.file_name().and_then(|name| name.to_str()) == Some("lira-native-runtime") {
+        let entries = fs::read_dir(&archive_dir)
+            .map_err(|error| format!("cannot read {}: {error}", archive_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot inspect an entry in {}: {error}",
+                    archive_dir.display()
+                )
+            })?;
+            let out_subdir = entry.path().join("out");
+            if out_subdir.is_dir() {
+                println!("cargo:rerun-if-changed={}", out_subdir.display());
+                scan_dirs.push(out_subdir);
+            }
+        }
+    }
+
     let mut candidates = Vec::new();
     let mut rejected = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            format!(
-                "cannot inspect an entry in {}: {error}",
-                archive_dir.display()
-            )
-        })?;
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !name.starts_with(prefix) || !name.ends_with(suffix) {
-            continue;
-        }
-        let file_type = entry.file_type().map_err(|error| {
-            format!(
-                "cannot inspect archive candidate {}: {error}",
-                path.display()
-            )
-        })?;
-        if !file_type.is_file() {
-            rejected.push(format!("{} (not a regular file)", path.display()));
-            continue;
-        }
-        println!("cargo:rerun-if-changed={}", path.display());
-        match validate_archive(&path, suffix, &[semantic_marker]) {
-            Ok(()) => candidates.push(path),
-            Err(reason) => rejected.push(format!("{} ({reason})", path.display())),
+    for dir in &scan_dirs {
+        let entries =
+            fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!("cannot inspect an entry in {}: {error}", dir.display())
+            })?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(prefix) || !name.ends_with(suffix) {
+                continue;
+            }
+            let file_type = entry.file_type().map_err(|error| {
+                format!(
+                    "cannot inspect archive candidate {}: {error}",
+                    path.display()
+                )
+            })?;
+            if !file_type.is_file() {
+                rejected.push(format!("{} (not a regular file)", path.display()));
+                continue;
+            }
+            println!("cargo:rerun-if-changed={}", path.display());
+            match validate_archive(&path, suffix, &[semantic_marker]) {
+                Ok(()) => candidates.push(path),
+                Err(reason) => rejected.push(format!("{} ({reason})", path.display())),
+            }
         }
     }
 
@@ -343,8 +367,16 @@ fn choose_archive(
 }
 
 fn profile_dir(out_dir: &Path) -> Option<PathBuf> {
-    // Cargo's OUT_DIR is target[/<triple>]/<profile>/build/<package-hash>/out.
-    out_dir.parent()?.parent()?.parent().map(Path::to_path_buf)
+    // Cargo's OUT_DIR is either:
+    //   target[/<triple>]/<profile>/build/<package-hash>/out
+    // or (Cargo 1.94+ split build dir):
+    //   target[/<triple>]/<profile>/build/<package>/<hash>/out
+    for ancestor in out_dir.ancestors().skip(1) {
+        if ancestor.file_name().and_then(|name| name.to_str()) == Some("build") {
+            return ancestor.parent().map(Path::to_path_buf);
+        }
+    }
+    None
 }
 
 fn ensure_same_directory(expected: &Path, actual: &Path) -> Result<(), String> {

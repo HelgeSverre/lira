@@ -396,6 +396,8 @@ const RUNTIME: &[(&str, &[Ty], Option<Ty>)] = &[
     // Arithmetic that needs a trap check
     ("lira_rt_idiv", &[Ty::I64, Ty::I64], Some(Ty::I64)),
     ("lira_rt_imod", &[Ty::I64, Ty::I64], Some(Ty::I64)),
+    ("lira_rt_udiv", &[Ty::I64, Ty::I64], Some(Ty::I64)),
+    ("lira_rt_umod", &[Ty::I64, Ty::I64], Some(Ty::I64)),
     ("lira_rt_ipow", &[Ty::I64, Ty::I64], Some(Ty::I64)),
     ("lira_rt_math_fmod", &[Ty::F64, Ty::F64], Some(Ty::F64)),
     // Fibers and channels

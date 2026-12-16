@@ -758,6 +758,7 @@ impl<'a> Lowerer<'a> {
             // Every global is one 8-byte cell: a scalar, or a pointer to a heap
             // object. Zero doubles as `0`, `false` and `null`.
             description.define_zeroinit(SLOT_SIZE as usize);
+            description.set_align(8);
             let data_id = self
                 .module
                 .declare_data(&symbol, Linkage::Local, true, false)
@@ -975,6 +976,26 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Type::Array(inner) => Type::Array(Box::new(self.normalize(*inner))),
+            Type::Channel(inner) => Type::Channel(Box::new(self.normalize(*inner))),
+            Type::Map(key, value) => Type::Map(
+                Box::new(self.normalize(*key)),
+                Box::new(self.normalize(*value)),
+            ),
+            Type::Tuple(items) => {
+                Type::Tuple(items.into_iter().map(|item| self.normalize(item)).collect())
+            }
+            Type::Function {
+                params,
+                return_type,
+                required_params,
+            } => Type::Function {
+                params: params
+                    .into_iter()
+                    .map(|param| self.normalize(param))
+                    .collect(),
+                return_type: Box::new(self.normalize(*return_type)),
+                required_params,
+            },
             Type::Optional(inner) => Type::Optional(Box::new(self.normalize(*inner))),
             other => other,
         }
@@ -2835,7 +2856,13 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         }
         Ok(match (from_repr, to_repr) {
             // `1 + 2.5` and `let x: float = 1` both rely on this.
-            (Repr::Int, Repr::Float) => self.builder.ins().fcvt_from_sint(types::F64, value),
+            (Repr::Int, Repr::Float) => {
+                if is_unsigned(from) {
+                    self.builder.ins().fcvt_from_uint(types::F64, value)
+                } else {
+                    self.builder.ins().fcvt_from_sint(types::F64, value)
+                }
+            }
             (Repr::Bool, Repr::Int) => self.builder.ins().uextend(types::I64, value),
             _ => {
                 return Err(CodegenError::unsupported_at(
@@ -3943,6 +3970,18 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         }
     }
 
+    /// Truncate an `i64` register value to the target integer type's storage
+    /// width and widen it back according to the target's signedness.
+    fn narrow_and_extend_int(&mut self, value: Value, to: &Type) -> Value {
+        let narrow = match storage_size(to) {
+            1 => self.builder.ins().ireduce(types::I8, value),
+            2 => self.builder.ins().ireduce(types::I16, value),
+            4 => self.builder.ins().ireduce(types::I32, value),
+            _ => return value,
+        };
+        self.extend_to_i64(narrow, to)
+    }
+
     /// Widen a register value into the uniform 8-byte cell used by arrays,
     /// enum payloads and channels.
     fn value_to_slot(&mut self, value: Value, ty: &Type) -> CodegenResult<Value> {
@@ -4182,7 +4221,15 @@ fn common_type(left: &Type, right: &Type, op: BinaryOp, span: &Span) -> CodegenR
         let right_repr = repr_of(right)?;
         Ok(match (left_repr, right_repr) {
             (Repr::Float, _) | (_, Repr::Float) => Type::Float,
-            (Repr::Int, Repr::Int) => Type::Int,
+            (Repr::Int, Repr::Int) => {
+                if matches!(op, BinaryOp::Shl | BinaryOp::Shr | BinaryOp::UShr) || left == right {
+                    left.clone()
+                } else if is_unsigned(left) && is_unsigned(right) {
+                    Type::UInt64
+                } else {
+                    Type::Int
+                }
+            }
             (Repr::Bool, Repr::Bool) => Type::Bool,
             (Repr::Ref, Repr::Ref) if is_comparison(op) => {
                 // Comparing two references compares identity; `null` on either
@@ -4306,14 +4353,34 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
                 BinaryOp::Mul => self.builder.ins().imul(l, r),
                 // Division and modulo route through the runtime so a zero
                 // divisor reports a Lira error instead of raising SIGFPE.
-                BinaryOp::Div => self.call_rt_value("lira_rt_idiv", &[l, r])?,
-                BinaryOp::Mod => self.call_rt_value("lira_rt_imod", &[l, r])?,
+                BinaryOp::Div => {
+                    let symbol = if unsigned {
+                        "lira_rt_udiv"
+                    } else {
+                        "lira_rt_idiv"
+                    };
+                    self.call_rt_value(symbol, &[l, r])?
+                }
+                BinaryOp::Mod => {
+                    let symbol = if unsigned {
+                        "lira_rt_umod"
+                    } else {
+                        "lira_rt_imod"
+                    };
+                    self.call_rt_value(symbol, &[l, r])?
+                }
                 BinaryOp::Pow => self.call_rt_value("lira_rt_ipow", &[l, r])?,
                 BinaryOp::BitAnd => self.builder.ins().band(l, r),
                 BinaryOp::BitOr => self.builder.ins().bor(l, r),
                 BinaryOp::BitXor => self.builder.ins().bxor(l, r),
                 BinaryOp::Shl => self.builder.ins().ishl(l, r),
-                BinaryOp::Shr => self.builder.ins().sshr(l, r),
+                BinaryOp::Shr => {
+                    if unsigned {
+                        self.builder.ins().ushr(l, r)
+                    } else {
+                        self.builder.ins().sshr(l, r)
+                    }
+                }
                 BinaryOp::UShr => self.builder.ins().ushr(l, r),
                 _ => {
                     return Err(CodegenError::unsupported_at(
@@ -4630,7 +4697,8 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
             return match to {
                 Type::Bool => self.call_rt_value("lira_rt_any_cast_bool", &[value]),
                 ty if matches!(repr_of(ty)?, Repr::Int) => {
-                    self.call_rt_value("lira_rt_any_cast_int", &[value])
+                    let int_val = self.call_rt_value("lira_rt_any_cast_int", &[value])?;
+                    Ok(self.narrow_and_extend_int(int_val, to))
                 }
                 Type::Float => self.call_rt_value("lira_rt_any_cast_float", &[value]),
                 Type::String => self.call_rt_value("lira_rt_any_to_string", &[value]),
@@ -4684,20 +4752,33 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         let from_repr = repr_of(from)?;
         let to_repr = repr_of(to)?;
         Ok(match (from_repr, to_repr) {
-            // All integer widths share the i64 register ABI. The checker has
-            // already established an integer/char cast; representation
-            // equality is safe for this scalar family only.
-            (Repr::Int, Repr::Int) => value,
-            (Repr::Int, Repr::Float) => self.builder.ins().fcvt_from_sint(types::F64, value),
+            // All integer widths share the i64 register ABI; narrowing casts
+            // truncate to the destination width and sign- or zero-extend back.
+            (Repr::Int, Repr::Int) => self.narrow_and_extend_int(value, to),
+            (Repr::Int, Repr::Float) => {
+                if is_unsigned(from) {
+                    self.builder.ins().fcvt_from_uint(types::F64, value)
+                } else {
+                    self.builder.ins().fcvt_from_sint(types::F64, value)
+                }
+            }
             // Saturating rather than trapping: an out-of-range cast clamps.
-            (Repr::Float, Repr::Int) => self.builder.ins().fcvt_to_sint_sat(types::I64, value),
+            (Repr::Float, Repr::Int) => {
+                let int_val = if is_unsigned(to) {
+                    self.builder.ins().fcvt_to_uint_sat(types::I64, value)
+                } else {
+                    self.builder.ins().fcvt_to_sint_sat(types::I64, value)
+                };
+                self.narrow_and_extend_int(int_val, to)
+            }
             (Repr::Bool, Repr::Int) => self.builder.ins().uextend(types::I64, value),
             (Repr::Bool, Repr::Float) => {
                 let integer = self.builder.ins().uextend(types::I64, value);
                 self.builder.ins().fcvt_from_uint(types::F64, integer)
             }
             (Repr::Ref, Repr::Int) if matches!(from, Type::String) => {
-                self.call_rt_value("lira_rt_str_to_int", &[value])?
+                let int_val = self.call_rt_value("lira_rt_str_to_int", &[value])?;
+                self.narrow_and_extend_int(int_val, to)
             }
             _ => {
                 return Err(CodegenError::unsupported_at(
@@ -10312,6 +10393,9 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
                 let ret_ty = self.return_ty.clone();
                 if matches!(ret_ty, Type::Void) {
                     self.builder.ins().return_(&[]);
+                } else if matches!(ret_ty, Type::Any) {
+                    let null = self.call_rt_value("lira_rt_any_null", &[])?;
+                    self.builder.ins().return_(&[null]);
                 } else {
                     let null = self.zero_of(repr_of(&ret_ty)?);
                     self.builder.ins().return_(&[null]);
@@ -10336,9 +10420,19 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
                 self.builder.ins().brif(is_ok, ok_present, &[], is_err, &[]);
                 self.terminated = true;
 
-                // Hand the `Err` back to the caller untouched.
+                // Hand the `Err` back to the caller, adapting to `void` or `any`
+                // return types when the enclosing function does not return a
+                // typed `Result`.
                 self.goto(is_err);
-                self.builder.ins().return_(&[subject]);
+                let ret_ty = self.return_ty.clone();
+                if matches!(ret_ty, Type::Void) {
+                    self.builder.ins().return_(&[]);
+                } else if matches!(ret_ty, Type::Any) {
+                    let boxed = self.box_any(subject, &subject_ty, span)?;
+                    self.builder.ins().return_(&[boxed]);
+                } else {
+                    self.builder.ins().return_(&[subject]);
+                }
                 self.terminated = true;
 
                 self.goto(ok_present);

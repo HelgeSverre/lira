@@ -330,6 +330,14 @@ impl LayoutMap {
         canonical(self, ty, &mut HashSet::new()).display_name()
     }
 
+    /// Recursively resolve type aliases (and interface names) inside `ty`.
+    ///
+    /// Keeps field layouts, enum payloads, interface signatures, and generic
+    /// instantiations consistent with `Lowerer::normalize` and `store_at`.
+    pub fn resolve_type(&self, ty: Type) -> Type {
+        resolve_aliases_in_type(self, ty, &mut HashSet::new())
+    }
+
     pub fn is_aggregate(&self, name: &str) -> bool {
         self.structs.contains_key(name) || self.enums.contains_key(name)
     }
@@ -432,13 +440,13 @@ fn interface_type_of_ann(layouts: &LayoutMap, ann: &TypeExpr, interface_name: &s
             .aliases
             .get(name)
             .cloned()
-            .map(|ty| resolve_interface_alias(layouts, ty, &mut HashSet::new()))
+            .map(|ty| layouts.resolve_type(ty))
             .unwrap_or_else(|| type_of_ann(ann)),
         TypeExprKind::Path(segments) => segments
             .last()
             .and_then(|name| layouts.aliases.get(name))
             .cloned()
-            .map(|ty| resolve_interface_alias(layouts, ty, &mut HashSet::new()))
+            .map(|ty| layouts.resolve_type(ty))
             .unwrap_or_else(|| type_of_ann(ann)),
         TypeExprKind::Infer => type_of_ann(ann),
         TypeExprKind::Generic { name, args } => {
@@ -477,12 +485,12 @@ fn interface_type_of_ann(layouts: &LayoutMap, ann: &TypeExpr, interface_name: &s
     }
 }
 
-fn resolve_interface_alias(layouts: &LayoutMap, ty: Type, seen: &mut HashSet<String>) -> Type {
+fn resolve_aliases_in_type(layouts: &LayoutMap, ty: Type, seen: &mut HashSet<String>) -> Type {
     match ty {
         Type::Struct(name) | Type::Class(name) | Type::Enum(name)
             if seen.insert(name.clone()) && layouts.aliases.contains_key(&name) =>
         {
-            let resolved = resolve_interface_alias(
+            let resolved = resolve_aliases_in_type(
                 layouts,
                 layouts
                     .aliases
@@ -495,26 +503,26 @@ fn resolve_interface_alias(layouts: &LayoutMap, ty: Type, seen: &mut HashSet<Str
             resolved
         }
         Type::Struct(name) if layouts.interfaces.contains_key(&name) => Type::Interface(name),
-        Type::Array(inner) => Type::Array(Box::new(resolve_interface_alias(layouts, *inner, seen))),
+        Type::Array(inner) => Type::Array(Box::new(resolve_aliases_in_type(layouts, *inner, seen))),
         Type::Optional(inner) => {
-            Type::Optional(Box::new(resolve_interface_alias(layouts, *inner, seen)))
+            Type::Optional(Box::new(resolve_aliases_in_type(layouts, *inner, seen)))
         }
         Type::Tuple(items) => Type::Tuple(
             items
                 .into_iter()
-                .map(|item| resolve_interface_alias(layouts, item, seen))
+                .map(|item| resolve_aliases_in_type(layouts, item, seen))
                 .collect(),
         ),
         Type::Map(key, value) => Type::Map(
-            Box::new(resolve_interface_alias(layouts, *key, seen)),
-            Box::new(resolve_interface_alias(layouts, *value, seen)),
+            Box::new(resolve_aliases_in_type(layouts, *key, seen)),
+            Box::new(resolve_aliases_in_type(layouts, *value, seen)),
         ),
         Type::Channel(inner) => {
-            Type::Channel(Box::new(resolve_interface_alias(layouts, *inner, seen)))
+            Type::Channel(Box::new(resolve_aliases_in_type(layouts, *inner, seen)))
         }
         Type::Result { ok_type, err_type } => Type::Result {
-            ok_type: Box::new(resolve_interface_alias(layouts, *ok_type, seen)),
-            err_type: Box::new(resolve_interface_alias(layouts, *err_type, seen)),
+            ok_type: Box::new(resolve_aliases_in_type(layouts, *ok_type, seen)),
+            err_type: Box::new(resolve_aliases_in_type(layouts, *err_type, seen)),
         },
         Type::Function {
             params,
@@ -523,9 +531,9 @@ fn resolve_interface_alias(layouts: &LayoutMap, ty: Type, seen: &mut HashSet<Str
         } => Type::Function {
             params: params
                 .into_iter()
-                .map(|param| resolve_interface_alias(layouts, param, seen))
+                .map(|param| resolve_aliases_in_type(layouts, param, seen))
                 .collect(),
-            return_type: Box::new(resolve_interface_alias(layouts, *return_type, seen)),
+            return_type: Box::new(resolve_aliases_in_type(layouts, *return_type, seen)),
             required_params,
         },
         other => other,
@@ -599,7 +607,7 @@ fn collect_into(
             StatementKind::StructDecl { name, fields, .. } => {
                 let named: Vec<(String, Type)> = fields
                     .iter()
-                    .map(|f| (f.name.clone(), type_of_ann(&f.type_ann)))
+                    .map(|f| (f.name.clone(), map.resolve_type(type_of_ann(&f.type_ann))))
                     .collect();
                 map.structs
                     .insert(name.clone(), layout_fields(name.clone(), &named));
@@ -618,7 +626,7 @@ fn collect_into(
                     parent: parent.clone(),
                     fields: fields
                         .iter()
-                        .map(|f| (f.name.clone(), type_of_ann(&f.type_ann)))
+                        .map(|f| (f.name.clone(), map.resolve_type(type_of_ann(&f.type_ann))))
                         .collect(),
                     methods: methods
                         .iter()
@@ -651,7 +659,11 @@ fn collect_into(
                 let mut laid_out = Vec::with_capacity(variants.len());
                 let mut widest = 0usize;
                 for (tag, variant) in variants.iter().enumerate() {
-                    let field_types: Vec<Type> = variant.fields.iter().map(type_of_ann).collect();
+                    let field_types: Vec<Type> = variant
+                        .fields
+                        .iter()
+                        .map(|ann| map.resolve_type(type_of_ann(ann)))
+                        .collect();
                     widest = widest.max(field_types.len());
                     laid_out.push(VariantLayout {
                         name: variant.name.clone(),
@@ -1025,7 +1037,7 @@ impl LayoutMap {
                     err_type: Box::new(recur(err_type, self)?),
                 },
             };
-        Ok(substitute(&ty, bindings))
+        Ok(self.resolve_type(substitute(&ty, bindings)))
     }
 }
 
@@ -1034,6 +1046,7 @@ pub fn substitute(ty: &Type, bindings: &HashMap<String, Type>) -> Type {
     match ty {
         Type::TypeParam(name) => bindings.get(name).cloned().unwrap_or_else(|| ty.clone()),
         Type::Array(inner) => Type::Array(Box::new(substitute(inner, bindings))),
+        Type::Channel(inner) => Type::Channel(Box::new(substitute(inner, bindings))),
         Type::Optional(inner) => Type::Optional(Box::new(substitute(inner, bindings))),
         Type::Tuple(items) => Type::Tuple(items.iter().map(|t| substitute(t, bindings)).collect()),
         Type::Map(key, value) => Type::Map(
@@ -1491,5 +1504,48 @@ mod tests {
         assert!(sanitise_symbol("Box<[int]>")
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || character == '_'));
+    }
+
+    #[test]
+    fn struct_and_class_fields_resolve_type_aliases_for_layout_and_size() {
+        let src = "type Flag = SmallBool\n\
+                   type SmallBool = bool\n\
+                   type SmallInt = int8\n\
+                   type Half = int32\n\
+                   struct Packed { f: Flag\ns: SmallInt\nh: Half\nx: int }\n\
+                   class Boxed { f: Flag\ns: SmallInt }";
+        let map = LayoutMap::build(&program(src)).unwrap();
+
+        let packed = map.structs.get("Packed").unwrap();
+        assert_eq!(packed.field("f").unwrap().ty, Type::Bool);
+        assert_eq!(packed.field("f").unwrap().size, 1);
+        assert_eq!(packed.field("f").unwrap().offset, 16);
+        assert_eq!(packed.field("s").unwrap().ty, Type::Int8);
+        assert_eq!(packed.field("s").unwrap().size, 1);
+        assert_eq!(packed.field("s").unwrap().offset, 17);
+        assert_eq!(packed.field("h").unwrap().ty, Type::Int32);
+        assert_eq!(packed.field("h").unwrap().size, 4);
+        assert_eq!(packed.field("h").unwrap().offset, 20);
+        assert_eq!(packed.field("x").unwrap().offset, 24);
+        assert_eq!(packed.size, 32);
+
+        let boxed = map.structs.get("Boxed").unwrap();
+        assert_eq!(boxed.field("f").unwrap().ty, Type::Bool);
+        assert_eq!(boxed.field("f").unwrap().size, 1);
+        assert_eq!(boxed.field("f").unwrap().offset, 24);
+        assert_eq!(boxed.field("s").unwrap().ty, Type::Int8);
+        assert_eq!(boxed.field("s").unwrap().size, 1);
+        assert_eq!(boxed.field("s").unwrap().offset, 25);
+        assert_eq!(boxed.size, 32);
+    }
+
+    #[test]
+    fn substitute_recurses_into_channel_types() {
+        let bindings = HashMap::from([("T".to_string(), Type::Int)]);
+        let channel = Type::Channel(Box::new(Type::TypeParam("T".to_string())));
+        assert_eq!(
+            substitute(&channel, &bindings),
+            Type::Channel(Box::new(Type::Int))
+        );
     }
 }

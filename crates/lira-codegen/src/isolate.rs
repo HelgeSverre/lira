@@ -413,44 +413,100 @@ fn kill_completed_process_group(group_id: libc::pid_t) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn completed_group_has_no_descendants(group_id: libc::pid_t) -> io::Result<bool> {
+fn list_group_pids(group_id: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
     let pid_size = std::mem::size_of::<libc::pid_t>();
     let mut capacity = 32_usize;
     loop {
         let mut pids = vec![0 as libc::pid_t; capacity];
         let buffer_bytes = capacity
             .checked_mul(pid_size)
-            .ok_or_else(|| io::Error::other("completed process-group enumeration overflowed"))?;
+            .ok_or_else(|| io::Error::other("process group enumeration overflowed"))?;
         let buffer_bytes = libc::c_int::try_from(buffer_bytes)
-            .map_err(|_| io::Error::other("completed process-group enumeration is too large"))?;
+            .map_err(|_| io::Error::other("process group enumeration is too large"))?;
         let count =
             unsafe { libc::proc_listpgrppids(group_id, pids.as_mut_ptr().cast(), buffer_bytes) };
         if count < 0 {
             return Err(io::Error::last_os_error());
         }
+        // `proc_listpgrppids` divides the byte result from `proc_listpids`
+        // by `sizeof(pid_t)` and therefore returns a PID count.
         let count = count as usize;
         if count > capacity {
             return Err(io::Error::other(
-                "completed process-group enumeration exceeded its buffer",
+                "process group enumeration exceeded its buffer",
             ));
         }
         if count < capacity {
             pids.truncate(count);
-            return Ok(pids.into_iter().all(|pid| pid <= 0 || pid == group_id));
+            return Ok(pids);
         }
         capacity = capacity
             .checked_mul(2)
-            .ok_or_else(|| io::Error::other("completed process-group enumeration overflowed"))?;
+            .ok_or_else(|| io::Error::other("process group enumeration overflowed"))?;
         if capacity > 4096 {
-            return Err(io::Error::other(
-                "completed process group has too many members",
-            ));
+            return Err(io::Error::other("process group has too many members"));
         }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
 fn completed_group_has_no_descendants(group_id: libc::pid_t) -> io::Result<bool> {
+    let pids = list_group_pids(group_id)?;
+    Ok(pids.into_iter().all(|pid| pid <= 0 || pid == group_id))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_group_and_zombie(
+    pid: libc::pid_t,
+    stat: &str,
+) -> io::Result<(libc::pid_t, bool)> {
+    let Some(comm_end) = stat.rfind(')') else {
+        return Err(io::Error::other(format!(
+            "malformed /proc/{pid}/stat: missing comm terminator"
+        )));
+    };
+    let fields: Vec<&str> = stat[comm_end + 1..].split_whitespace().collect();
+    if fields.len() <= 2 {
+        return Err(io::Error::other(format!(
+            "malformed /proc/{pid}/stat: missing process group"
+        )));
+    }
+    let member_group = fields[2].parse::<libc::pid_t>().map_err(|error| {
+        io::Error::other(format!(
+            "invalid process group in /proc/{pid}/stat: {error}"
+        ))
+    })?;
+    Ok((member_group, fields[0] == "Z"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_rss_bytes(pid: libc::pid_t, status: &str) -> io::Result<u64> {
+    if let Some(rss) = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().next())
+    {
+        let resident_kib = rss
+            .parse::<u64>()
+            .map_err(|e| io::Error::other(format!("invalid VmRSS for {pid}: {e}")))?;
+        return Ok(resident_kib.saturating_mul(1024));
+    }
+    // A process that transitioned to zombie between reading `/proc/{pid}/stat`
+    // and `/proc/{pid}/status` has already released its address space and
+    // omits `VmRSS:`.
+    let is_zombie = status.lines().any(|line| {
+        line.strip_prefix("State:")
+            .and_then(|rest| rest.split_whitespace().next())
+            == Some("Z")
+    });
+    if is_zombie {
+        return Ok(0);
+    }
+    Err(io::Error::other(format!("/proc/{pid}/status has no VmRSS")))
+}
+
+#[cfg(target_os = "linux")]
+fn list_group_pids(group_id: libc::pid_t) -> io::Result<Vec<(libc::pid_t, bool)>> {
+    let mut members = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -459,36 +515,28 @@ fn completed_group_has_no_descendants(group_id: libc::pid_t) -> io::Result<bool>
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        let member_pid = match name.parse::<libc::pid_t>() {
-            Ok(pid) => pid,
-            Err(_) => continue,
+        let Ok(member_pid) = name.parse::<libc::pid_t>() else {
+            continue;
         };
         let stat = match std::fs::read_to_string(entry.path().join("stat")) {
             Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let Some(comm_end) = stat.rfind(')') else {
-            return Err(io::Error::other(format!(
-                "malformed /proc/{member_pid}/stat: missing comm terminator"
-            )));
-        };
-        let fields = stat[comm_end + 1..].split_whitespace().collect::<Vec<_>>();
-        if fields.len() <= 2 {
-            return Err(io::Error::other(format!(
-                "malformed /proc/{member_pid}/stat: missing process group"
-            )));
-        }
-        let member_group = fields[2].parse::<libc::pid_t>().map_err(|error| {
-            io::Error::other(format!(
-                "invalid process group in /proc/{member_pid}/stat: {error}"
-            ))
-        })?;
-        if member_group == group_id && member_pid != group_id && fields[0] != "Z" {
-            return Ok(false);
+        let (member_group, is_zombie) = parse_proc_stat_group_and_zombie(member_pid, &stat)?;
+        if member_group == group_id {
+            members.push((member_pid, is_zombie));
         }
     }
-    Ok(true)
+    Ok(members)
+}
+
+#[cfg(target_os = "linux")]
+fn completed_group_has_no_descendants(group_id: libc::pid_t) -> io::Result<bool> {
+    let members = list_group_pids(group_id)?;
+    Ok(members
+        .into_iter()
+        .all(|(pid, is_zombie)| pid == group_id || is_zombie))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -712,17 +760,14 @@ fn mac_group_footprint(group_id: libc::pid_t) -> Result<u64, String> {
 }
 
 #[cfg(target_os = "macos")]
+#[repr(C, align(8))]
+struct RusageInfoV2 {
+    bytes: [u8; 160],
+}
+
+#[cfg(target_os = "macos")]
 fn mac_group_footprint_once(group_id: libc::pid_t) -> io::Result<u64> {
-    #[repr(C)]
-    struct RusageInfoV2 {
-        bytes: [u8; 160],
-    }
     unsafe extern "C" {
-        fn proc_listpgrppids(
-            pgrpid: libc::pid_t,
-            buffer: *mut libc::c_void,
-            buffersize: libc::c_int,
-        ) -> libc::c_int;
         fn proc_pid_rusage(
             pid: libc::pid_t,
             flavor: libc::c_int,
@@ -730,38 +775,7 @@ fn mac_group_footprint_once(group_id: libc::pid_t) -> io::Result<u64> {
         ) -> libc::c_int;
     }
 
-    let mut capacity = 32usize;
-    let members = loop {
-        let mut pids = vec![0 as libc::pid_t; capacity];
-        let count = unsafe {
-            proc_listpgrppids(
-                group_id,
-                pids.as_mut_ptr().cast(),
-                (capacity * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-            )
-        };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // `proc_listpgrppids` divides the byte result from `proc_listpids`
-        // by `sizeof(pid_t)` and therefore returns a PID count.
-        let count = count as usize;
-        if count > capacity {
-            return Err(io::Error::other(
-                "process group enumeration exceeded its buffer",
-            ));
-        }
-        if count < capacity {
-            pids.truncate(count);
-            break pids;
-        }
-        capacity = capacity
-            .checked_mul(2)
-            .ok_or_else(|| io::Error::other("process group enumeration overflowed"))?;
-        if capacity > 4096 {
-            return Err(io::Error::other("process group has too many members"));
-        }
-    };
+    let members = list_group_pids(group_id)?;
     if members.is_empty() {
         return Err(io::Error::other(
             "process group enumeration returned no live members",
@@ -887,6 +901,40 @@ mod tests {
             &io::Error::from_raw_os_error(libc::EPERM,)
         ));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rusage_info_v2_buffer_is_eight_byte_aligned() {
+        assert!(std::mem::align_of::<RusageInfoV2>() >= 8);
+        assert_eq!(std::mem::size_of::<RusageInfoV2>(), 160);
+    }
+
+    #[test]
+    fn proc_stat_parser_extracts_group_and_zombie_state() {
+        let (pgrp, zombie) =
+            parse_proc_stat_group_and_zombie(42, "42 (lira (worker)) S 1 42 42 0 -1").unwrap();
+        assert_eq!(pgrp, 42);
+        assert!(!zombie);
+
+        let (pgrp, zombie) =
+            parse_proc_stat_group_and_zombie(43, "43 (worker) Z 1 42 42 0 -1").unwrap();
+        assert_eq!(pgrp, 42);
+        assert!(zombie);
+
+        assert!(parse_proc_stat_group_and_zombie(44, "44 broken").is_err());
+    }
+
+    #[test]
+    fn proc_status_parser_handles_rss_and_zombie_without_vmrss() {
+        let live = "Name:\tworker\nState:\tS (sleeping)\nVmRSS:\t   128 kB\n";
+        assert_eq!(parse_proc_status_rss_bytes(42, live).unwrap(), 128 * 1024);
+
+        let zombie = "Name:\tworker\nState:\tZ (zombie)\nPid:\t42\n";
+        assert_eq!(parse_proc_status_rss_bytes(42, zombie).unwrap(), 0);
+
+        let missing = "Name:\tworker\nState:\tR (running)\nPid:\t42\n";
+        assert!(parse_proc_status_rss_bytes(42, missing).is_err());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -899,42 +947,22 @@ fn linux_group_resident_bytes(group_id: libc::pid_t) -> Result<u64, String> {
 
 #[cfg(target_os = "linux")]
 fn linux_group_resident_bytes_once(group_id: libc::pid_t) -> io::Result<u64> {
-    let group_id = group_id.to_string();
-    let mut total = 0u64;
-    let mut found = false;
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(pid) = name
-            .to_str()
-            .filter(|name| name.bytes().all(|b| b.is_ascii_digit()))
-        else {
-            continue;
-        };
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-        let Some(comm_end) = stat.rfind(')') else {
-            return Err(io::Error::other(format!("malformed /proc/{pid}/stat")));
-        };
-        let fields: Vec<&str> = stat[comm_end + 1..].split_whitespace().collect();
-        if fields.get(2).copied() != Some(group_id.as_str()) {
-            continue;
-        }
-        found = true;
-        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
-        let resident_kib = status
-            .lines()
-            .find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().next())
-            .ok_or_else(|| io::Error::other(format!("/proc/{pid}/status has no VmRSS")))?
-            .parse::<u64>()
-            .map_err(|e| io::Error::other(format!("invalid VmRSS for {pid}: {e}")))?;
-        total = total
-            .checked_add(resident_kib.saturating_mul(1024))
-            .ok_or_else(|| io::Error::other("process group resident memory overflowed"))?;
-    }
-    if !found {
+    let members = list_group_pids(group_id)?;
+    if members.is_empty() {
         return Err(io::Error::other(
             "process group enumeration returned no live members",
         ));
+    }
+    let mut total = 0u64;
+    for (pid, is_zombie) in members {
+        if is_zombie {
+            continue;
+        }
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let resident_bytes = parse_proc_status_rss_bytes(pid, &status)?;
+        total = total
+            .checked_add(resident_bytes)
+            .ok_or_else(|| io::Error::other("process group resident memory overflowed"))?;
     }
     Ok(total)
 }

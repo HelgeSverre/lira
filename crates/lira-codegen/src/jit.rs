@@ -242,6 +242,8 @@ runtime_symbols!(
     lira_rt_time_parse_iso,
     lira_rt_time_secs,
     lira_rt_time_timezone_offset,
+    lira_rt_udiv,
+    lira_rt_umod,
     lira_rt_url_decode,
     lira_rt_url_encode,
     lira_rt_uuid_is_valid,

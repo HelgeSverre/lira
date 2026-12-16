@@ -74,7 +74,7 @@ fn main() {
     let target_dir = profile_dir
         .parent()
         .map_or_else(|| profile_dir.clone(), Path::to_path_buf);
-    let archive_dir = profile_dir.join("deps");
+    let archive_dir = resolve_archive_dir(&profile_dir);
     let profile = env::var("PROFILE").unwrap_or_else(|_| "unknown".to_owned());
     let target = env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned());
 
@@ -92,9 +92,26 @@ fn main() {
     println!("cargo:target={target}");
 }
 
+fn resolve_archive_dir(profile_dir: &Path) -> PathBuf {
+    let deps_dir = profile_dir.join("deps");
+    if deps_dir.is_dir() {
+        deps_dir
+    } else {
+        profile_dir.join("build").join("lira-native-runtime")
+    }
+}
+
 fn profile_dir(out_dir: &Path) -> Option<PathBuf> {
-    // Cargo's OUT_DIR is target[/<triple>]/<profile>/build/<package-hash>/out.
-    out_dir.parent()?.parent()?.parent().map(Path::to_path_buf)
+    // Cargo's OUT_DIR is either:
+    //   target[/<triple>]/<profile>/build/<package-hash>/out
+    // or (Cargo 1.94+ split build dir):
+    //   target[/<triple>]/<profile>/build/<package>/<hash>/out
+    for ancestor in out_dir.ancestors().skip(1) {
+        if ancestor.file_name().and_then(|name| name.to_str()) == Some("build") {
+            return ancestor.parent().map(Path::to_path_buf);
+        }
+    }
+    None
 }
 
 fn semantic_files(manifest_dir: &Path, workspace_root: &Path) -> Vec<PathBuf> {

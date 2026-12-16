@@ -385,6 +385,8 @@ LiraArray *lira_rt_http_request(const LiraStr *method, const LiraStr *url,
 
 int64_t lira_rt_idiv(int64_t a, int64_t b);
 int64_t lira_rt_imod(int64_t a, int64_t b);
+uint64_t lira_rt_udiv(uint64_t a, uint64_t b);
+uint64_t lira_rt_umod(uint64_t a, uint64_t b);
 int64_t lira_rt_ipow(int64_t base, int64_t exp);
 double lira_rt_math_fmod(double left, double right);
 
