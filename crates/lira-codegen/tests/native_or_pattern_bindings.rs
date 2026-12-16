@@ -10,7 +10,8 @@ const SOURCE: &str = r#"
     fn value(choice: Choice) -> int {
         return match choice {
             Choice::Left(x) | Choice::Right(x) => x,
-            Choice::Pair(x, 0 | 1) => x
+            Choice::Pair(x, 0 | 1) => x,
+            _ => 0
         }
     }
 
