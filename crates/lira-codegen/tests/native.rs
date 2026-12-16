@@ -4379,7 +4379,7 @@ fn generic_aggregate_returns_are_concrete_at_field_access() {
 fn an_uninferrable_generic_parameter_has_a_native_diagnostic() {
     assert_rejected(
         r#"
-        fn missing<T>() -> T { return 0 }
+        fn missing<T>() -> T? { return null }
         println(missing())
         "#,
         "cannot work out the type arguments",
