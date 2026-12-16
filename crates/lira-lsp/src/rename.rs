@@ -40,7 +40,8 @@ pub fn prepare_rename(content: &str, position: Position) -> Option<PrepareRename
 }
 
 /// Perform rename - return a workspace edit covering exactly the binding's
-/// declaration and every use, resolved scope-aware via the semantic tables.
+/// declaration and every use, resolved scope-aware via the cached semantic
+/// tables.
 ///
 /// Returns `None` when the new name is not a legal identifier, the buffer does
 /// not parse, or the cursor is not on a renameable binding.
@@ -49,21 +50,22 @@ pub fn rename(
     content: &str,
     position: Position,
     new_name: &str,
+    analysis: Option<&lirac::Analysis>,
 ) -> Option<WorkspaceEdit> {
     // Validate the new name up front (legal identifier, not a keyword).
     if !is_valid_identifier(new_name) {
         return None;
     }
 
-    let analysis = lirac::analyze(content).ok()?;
+    let analysis = analysis?;
 
     // Resolve the target as either a variable/param/fn-name binding (a
     // `SymbolId`) or a struct field/method (scoped by owner type).
-    let ranges = sema_refs::resolve_symbol_at(&analysis, content, position)
-        .map(|sym_id| sema_refs::collect_symbol_ranges(&analysis, content, sym_id, true))
+    let ranges = sema_refs::resolve_symbol_at(analysis, content, position)
+        .map(|sym_id| sema_refs::collect_symbol_ranges(analysis, content, sym_id, true))
         .or_else(|| {
-            sema_refs::resolve_member_at(&analysis, content, position)
-                .map(|key| sema_refs::collect_member_ranges(&analysis, content, &key, true))
+            sema_refs::resolve_member_at(analysis, content, position)
+                .map(|key| sema_refs::collect_member_ranges(analysis, content, &key, true))
         })?;
 
     if ranges.is_empty() {
@@ -172,6 +174,16 @@ mod tests {
 
     fn edits_for(uri: &Url, edit: &WorkspaceEdit) -> Vec<TextEdit> {
         edit.changes.as_ref().unwrap().get(uri).unwrap().clone()
+    }
+
+    fn rename(
+        uri: &Url,
+        content: &str,
+        position: Position,
+        new_name: &str,
+    ) -> Option<WorkspaceEdit> {
+        let analysis = lirac::analyze(content).ok();
+        super::rename(uri, content, position, new_name, analysis.as_ref())
     }
 
     #[test]

@@ -2,11 +2,23 @@
 //!
 //! Highlights all occurrences of the symbol under cursor.
 
+use crate::sema_refs;
 use crate::utils::{self, get_regex};
 use tower_lsp::lsp_types::*;
 
-/// Get document highlights for the symbol at position
-pub fn get_document_highlights(content: &str, position: Position) -> Vec<DocumentHighlight> {
+/// Get document highlights for the symbol at position, reusing a precomputed
+/// (cached) analysis when available.
+pub fn get_document_highlights(
+    content: &str,
+    position: Position,
+    analysis: Option<&lirac::Analysis>,
+) -> Vec<DocumentHighlight> {
+    if let Some(analysis) = analysis {
+        if let Some(highlights) = semantic_highlights(analysis, content, position) {
+            return highlights;
+        }
+    }
+
     let lines: Vec<&str> = content.lines().collect();
     let line_idx = position.line as usize;
 
@@ -25,6 +37,60 @@ pub fn get_document_highlights(content: &str, position: Position) -> Vec<Documen
 
     // Find all occurrences
     find_all_highlights(content, &word_info.text)
+}
+
+/// Scope-aware highlights powered by the cached semantic tables.
+fn semantic_highlights(
+    analysis: &lirac::Analysis,
+    content: &str,
+    position: Position,
+) -> Option<Vec<DocumentHighlight>> {
+    let lines: Vec<&str> = content.lines().collect();
+
+    let (ranges, decl_range) =
+        if let Some(sym_id) = sema_refs::resolve_symbol_at(analysis, content, position) {
+            let ranges = sema_refs::collect_symbol_ranges(analysis, content, sym_id, true);
+            let decl = sema_refs::decl_range(analysis, content, sym_id);
+            (ranges, decl)
+        } else {
+            let key = sema_refs::resolve_member_at(analysis, content, position)?;
+            let ranges = sema_refs::collect_member_ranges(analysis, content, &key, true);
+            let decl = sema_refs::member_decl_range(analysis, content, &key);
+            (ranges, decl)
+        };
+
+    if ranges.is_empty() {
+        return None;
+    }
+
+    let highlights = ranges
+        .into_iter()
+        .map(|range| {
+            let is_decl = decl_range == Some(range);
+            let is_assign = is_assignment_target_at(&lines, range);
+            let kind = if is_decl || is_assign {
+                Some(DocumentHighlightKind::WRITE)
+            } else {
+                Some(DocumentHighlightKind::READ)
+            };
+            DocumentHighlight { range, kind }
+        })
+        .collect();
+
+    Some(highlights)
+}
+
+fn is_assignment_target_at(lines: &[&str], range: Range) -> bool {
+    let Some(line) = lines.get(range.start.line as usize) else {
+        return false;
+    };
+    let end_byte = line
+        .char_indices()
+        .nth(range.end.character as usize)
+        .map(|(idx, _)| idx)
+        .unwrap_or(line.len());
+    let after = line[end_byte..].trim_start();
+    after.starts_with('=') && !after.starts_with("==")
 }
 
 fn find_all_highlights(content: &str, symbol: &str) -> Vec<DocumentHighlight> {
@@ -100,6 +166,11 @@ fn find_all_highlights(content: &str, symbol: &str) -> Vec<DocumentHighlight> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn get_document_highlights(content: &str, position: Position) -> Vec<DocumentHighlight> {
+        let analysis = lirac::analyze(content).ok();
+        super::get_document_highlights(content, position, analysis.as_ref())
+    }
 
     #[test]
     fn test_highlight_variable() {

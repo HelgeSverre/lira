@@ -11,9 +11,12 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 use tower_lsp::lsp_types::*;
 
+use crate::ast_visitor::{
+    walk_expression, walk_parameter, walk_pattern, walk_statement, walk_type_expr, AstVisitor,
+};
 use lirac::ast::{
-    Block, Expression, ExpressionKind, Pattern, PatternKind, Program, Statement, StatementKind,
-    TypeExpr, TypeExprKind,
+    Expression, ExpressionKind, Parameter, Pattern, PatternKind, Program, SelectArmKind, Statement,
+    StatementKind, TypeExpr, TypeExprKind,
 };
 use lirac::ids::NodeId;
 use lirac::sema::{SemanticTables, SymbolKind};
@@ -163,826 +166,531 @@ fn extract_program_tokens(
     tokens: &mut Vec<Token>,
     used: &mut HashSet<(u32, u32)>,
 ) {
-    // Extract from source: comments, strings, and numbers that the AST
-    // contains (to get correct spans)
-    for stmt in &program.statements {
-        extract_stmt_tokens(stmt, sema, content, tokens, used);
-    }
+    let mut extractor = SemanticTokenExtractor {
+        sema,
+        content,
+        tokens,
+        used,
+        pattern_mutable: false,
+    };
+    extractor.visit_program(program);
 }
 
-fn extract_stmt_tokens(
-    stmt: &Statement,
-    sema: &SemanticTables,
-    content: &str,
-    tokens: &mut Vec<Token>,
-    used: &mut HashSet<(u32, u32)>,
-) {
-    match &stmt.kind {
-        StatementKind::VarDecl {
-            pattern,
-            mutable,
-            type_ann,
-            initializer,
-        } => {
-            extract_pattern_tokens(pattern, *mutable, sema, tokens, used);
-            if let Some(type_expr) = type_ann {
-                extract_type_tokens(type_expr, sema, tokens, used);
-            }
-            if let Some(init) = initializer {
-                extract_expr_tokens(init, sema, content, tokens, used);
-            }
-        }
-
-        StatementKind::ConstDecl {
-            name,
-            type_ann,
-            initializer,
-        } => {
-            let span = &stmt.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::VARIABLE),
-                    modifiers: modifier_bits(&[
-                        SemanticTokenModifier::DECLARATION,
-                        SemanticTokenModifier::READONLY,
-                        SemanticTokenModifier::STATIC,
-                    ]),
-                },
-            );
-            if let Some(type_expr) = type_ann {
-                extract_type_tokens(type_expr, sema, tokens, used);
-            }
-            extract_expr_tokens(initializer, sema, content, tokens, used);
-        }
-
-        StatementKind::FnDecl {
-            name,
-            type_params,
-            params,
-            return_type,
-            body,
-            ..
-        } => {
-            let span = &stmt.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::FUNCTION),
-                    modifiers: modifier_bits(&[
-                        SemanticTokenModifier::DECLARATION,
-                        SemanticTokenModifier::DEFINITION,
-                    ]),
-                },
-            );
-            for tp in type_params {
-                // Single uppercase letters are type params
-                emit_type_param(tp.name.as_str(), sema, tokens, used);
-            }
-            for param in params {
-                let pspan = &param.span;
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: pspan.line.saturating_sub(1) as u32,
-                        start: pspan.column.saturating_sub(1) as u32,
-                        length: param.name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::PARAMETER),
-                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                    },
-                );
-                extract_type_tokens(&param.type_ann, sema, tokens, used);
-            }
-            if let Some(ret_ty) = return_type {
-                extract_type_tokens(ret_ty, sema, tokens, used);
-            }
-            extract_block_tokens(body, sema, content, tokens, used);
-        }
-
-        StatementKind::ClassDecl {
-            name,
-            fields,
-            methods,
-            ..
-        } => {
-            let span = &stmt.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::CLASS),
-                    modifiers: modifier_bits(&[
-                        SemanticTokenModifier::DECLARATION,
-                        SemanticTokenModifier::DEFINITION,
-                    ]),
-                },
-            );
-            for field in fields {
-                let fspan = field.span.clone();
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: fspan.line.saturating_sub(1) as u32,
-                        start: fspan.column.saturating_sub(1) as u32,
-                        length: field.name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::PROPERTY),
-                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                    },
-                );
-                extract_type_tokens(&field.type_ann, sema, tokens, used);
-            }
-            for method in methods {
-                extract_stmt_tokens(method, sema, content, tokens, used);
-            }
-        }
-
-        StatementKind::StructDecl {
-            name,
-            type_params,
-            fields,
-            methods,
-        } => {
-            let span = &stmt.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::STRUCT),
-                    modifiers: modifier_bits(&[
-                        SemanticTokenModifier::DECLARATION,
-                        SemanticTokenModifier::DEFINITION,
-                    ]),
-                },
-            );
-            for tp in type_params {
-                emit_type_param(tp.name.as_str(), sema, tokens, used);
-            }
-            for field in fields {
-                let fspan = field.span.clone();
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: fspan.line.saturating_sub(1) as u32,
-                        start: fspan.column.saturating_sub(1) as u32,
-                        length: field.name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::PROPERTY),
-                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                    },
-                );
-                extract_type_tokens(&field.type_ann, sema, tokens, used);
-            }
-            for method in methods {
-                extract_stmt_tokens(method, sema, content, tokens, used);
-            }
-        }
-
-        StatementKind::EnumDecl {
-            name,
-            type_params,
-            variants,
-        } => {
-            let span = &stmt.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::ENUM),
-                    modifiers: modifier_bits(&[
-                        SemanticTokenModifier::DECLARATION,
-                        SemanticTokenModifier::DEFINITION,
-                    ]),
-                },
-            );
-            for tp in type_params {
-                emit_type_param(tp.name.as_str(), sema, tokens, used);
-            }
-            for variant in variants {
-                let vspan = &variant.span;
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: vspan.line.saturating_sub(1) as u32,
-                        start: vspan.column.saturating_sub(1) as u32,
-                        length: variant.name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::ENUM_MEMBER),
-                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                    },
-                );
-            }
-        }
-
-        StatementKind::InterfaceDecl { name, methods: _ } => {
-            let span = &stmt.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::INTERFACE),
-                    modifiers: modifier_bits(&[
-                        SemanticTokenModifier::DECLARATION,
-                        SemanticTokenModifier::DEFINITION,
-                    ]),
-                },
-            );
-        }
-
-        StatementKind::TraitDecl {
-            name,
-            type_params,
-            methods,
-            ..
-        } => {
-            let span = &stmt.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::INTERFACE),
-                    modifiers: modifier_bits(&[
-                        SemanticTokenModifier::DECLARATION,
-                        SemanticTokenModifier::DEFINITION,
-                    ]),
-                },
-            );
-            for tp in type_params {
-                emit_type_param(tp.name.as_str(), sema, tokens, used);
-            }
-            for method in methods {
-                let mspan = &method.span;
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: mspan.line.saturating_sub(1) as u32,
-                        start: mspan.column.saturating_sub(1) as u32,
-                        length: method.name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::METHOD),
-                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                    },
-                );
-            }
-        }
-
-        StatementKind::ImplDecl {
-            trait_name,
-            type_name,
-            type_params: _,
-            methods,
-        } => {
-            // `impl Trait for Type` or `impl Type` — emit the type name
-            if let Some(trait_name_val) = trait_name {
-                emit_user_type(trait_name_val, sema, tokens, used);
-            }
-            emit_user_type(type_name, sema, tokens, used);
-            for method in methods {
-                extract_stmt_tokens(method, sema, content, tokens, used);
-            }
-        }
-
-        StatementKind::TypeAlias { name, type_expr } => {
-            let span = &stmt.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::TYPE),
-                    modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                },
-            );
-            extract_type_tokens(type_expr, sema, tokens, used);
-        }
-
-        StatementKind::Expression(expr) => {
-            extract_expr_tokens(expr, sema, content, tokens, used);
-        }
-
-        StatementKind::Return(expr) => {
-            if let Some(e) = expr {
-                extract_expr_tokens(e, sema, content, tokens, used);
-            }
-        }
-
-        StatementKind::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            extract_expr_tokens(condition, sema, content, tokens, used);
-            extract_block_tokens(then_branch, sema, content, tokens, used);
-            if let Some(else_b) = else_branch {
-                extract_block_tokens(else_b, sema, content, tokens, used);
-            }
-        }
-
-        StatementKind::While { condition, body } => {
-            extract_expr_tokens(condition, sema, content, tokens, used);
-            extract_block_tokens(body, sema, content, tokens, used);
-        }
-
-        StatementKind::For {
-            variable,
-            iterable,
-            body,
-        } => {
-            let span = &stmt.span;
-            // The for-loop variable is a declaration
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: variable.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::VARIABLE),
-                    modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                },
-            );
-            extract_expr_tokens(iterable, sema, content, tokens, used);
-            extract_block_tokens(body, sema, content, tokens, used);
-        }
-
-        StatementKind::Loop { body } => {
-            extract_block_tokens(body, sema, content, tokens, used);
-        }
-
-        StatementKind::Break(expr) => {
-            if let Some(e) = expr {
-                extract_expr_tokens(e, sema, content, tokens, used);
-            }
-        }
-
-        StatementKind::Continue | StatementKind::Import { .. } | StatementKind::Use { .. } => {
-            // No semantic tokens to emit for these
-        }
-
-        StatementKind::Block(block) => {
-            extract_block_tokens(block, sema, content, tokens, used);
-        }
-    }
+struct SemanticTokenExtractor<'a> {
+    sema: &'a SemanticTables,
+    content: &'a str,
+    tokens: &'a mut Vec<Token>,
+    used: &'a mut HashSet<(u32, u32)>,
+    pattern_mutable: bool,
 }
 
-fn extract_block_tokens(
-    block: &Block,
-    sema: &SemanticTables,
-    content: &str,
-    tokens: &mut Vec<Token>,
-    used: &mut HashSet<(u32, u32)>,
-) {
-    for stmt in &block.statements {
-        extract_stmt_tokens(stmt, sema, content, tokens, used);
-    }
-}
-
-fn extract_type_tokens(
-    type_expr: &TypeExpr,
-    sema: &SemanticTables,
-    tokens: &mut Vec<Token>,
-    used: &mut HashSet<(u32, u32)>,
-) {
-    let span = &type_expr.span;
-    match &type_expr.kind {
-        TypeExprKind::Named(name) => {
-            // Named types — could be builtin or user-defined
-            emit_type_name(name, span.line, span.column, sema, tokens, used);
-        }
-        TypeExprKind::Generic { name, args } => {
-            emit_type_name(name, span.line, span.column, sema, tokens, used);
-            for arg in args {
-                extract_type_tokens(arg, sema, tokens, used);
-            }
-        }
-        TypeExprKind::Optional(inner) | TypeExprKind::Array(inner) => {
-            extract_type_tokens(inner, sema, tokens, used);
-        }
-        TypeExprKind::Function {
-            params,
-            return_type,
-        } => {
-            for p in params {
-                extract_type_tokens(p, sema, tokens, used);
-            }
-            extract_type_tokens(return_type, sema, tokens, used);
-        }
-        TypeExprKind::Tuple(elements) => {
-            for e in elements {
-                extract_type_tokens(e, sema, tokens, used);
-            }
-        }
-        TypeExprKind::Result { ok_type, err_type } => {
-            extract_type_tokens(ok_type, sema, tokens, used);
-            extract_type_tokens(err_type, sema, tokens, used);
-        }
-        TypeExprKind::Path(_segments) => {
-            // Path types like std::fs::File — emit last segment as TYPE
-            // (Not critical; skip for now)
-        }
-        TypeExprKind::Infer => {
-            // `_` or inferred — no type name token
-        }
-    }
-}
-
-fn extract_expr_tokens(
-    expr: &Expression,
-    sema: &SemanticTables,
-    content: &str,
-    tokens: &mut Vec<Token>,
-    used: &mut HashSet<(u32, u32)>,
-) {
-    let span = &expr.span;
-    match &expr.kind {
-        ExpressionKind::IntLiteral(_) | ExpressionKind::FloatLiteral(_) => {
-            // Number literal — compute length from source
-            let len = if let Some(line) = content.lines().nth(span.line.saturating_sub(1)) {
-                let col = span.column.saturating_sub(1);
-                let rest: Vec<char> = line.chars().skip(col).collect();
-                number_literal_len(&rest)
-            } else {
-                1
-            };
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: len as u32,
-                    token_type: token_type_index(SemanticTokenType::NUMBER),
-                    modifiers: 0,
-                },
-            );
-        }
-
-        ExpressionKind::StringLiteral(_) => {
-            // Compute length from source (include quotes)
-            let len = if let Some(line) = content.lines().nth(span.line.saturating_sub(1)) {
-                let col = span.column.saturating_sub(1);
-                let rest: Vec<char> = line.chars().skip(col).collect();
-                string_literal_len(&rest)
-            } else {
-                2
-            };
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: len as u32,
-                    token_type: token_type_index(SemanticTokenType::STRING),
-                    modifiers: 0,
-                },
-            );
-        }
-
-        ExpressionKind::CharLiteral(_) => {
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: 3, // 'x' = 3 chars
-                    token_type: token_type_index(SemanticTokenType::STRING),
-                    modifiers: 0,
-                },
-            );
-        }
-
-        ExpressionKind::BoolLiteral(b) => {
-            let text = if *b { "true" } else { "false" };
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: text.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::KEYWORD),
-                    modifiers: 0,
-                },
-            );
-        }
-
-        ExpressionKind::Null => {
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: 4,
-                    token_type: token_type_index(SemanticTokenType::KEYWORD),
-                    modifiers: 0,
-                },
-            );
-        }
-
-        ExpressionKind::Identifier(name) => {
-            // Look up in symbol_refs to determine the kind
-            emit_identifier_token(expr.id, name, span, sema, tokens, used);
-        }
-
-        ExpressionKind::Binary { left, right, .. } => {
-            extract_expr_tokens(left, sema, content, tokens, used);
-            extract_expr_tokens(right, sema, content, tokens, used);
-        }
-
-        ExpressionKind::Unary { operand, .. } => {
-            extract_expr_tokens(operand, sema, content, tokens, used);
-        }
-
-        ExpressionKind::Call { callee, args, .. } => {
-            // Check call_resolution to determine if this is a function/method call
-            extract_expr_tokens(callee, sema, content, tokens, used);
-            for arg in args {
-                extract_expr_tokens(&arg.value, sema, content, tokens, used);
-            }
-        }
-
-        ExpressionKind::MethodCall {
-            receiver,
-            method,
-            args,
-            ..
-        } => {
-            extract_expr_tokens(receiver, sema, content, tokens, used);
-            emit_method_name(method, span, tokens, used);
-            for arg in args {
-                extract_expr_tokens(&arg.value, sema, content, tokens, used);
-            }
-        }
-
-        ExpressionKind::FieldAccess { object, field }
-        | ExpressionKind::OptionalAccess { object, field } => {
-            extract_expr_tokens(object, sema, content, tokens, used);
-            emit_property_name(field, span, tokens, used);
-        }
-
-        ExpressionKind::Index { object, index } => {
-            extract_expr_tokens(object, sema, content, tokens, used);
-            extract_expr_tokens(index, sema, content, tokens, used);
-        }
-
-        ExpressionKind::Array(items) | ExpressionKind::Tuple(items) => {
-            for item in items {
-                extract_expr_tokens(item, sema, content, tokens, used);
-            }
-        }
-
-        ExpressionKind::Map(pairs) => {
-            for (k, v) in pairs {
-                extract_expr_tokens(k, sema, content, tokens, used);
-                extract_expr_tokens(v, sema, content, tokens, used);
-            }
-        }
-
-        ExpressionKind::StructLiteral { name, fields } => {
-            if let Some(struct_name) = name {
-                emit_user_type(struct_name, sema, tokens, used);
-            }
-            for (_, field_expr) in fields {
-                extract_expr_tokens(field_expr, sema, content, tokens, used);
-            }
-        }
-
-        ExpressionKind::Lambda { params, body } => {
-            for param in params {
-                let pspan = &param.span;
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: pspan.line.saturating_sub(1) as u32,
-                        start: pspan.column.saturating_sub(1) as u32,
-                        length: param.name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::PARAMETER),
-                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                    },
-                );
-                extract_type_tokens(&param.type_ann, sema, tokens, used);
-            }
-            extract_expr_tokens(body, sema, content, tokens, used);
-        }
-
-        ExpressionKind::IfExpr {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            extract_expr_tokens(condition, sema, content, tokens, used);
-            extract_expr_tokens(then_expr, sema, content, tokens, used);
-            extract_expr_tokens(else_expr, sema, content, tokens, used);
-        }
-
-        ExpressionKind::Match { subject, arms } => {
-            extract_expr_tokens(subject, sema, content, tokens, used);
-            for arm in arms {
-                extract_pattern_tokens(&arm.pattern, false, sema, tokens, used);
-                extract_expr_tokens(&arm.body, sema, content, tokens, used);
-            }
-        }
-
-        ExpressionKind::Range {
-            start,
-            end: end_expr,
-            ..
-        } => {
-            if let Some(s) = start {
-                extract_expr_tokens(s, sema, content, tokens, used);
-            }
-            if let Some(e) = end_expr {
-                extract_expr_tokens(e, sema, content, tokens, used);
-            }
-        }
-
-        ExpressionKind::Cast { expr, type_expr }
-        | ExpressionKind::TypeCheck { expr, type_expr } => {
-            extract_expr_tokens(expr, sema, content, tokens, used);
-            extract_type_tokens(type_expr, sema, tokens, used);
-        }
-
-        ExpressionKind::Assign { target, value } => {
-            extract_expr_tokens(target, sema, content, tokens, used);
-            extract_expr_tokens(value, sema, content, tokens, used);
-        }
-
-        ExpressionKind::CompoundAssign { target, value, .. } => {
-            extract_expr_tokens(target, sema, content, tokens, used);
-            extract_expr_tokens(value, sema, content, tokens, used);
-        }
-
-        ExpressionKind::Block(b) => {
-            extract_block_tokens(b, sema, content, tokens, used);
-        }
-
-        ExpressionKind::Spawn(e) => {
-            extract_expr_tokens(e, sema, content, tokens, used);
-        }
-
-        ExpressionKind::Try(e) => {
-            extract_expr_tokens(e, sema, content, tokens, used);
-        }
-
-        ExpressionKind::Select(arms) => {
-            for arm in arms {
-                match &arm.kind {
-                    lirac::ast::SelectArmKind::Recv { variable, channel } => {
-                        if let Some(var_name) = variable {
-                            emit_declaration_token(
-                                var_name,
-                                &arm.span,
-                                SemanticTokenType::VARIABLE,
-                                &[SemanticTokenModifier::DECLARATION],
-                                tokens,
-                                used,
-                            );
-                        }
-                        extract_expr_tokens(channel, sema, content, tokens, used);
-                    }
-                    lirac::ast::SelectArmKind::Send { value, channel } => {
-                        extract_expr_tokens(value, sema, content, tokens, used);
-                        extract_expr_tokens(channel, sema, content, tokens, used);
-                    }
-                    lirac::ast::SelectArmKind::Default => {}
+impl<'ast> AstVisitor<'ast> for SemanticTokenExtractor<'_> {
+    fn visit_statement(&mut self, stmt: &'ast Statement) {
+        let span = &stmt.span;
+        match &stmt.kind {
+            StatementKind::VarDecl {
+                pattern,
+                mutable,
+                type_ann,
+                initializer,
+            } => {
+                let prev = self.pattern_mutable;
+                self.pattern_mutable = *mutable;
+                self.visit_pattern(pattern);
+                self.pattern_mutable = prev;
+                if let Some(type_expr) = type_ann {
+                    self.visit_type_expr(type_expr);
                 }
-                extract_expr_tokens(&arm.body, sema, content, tokens, used);
+                if let Some(init) = initializer {
+                    self.visit_expression(init);
+                }
+                return;
             }
-        }
-
-        ExpressionKind::EnumVariant {
-            enum_name,
-            variant_name,
-        } => {
-            emit_user_type(enum_name, sema, tokens, used);
-            emit_enum_variant(variant_name, span, tokens, used);
-        }
-
-        ExpressionKind::Path { segments } => {
-            // For paths like std::fs::read, emit each segment
-            // (Simplification: emit all as VARIABLE/FUNCTION based on context)
-            for seg in segments {
-                let seg_len = seg.len() as u32;
-                let seg_col = span.column.saturating_sub(1);
+            StatementKind::ConstDecl { name, .. } => {
                 try_add_token(
-                    tokens,
-                    used,
+                    self.tokens,
+                    self.used,
                     Token {
                         line: span.line.saturating_sub(1) as u32,
-                        start: seg_col as u32,
-                        length: seg_len,
-                        token_type: token_type_index(SemanticTokenType::NAMESPACE),
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::VARIABLE),
+                        modifiers: modifier_bits(&[
+                            SemanticTokenModifier::DECLARATION,
+                            SemanticTokenModifier::READONLY,
+                            SemanticTokenModifier::STATIC,
+                        ]),
+                    },
+                );
+            }
+            StatementKind::FnDecl {
+                name, type_params, ..
+            } => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::FUNCTION),
+                        modifiers: modifier_bits(&[
+                            SemanticTokenModifier::DECLARATION,
+                            SemanticTokenModifier::DEFINITION,
+                        ]),
+                    },
+                );
+                for tp in type_params {
+                    emit_type_param(tp.name.as_str(), self.sema, self.tokens, self.used);
+                }
+            }
+            StatementKind::ClassDecl { name, fields, .. } => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::CLASS),
+                        modifiers: modifier_bits(&[
+                            SemanticTokenModifier::DECLARATION,
+                            SemanticTokenModifier::DEFINITION,
+                        ]),
+                    },
+                );
+                for field in fields {
+                    try_add_token(
+                        self.tokens,
+                        self.used,
+                        Token {
+                            line: field.span.line.saturating_sub(1) as u32,
+                            start: field.span.column.saturating_sub(1) as u32,
+                            length: field.name.len() as u32,
+                            token_type: token_type_index(SemanticTokenType::PROPERTY),
+                            modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                        },
+                    );
+                }
+            }
+            StatementKind::StructDecl {
+                name,
+                type_params,
+                fields,
+                ..
+            } => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::STRUCT),
+                        modifiers: modifier_bits(&[
+                            SemanticTokenModifier::DECLARATION,
+                            SemanticTokenModifier::DEFINITION,
+                        ]),
+                    },
+                );
+                for tp in type_params {
+                    emit_type_param(tp.name.as_str(), self.sema, self.tokens, self.used);
+                }
+                for field in fields {
+                    try_add_token(
+                        self.tokens,
+                        self.used,
+                        Token {
+                            line: field.span.line.saturating_sub(1) as u32,
+                            start: field.span.column.saturating_sub(1) as u32,
+                            length: field.name.len() as u32,
+                            token_type: token_type_index(SemanticTokenType::PROPERTY),
+                            modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                        },
+                    );
+                }
+            }
+            StatementKind::EnumDecl {
+                name,
+                type_params,
+                variants,
+            } => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::ENUM),
+                        modifiers: modifier_bits(&[
+                            SemanticTokenModifier::DECLARATION,
+                            SemanticTokenModifier::DEFINITION,
+                        ]),
+                    },
+                );
+                for tp in type_params {
+                    emit_type_param(tp.name.as_str(), self.sema, self.tokens, self.used);
+                }
+                for variant in variants {
+                    try_add_token(
+                        self.tokens,
+                        self.used,
+                        Token {
+                            line: variant.span.line.saturating_sub(1) as u32,
+                            start: variant.span.column.saturating_sub(1) as u32,
+                            length: variant.name.len() as u32,
+                            token_type: token_type_index(SemanticTokenType::ENUM_MEMBER),
+                            modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                        },
+                    );
+                }
+                return;
+            }
+            StatementKind::InterfaceDecl { name, .. } => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::INTERFACE),
+                        modifiers: modifier_bits(&[
+                            SemanticTokenModifier::DECLARATION,
+                            SemanticTokenModifier::DEFINITION,
+                        ]),
+                    },
+                );
+                return;
+            }
+            StatementKind::TraitDecl {
+                name,
+                type_params,
+                methods,
+                ..
+            } => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::INTERFACE),
+                        modifiers: modifier_bits(&[
+                            SemanticTokenModifier::DECLARATION,
+                            SemanticTokenModifier::DEFINITION,
+                        ]),
+                    },
+                );
+                for tp in type_params {
+                    emit_type_param(tp.name.as_str(), self.sema, self.tokens, self.used);
+                }
+                for method in methods {
+                    try_add_token(
+                        self.tokens,
+                        self.used,
+                        Token {
+                            line: method.span.line.saturating_sub(1) as u32,
+                            start: method.span.column.saturating_sub(1) as u32,
+                            length: method.name.len() as u32,
+                            token_type: token_type_index(SemanticTokenType::METHOD),
+                            modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                        },
+                    );
+                }
+                return;
+            }
+            StatementKind::ImplDecl {
+                trait_name,
+                type_name,
+                ..
+            } => {
+                if let Some(trait_name_val) = trait_name {
+                    emit_user_type(trait_name_val, self.sema, self.tokens, self.used);
+                }
+                emit_user_type(type_name, self.sema, self.tokens, self.used);
+            }
+            StatementKind::TypeAlias { name, .. } => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::TYPE),
+                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                    },
+                );
+            }
+            StatementKind::For { variable, .. } => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: variable.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::VARIABLE),
+                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                    },
+                );
+            }
+            _ => {}
+        }
+        walk_statement(self, stmt);
+    }
+
+    fn visit_parameter(&mut self, param: &'ast Parameter) {
+        try_add_token(
+            self.tokens,
+            self.used,
+            Token {
+                line: param.span.line.saturating_sub(1) as u32,
+                start: param.span.column.saturating_sub(1) as u32,
+                length: param.name.len() as u32,
+                token_type: token_type_index(SemanticTokenType::PARAMETER),
+                modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+            },
+        );
+        walk_parameter(self, param);
+    }
+
+    fn visit_type_expr(&mut self, type_expr: &'ast TypeExpr) {
+        let span = &type_expr.span;
+        match &type_expr.kind {
+            TypeExprKind::Named(name) | TypeExprKind::Generic { name, .. } => {
+                emit_type_name(
+                    name,
+                    span.line,
+                    span.column,
+                    self.sema,
+                    self.tokens,
+                    self.used,
+                );
+            }
+            _ => {}
+        }
+        walk_type_expr(self, type_expr);
+    }
+
+    fn visit_expression(&mut self, expr: &'ast Expression) {
+        let span = &expr.span;
+        match &expr.kind {
+            ExpressionKind::IntLiteral(_) | ExpressionKind::FloatLiteral(_) => {
+                let len = if let Some(line) = self.content.lines().nth(span.line.saturating_sub(1))
+                {
+                    let col = span.column.saturating_sub(1);
+                    let rest: Vec<char> = line.chars().skip(col).collect();
+                    number_literal_len(&rest)
+                } else {
+                    1
+                };
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: len as u32,
+                        token_type: token_type_index(SemanticTokenType::NUMBER),
                         modifiers: 0,
                     },
                 );
             }
+            ExpressionKind::StringLiteral(_) => {
+                let len = if let Some(line) = self.content.lines().nth(span.line.saturating_sub(1))
+                {
+                    let col = span.column.saturating_sub(1);
+                    let rest: Vec<char> = line.chars().skip(col).collect();
+                    string_literal_len(&rest)
+                } else {
+                    2
+                };
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: len as u32,
+                        token_type: token_type_index(SemanticTokenType::STRING),
+                        modifiers: 0,
+                    },
+                );
+            }
+            ExpressionKind::CharLiteral(_) => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: 3, // 'x' = 3 chars
+                        token_type: token_type_index(SemanticTokenType::STRING),
+                        modifiers: 0,
+                    },
+                );
+            }
+            ExpressionKind::BoolLiteral(b) => {
+                let text = if *b { "true" } else { "false" };
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: text.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::KEYWORD),
+                        modifiers: 0,
+                    },
+                );
+            }
+            ExpressionKind::Null => {
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: 4,
+                        token_type: token_type_index(SemanticTokenType::KEYWORD),
+                        modifiers: 0,
+                    },
+                );
+            }
+            ExpressionKind::Identifier(name) => {
+                emit_identifier_token(expr.id, name, span, self.sema, self.tokens, self.used);
+            }
+            ExpressionKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                self.visit_expression(receiver);
+                emit_method_name(method, span, self.tokens, self.used);
+                for arg in args {
+                    self.visit_expression(&arg.value);
+                }
+                return;
+            }
+            ExpressionKind::FieldAccess { object, field }
+            | ExpressionKind::OptionalAccess { object, field } => {
+                self.visit_expression(object);
+                emit_property_name(field, span, self.tokens, self.used);
+                return;
+            }
+            ExpressionKind::StructLiteral {
+                name: Some(struct_name),
+                ..
+            } => {
+                emit_user_type(struct_name, self.sema, self.tokens, self.used);
+            }
+            ExpressionKind::Match { subject, arms } => {
+                self.visit_expression(subject);
+                let prev = self.pattern_mutable;
+                self.pattern_mutable = false;
+                for arm in arms {
+                    self.visit_pattern(&arm.pattern);
+                    self.visit_expression(&arm.body);
+                }
+                self.pattern_mutable = prev;
+                return;
+            }
+            ExpressionKind::Select(arms) => {
+                for arm in arms {
+                    if let SelectArmKind::Recv {
+                        variable: Some(var_name),
+                        ..
+                    } = &arm.kind
+                    {
+                        emit_declaration_token(
+                            var_name,
+                            &arm.span,
+                            SemanticTokenType::VARIABLE,
+                            &[SemanticTokenModifier::DECLARATION],
+                            self.tokens,
+                            self.used,
+                        );
+                    }
+                }
+            }
+            ExpressionKind::EnumVariant {
+                enum_name,
+                variant_name,
+            } => {
+                emit_user_type(enum_name, self.sema, self.tokens, self.used);
+                emit_enum_variant(variant_name, span, self.tokens, self.used);
+            }
+            ExpressionKind::Path { segments } => {
+                for seg in segments {
+                    try_add_token(
+                        self.tokens,
+                        self.used,
+                        Token {
+                            line: span.line.saturating_sub(1) as u32,
+                            start: span.column.saturating_sub(1) as u32,
+                            length: seg.len() as u32,
+                            token_type: token_type_index(SemanticTokenType::NAMESPACE),
+                            modifiers: 0,
+                        },
+                    );
+                }
+            }
+            _ => {}
         }
+        walk_expression(self, expr);
     }
-}
 
-fn extract_pattern_tokens(
-    pattern: &Pattern,
-    is_mutable: bool,
-    _sema: &SemanticTables,
-    tokens: &mut Vec<Token>,
-    used: &mut HashSet<(u32, u32)>,
-) {
-    match &pattern.kind {
-        PatternKind::Variable(name) => {
-            let span = &pattern.span;
-            let modifiers = if is_mutable {
-                modifier_bits(&[SemanticTokenModifier::DECLARATION])
-            } else {
-                modifier_bits(&[
-                    SemanticTokenModifier::DECLARATION,
-                    SemanticTokenModifier::READONLY,
-                ])
-            };
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::VARIABLE),
-                    modifiers,
-                },
-            );
-        }
-        PatternKind::Wildcard => {}
-        PatternKind::Literal(expr) => {
-            // Don't recursively extract pattern literal tokens — they'll be
-            // handled when the containing match expression walks arms.
-            _ = expr;
-        }
-        PatternKind::Tuple(patterns) | PatternKind::Or(patterns) => {
-            for p in patterns {
-                extract_pattern_tokens(p, is_mutable, _sema, tokens, used);
+    fn visit_pattern(&mut self, pattern: &'ast Pattern) {
+        match &pattern.kind {
+            PatternKind::Variable(name) => {
+                let span = &pattern.span;
+                let modifiers = if self.pattern_mutable {
+                    modifier_bits(&[SemanticTokenModifier::DECLARATION])
+                } else {
+                    modifier_bits(&[
+                        SemanticTokenModifier::DECLARATION,
+                        SemanticTokenModifier::READONLY,
+                    ])
+                };
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::VARIABLE),
+                        modifiers,
+                    },
+                );
             }
-        }
-        PatternKind::Struct { fields, .. } => {
-            for (_, field_pattern) in fields {
-                extract_pattern_tokens(field_pattern, is_mutable, _sema, tokens, used);
+            PatternKind::Literal(_) => {
+                // Don't recursively extract pattern literal tokens — they'll be
+                // handled when the containing match expression walks arms.
+                return;
             }
-        }
-        PatternKind::Constructor { fields, .. } => {
-            for p in fields {
-                extract_pattern_tokens(p, is_mutable, _sema, tokens, used);
+            PatternKind::Binding { name, .. } => {
+                let span = &pattern.span;
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: span.column.saturating_sub(1) as u32,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::VARIABLE),
+                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                    },
+                );
             }
+            _ => {}
         }
-        PatternKind::Range { start, end, .. } => {
-            extract_pattern_tokens(start, is_mutable, _sema, tokens, used);
-            extract_pattern_tokens(end, is_mutable, _sema, tokens, used);
-        }
-        PatternKind::Binding {
-            name,
-            pattern: inner,
-        } => {
-            let span = &pattern.span;
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: span.line.saturating_sub(1) as u32,
-                    start: span.column.saturating_sub(1) as u32,
-                    length: name.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::VARIABLE),
-                    modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
-                },
-            );
-            extract_pattern_tokens(inner, is_mutable, _sema, tokens, used);
-        }
+        walk_pattern(self, pattern);
     }
 }
 

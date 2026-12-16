@@ -29,14 +29,16 @@
 use std::collections::HashMap;
 
 use lirac::ast::{
-    Block, Expression, ExpressionKind, MatchArm, Pattern, PatternKind, SelectArmKind, Span,
-    Statement, StatementKind,
+    Expression, ExpressionKind, Parameter, Pattern, PatternKind, Span, Statement, StatementKind,
 };
 use lirac::checker::Type;
 use lirac::ids::{NodeId, SymbolId};
 use lirac::Analysis;
 use tower_lsp::lsp_types::{Position, Range};
 
+use crate::ast_visitor::{
+    walk_expression, walk_parameter, walk_pattern, walk_statement, AstVisitor,
+};
 use crate::sema_index::Cursor;
 
 /// Resolve the [`SymbolId`] of the binding under the cursor, if any.
@@ -144,11 +146,12 @@ fn range_from_point(point: Span, name: &str) -> Range {
 /// kinds. Each range covers exactly the bound/used name.
 fn build_node_ranges(analysis: &Analysis, content: &str) -> HashMap<NodeId, Range> {
     let lines: Vec<&str> = content.lines().collect();
-    let mut index = HashMap::new();
-    for stmt in &analysis.program.statements {
-        walk_statement(stmt, &lines, &mut index);
-    }
-    index
+    let mut collector = NodeRangeCollector {
+        lines: &lines,
+        index: HashMap::new(),
+    };
+    collector.visit_program(&analysis.program);
+    collector.index
 }
 
 fn insert_name(index: &mut HashMap<NodeId, Range>, node: NodeId, span: Span, name: &str) {
@@ -184,226 +187,50 @@ fn keyword_decl_range(lines: &[&str], span: Span, name: &str) -> Option<Range> {
     None
 }
 
-fn walk_statement(stmt: &Statement, lines: &[&str], index: &mut HashMap<NodeId, Range>) {
-    match &stmt.kind {
-        StatementKind::VarDecl {
-            pattern,
-            initializer,
-            ..
-        } => {
-            walk_pattern_decl(pattern, index);
-            if let Some(init) = initializer {
-                walk_expr(init, lines, index);
-            }
-        }
-        StatementKind::ConstDecl {
-            name, initializer, ..
-        } => {
-            if let Some(range) = keyword_decl_range(lines, stmt.span.clone(), name) {
-                index.insert(stmt.id, range);
-            }
-            walk_expr(initializer, lines, index);
-        }
-        StatementKind::Expression(e) => walk_expr(e, lines, index),
-        StatementKind::Return(Some(e)) | StatementKind::Break(Some(e)) => {
-            walk_expr(e, lines, index)
-        }
-        StatementKind::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            walk_expr(condition, lines, index);
-            walk_block(then_branch, lines, index);
-            if let Some(b) = else_branch {
-                walk_block(b, lines, index);
-            }
-        }
-        StatementKind::While { condition, body } => {
-            walk_expr(condition, lines, index);
-            walk_block(body, lines, index);
-        }
-        StatementKind::For {
-            variable,
-            iterable,
-            body,
-        } => {
-            if let Some(range) = keyword_decl_range(lines, stmt.span.clone(), variable) {
-                index.insert(stmt.id, range);
-            }
-            walk_expr(iterable, lines, index);
-            walk_block(body, lines, index);
-        }
-        StatementKind::Loop { body } => walk_block(body, lines, index),
-        StatementKind::Block(b) => walk_block(b, lines, index),
-        StatementKind::FnDecl {
-            name, params, body, ..
-        } => {
-            if let Some(range) = keyword_decl_range(lines, stmt.span.clone(), name) {
-                index.insert(stmt.id, range);
-            }
-            for param in params {
-                insert_name(index, param.id, param.span.clone(), &param.name);
-            }
-            walk_block(body, lines, index);
-        }
-        StatementKind::ClassDecl { methods, .. }
-        | StatementKind::StructDecl { methods, .. }
-        | StatementKind::ImplDecl { methods, .. } => {
-            for m in methods {
-                walk_statement(m, lines, index);
-            }
-        }
-        _ => {}
-    }
+struct NodeRangeCollector<'a> {
+    lines: &'a [&'a str],
+    index: HashMap<NodeId, Range>,
 }
 
-fn walk_block(block: &Block, lines: &[&str], index: &mut HashMap<NodeId, Range>) {
-    for stmt in &block.statements {
-        walk_statement(stmt, lines, index);
-    }
-}
-
-/// Record the declaration ranges for the bound names in a `let`/`var` pattern.
-fn walk_pattern_decl(pattern: &Pattern, index: &mut HashMap<NodeId, Range>) {
-    match &pattern.kind {
-        PatternKind::Variable(name) => {
-            insert_name(index, pattern.id, pattern.span.clone(), name);
-        }
-        PatternKind::Binding {
-            name,
-            pattern: inner,
-        } => {
-            insert_name(index, pattern.id, pattern.span.clone(), name);
-            walk_pattern_decl(inner, index);
-        }
-        PatternKind::Tuple(patterns)
-        | PatternKind::Constructor {
-            fields: patterns, ..
-        }
-        | PatternKind::Or(patterns) => {
-            for p in patterns {
-                walk_pattern_decl(p, index);
-            }
-        }
-        PatternKind::Struct { fields, .. } => {
-            for (_, p) in fields {
-                walk_pattern_decl(p, index);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn walk_expr(expr: &Expression, lines: &[&str], index: &mut HashMap<NodeId, Range>) {
-    if let ExpressionKind::Identifier(name) = &expr.kind {
-        insert_name(index, expr.id, expr.span.clone(), name);
-    }
-    match &expr.kind {
-        ExpressionKind::Binary { left, right, .. } => {
-            walk_expr(left, lines, index);
-            walk_expr(right, lines, index);
-        }
-        ExpressionKind::Unary { operand, .. } => walk_expr(operand, lines, index),
-        ExpressionKind::Call { callee, args, .. } => {
-            walk_expr(callee, lines, index);
-            for a in args {
-                walk_expr(&a.value, lines, index);
-            }
-        }
-        ExpressionKind::MethodCall { receiver, args, .. } => {
-            walk_expr(receiver, lines, index);
-            for a in args {
-                walk_expr(&a.value, lines, index);
-            }
-        }
-        ExpressionKind::FieldAccess { object, .. }
-        | ExpressionKind::OptionalAccess { object, .. } => walk_expr(object, lines, index),
-        ExpressionKind::Index { object, index: idx } => {
-            walk_expr(object, lines, index);
-            walk_expr(idx, lines, index);
-        }
-        ExpressionKind::Array(items) | ExpressionKind::Tuple(items) => {
-            for e in items {
-                walk_expr(e, lines, index);
-            }
-        }
-        ExpressionKind::Map(pairs) => {
-            for (k, v) in pairs {
-                walk_expr(k, lines, index);
-                walk_expr(v, lines, index);
-            }
-        }
-        ExpressionKind::StructLiteral { fields, .. } => {
-            for (_, e) in fields {
-                walk_expr(e, lines, index);
-            }
-        }
-        ExpressionKind::Lambda { params, body } => {
-            for p in params {
-                insert_name(index, p.id, p.span.clone(), &p.name);
-            }
-            walk_expr(body, lines, index);
-        }
-        ExpressionKind::IfExpr {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            walk_expr(condition, lines, index);
-            walk_expr(then_expr, lines, index);
-            walk_expr(else_expr, lines, index);
-        }
-        ExpressionKind::Match { subject, arms } => {
-            walk_expr(subject, lines, index);
-            for arm in arms {
-                walk_match_arm(arm, lines, index);
-            }
-        }
-        ExpressionKind::Range { start, end, .. } => {
-            if let Some(s) = start {
-                walk_expr(s, lines, index);
-            }
-            if let Some(e) = end {
-                walk_expr(e, lines, index);
-            }
-        }
-        ExpressionKind::Cast { expr, .. } | ExpressionKind::TypeCheck { expr, .. } => {
-            walk_expr(expr, lines, index)
-        }
-        ExpressionKind::Assign { target, value } => {
-            walk_expr(target, lines, index);
-            walk_expr(value, lines, index);
-        }
-        ExpressionKind::CompoundAssign { target, value, .. } => {
-            walk_expr(target, lines, index);
-            walk_expr(value, lines, index);
-        }
-        ExpressionKind::Block(b) => walk_block(b, lines, index),
-        ExpressionKind::Spawn(e) | ExpressionKind::Try(e) => walk_expr(e, lines, index),
-        ExpressionKind::Select(arms) => {
-            for arm in arms {
-                match &arm.kind {
-                    SelectArmKind::Recv { channel, .. } => walk_expr(channel, lines, index),
-                    SelectArmKind::Send { value, channel } => {
-                        walk_expr(value, lines, index);
-                        walk_expr(channel, lines, index);
-                    }
-                    SelectArmKind::Default => {}
+impl<'ast> AstVisitor<'ast> for NodeRangeCollector<'_> {
+    fn visit_statement(&mut self, stmt: &'ast Statement) {
+        match &stmt.kind {
+            StatementKind::ConstDecl { name, .. } | StatementKind::FnDecl { name, .. } => {
+                if let Some(range) = keyword_decl_range(self.lines, stmt.span.clone(), name) {
+                    self.index.insert(stmt.id, range);
                 }
-                walk_expr(&arm.body, lines, index);
             }
+            StatementKind::For { variable, .. } => {
+                if let Some(range) = keyword_decl_range(self.lines, stmt.span.clone(), variable) {
+                    self.index.insert(stmt.id, range);
+                }
+            }
+            _ => {}
         }
-        _ => {}
+        walk_statement(self, stmt);
     }
-}
 
-fn walk_match_arm(arm: &MatchArm, lines: &[&str], index: &mut HashMap<NodeId, Range>) {
-    walk_pattern_decl(&arm.pattern, index);
-    if let Some(g) = &arm.guard {
-        walk_expr(g, lines, index);
+    fn visit_parameter(&mut self, param: &'ast Parameter) {
+        insert_name(&mut self.index, param.id, param.span.clone(), &param.name);
+        walk_parameter(self, param);
     }
-    walk_expr(&arm.body, lines, index);
+
+    fn visit_pattern(&mut self, pattern: &'ast Pattern) {
+        match &pattern.kind {
+            PatternKind::Variable(name) | PatternKind::Binding { name, .. } => {
+                insert_name(&mut self.index, pattern.id, pattern.span.clone(), name);
+            }
+            _ => {}
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_expression(&mut self, expr: &'ast Expression) {
+        if let ExpressionKind::Identifier(name) = &expr.kind {
+            insert_name(&mut self.index, expr.id, expr.span.clone(), name);
+        }
+        walk_expression(self, expr);
+    }
 }
 
 /// Find the declaration node id at the cursor for a supported binding kind.
@@ -555,11 +382,46 @@ struct RangeIndex {
 
 fn build_member_access_ranges(analysis: &Analysis, content: &str) -> RangeIndex {
     let lines: Vec<&str> = content.lines().collect();
-    let mut index = RangeIndex::default();
-    for stmt in &analysis.program.statements {
-        collect_access_ranges_stmt(stmt, &lines, &mut index);
+    let mut collector = MemberAccessRangeCollector {
+        lines: &lines,
+        index: RangeIndex::default(),
+    };
+    collector.visit_program(&analysis.program);
+    collector.index
+}
+
+struct MemberAccessRangeCollector<'a> {
+    lines: &'a [&'a str],
+    index: RangeIndex,
+}
+
+impl<'ast> AstVisitor<'ast> for MemberAccessRangeCollector<'_> {
+    fn visit_expression(&mut self, expr: &'ast Expression) {
+        match &expr.kind {
+            ExpressionKind::FieldAccess { object, field }
+            | ExpressionKind::OptionalAccess { object, field } => {
+                if let Some(range) = member_name_range(object, field, self.lines) {
+                    self.index.by_node.insert(expr.id, range);
+                }
+            }
+            ExpressionKind::StructLiteral {
+                name: Some(owner),
+                fields,
+            } => {
+                // A named struct literal's field names are references to the struct's
+                // fields — they must be renamed too, or renaming breaks the program.
+                for (fname, value) in fields {
+                    if let Some(r) = struct_literal_field_range(fname, value, self.lines) {
+                        self.index
+                            .struct_fields
+                            .push((owner.clone(), fname.clone(), r));
+                    }
+                }
+            }
+            _ => {}
+        }
+        walk_expression(self, expr);
     }
-    index
 }
 
 /// Locate a struct-literal field NAME's range. The name sits on the field
@@ -599,178 +461,6 @@ fn struct_literal_field_range(field: &str, value: &Expression, lines: &[&str]) -
         i += 1;
     }
     None
-}
-
-fn collect_access_ranges_stmt(stmt: &Statement, lines: &[&str], index: &mut RangeIndex) {
-    match &stmt.kind {
-        StatementKind::VarDecl {
-            initializer: Some(init),
-            ..
-        } => collect_access_ranges_expr(init, lines, index),
-        StatementKind::ConstDecl { initializer, .. } => {
-            collect_access_ranges_expr(initializer, lines, index)
-        }
-        StatementKind::Expression(e) => collect_access_ranges_expr(e, lines, index),
-        StatementKind::Return(Some(e)) | StatementKind::Break(Some(e)) => {
-            collect_access_ranges_expr(e, lines, index)
-        }
-        StatementKind::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            collect_access_ranges_expr(condition, lines, index);
-            collect_access_ranges_block(then_branch, lines, index);
-            if let Some(b) = else_branch {
-                collect_access_ranges_block(b, lines, index);
-            }
-        }
-        StatementKind::While { condition, body } => {
-            collect_access_ranges_expr(condition, lines, index);
-            collect_access_ranges_block(body, lines, index);
-        }
-        StatementKind::For { iterable, body, .. } => {
-            collect_access_ranges_expr(iterable, lines, index);
-            collect_access_ranges_block(body, lines, index);
-        }
-        StatementKind::Loop { body } => collect_access_ranges_block(body, lines, index),
-        StatementKind::Block(b) => collect_access_ranges_block(b, lines, index),
-        StatementKind::FnDecl { body, .. } => collect_access_ranges_block(body, lines, index),
-        StatementKind::ClassDecl { methods, .. }
-        | StatementKind::StructDecl { methods, .. }
-        | StatementKind::ImplDecl { methods, .. } => {
-            for m in methods {
-                collect_access_ranges_stmt(m, lines, index);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_access_ranges_block(block: &Block, lines: &[&str], index: &mut RangeIndex) {
-    for stmt in &block.statements {
-        collect_access_ranges_stmt(stmt, lines, index);
-    }
-}
-
-fn collect_access_ranges_expr(expr: &Expression, lines: &[&str], index: &mut RangeIndex) {
-    if let ExpressionKind::FieldAccess { object, field }
-    | ExpressionKind::OptionalAccess { object, field } = &expr.kind
-    {
-        if let Some(range) = member_name_range(object, field, lines) {
-            index.by_node.insert(expr.id, range);
-        }
-    }
-    match &expr.kind {
-        ExpressionKind::Binary { left, right, .. } => {
-            collect_access_ranges_expr(left, lines, index);
-            collect_access_ranges_expr(right, lines, index);
-        }
-        ExpressionKind::Unary { operand, .. } => collect_access_ranges_expr(operand, lines, index),
-        ExpressionKind::Call { callee, args, .. } => {
-            collect_access_ranges_expr(callee, lines, index);
-            for a in args {
-                collect_access_ranges_expr(&a.value, lines, index);
-            }
-        }
-        ExpressionKind::MethodCall { receiver, args, .. } => {
-            collect_access_ranges_expr(receiver, lines, index);
-            for a in args {
-                collect_access_ranges_expr(&a.value, lines, index);
-            }
-        }
-        ExpressionKind::FieldAccess { object, .. }
-        | ExpressionKind::OptionalAccess { object, .. } => {
-            collect_access_ranges_expr(object, lines, index)
-        }
-        ExpressionKind::Index { object, index: idx } => {
-            collect_access_ranges_expr(object, lines, index);
-            collect_access_ranges_expr(idx, lines, index);
-        }
-        ExpressionKind::Array(items) | ExpressionKind::Tuple(items) => {
-            for e in items {
-                collect_access_ranges_expr(e, lines, index);
-            }
-        }
-        ExpressionKind::Map(pairs) => {
-            for (k, v) in pairs {
-                collect_access_ranges_expr(k, lines, index);
-                collect_access_ranges_expr(v, lines, index);
-            }
-        }
-        ExpressionKind::StructLiteral { name, fields } => {
-            // A named struct literal's field names are references to the struct's
-            // fields — they must be renamed too, or renaming breaks the program.
-            if let Some(owner) = name {
-                for (fname, value) in fields {
-                    if let Some(r) = struct_literal_field_range(fname, value, lines) {
-                        index.struct_fields.push((owner.clone(), fname.clone(), r));
-                    }
-                }
-            }
-            for (_, e) in fields {
-                collect_access_ranges_expr(e, lines, index);
-            }
-        }
-        ExpressionKind::Lambda { body, .. } => collect_access_ranges_expr(body, lines, index),
-        ExpressionKind::IfExpr {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            collect_access_ranges_expr(condition, lines, index);
-            collect_access_ranges_expr(then_expr, lines, index);
-            collect_access_ranges_expr(else_expr, lines, index);
-        }
-        ExpressionKind::Match { subject, arms } => {
-            collect_access_ranges_expr(subject, lines, index);
-            for arm in arms {
-                if let Some(g) = &arm.guard {
-                    collect_access_ranges_expr(g, lines, index);
-                }
-                collect_access_ranges_expr(&arm.body, lines, index);
-            }
-        }
-        ExpressionKind::Range { start, end, .. } => {
-            if let Some(s) = start {
-                collect_access_ranges_expr(s, lines, index);
-            }
-            if let Some(e) = end {
-                collect_access_ranges_expr(e, lines, index);
-            }
-        }
-        ExpressionKind::Cast { expr, .. } | ExpressionKind::TypeCheck { expr, .. } => {
-            collect_access_ranges_expr(expr, lines, index)
-        }
-        ExpressionKind::Assign { target, value } => {
-            collect_access_ranges_expr(target, lines, index);
-            collect_access_ranges_expr(value, lines, index);
-        }
-        ExpressionKind::CompoundAssign { target, value, .. } => {
-            collect_access_ranges_expr(target, lines, index);
-            collect_access_ranges_expr(value, lines, index);
-        }
-        ExpressionKind::Block(b) => collect_access_ranges_block(b, lines, index),
-        ExpressionKind::Spawn(e) | ExpressionKind::Try(e) => {
-            collect_access_ranges_expr(e, lines, index)
-        }
-        ExpressionKind::Select(arms) => {
-            for arm in arms {
-                match &arm.kind {
-                    SelectArmKind::Recv { channel, .. } => {
-                        collect_access_ranges_expr(channel, lines, index)
-                    }
-                    SelectArmKind::Send { value, channel } => {
-                        collect_access_ranges_expr(value, lines, index);
-                        collect_access_ranges_expr(channel, lines, index);
-                    }
-                    SelectArmKind::Default => {}
-                }
-                collect_access_ranges_expr(&arm.body, lines, index);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Range of the member name in `object.field`. The object node carries only a

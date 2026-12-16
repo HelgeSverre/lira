@@ -10,16 +10,24 @@ use crate::sema_refs;
 use crate::utils::{self, get_regex};
 use tower_lsp::lsp_types::*;
 
-/// Find the definition of the symbol at the given position.
-pub fn find_definition(uri: &Url, content: &str, position: Position) -> Option<Location> {
+/// Find the definition of the symbol at the given position, reusing a
+/// precomputed (cached) analysis when available.
+pub fn find_definition(
+    uri: &Url,
+    content: &str,
+    position: Position,
+    analysis: Option<&lirac::Analysis>,
+) -> Option<Location> {
     // Prefer scope-aware resolution: jump to the binding's actual declaration
     // rather than the first textual match. Only value bindings and struct
     // members are tracked here; type names fall through to the regex search.
-    if let Some(range) = semantic_definition(content, position) {
-        return Some(Location {
-            uri: uri.clone(),
-            range,
-        });
+    if let Some(analysis) = analysis {
+        if let Some(range) = semantic_definition(analysis, content, position) {
+            return Some(Location {
+                uri: uri.clone(),
+                range,
+            });
+        }
     }
 
     let lines: Vec<&str> = content.lines().collect();
@@ -40,22 +48,24 @@ pub fn find_definition(uri: &Url, content: &str, position: Position) -> Option<L
 }
 
 /// Resolve the declaration range under the cursor via the semantic tables.
-/// Returns `None` when the buffer fails to parse or the cursor is not on a
-/// tracked binding/member (the caller then falls back to the textual search).
-fn semantic_definition(content: &str, position: Position) -> Option<Range> {
-    let analysis = lirac::analyze(content).ok()?;
-
+/// Returns `None` when the cursor is not on a tracked binding/member (the
+/// caller then falls back to the textual search).
+fn semantic_definition(
+    analysis: &lirac::Analysis,
+    content: &str,
+    position: Position,
+) -> Option<Range> {
     // A value binding (variable, parameter, function name) resolved to a
     // scope-correct `SymbolId`.
-    if let Some(sym_id) = sema_refs::resolve_symbol_at(&analysis, content, position) {
-        if let Some(range) = sema_refs::decl_range(&analysis, content, sym_id) {
+    if let Some(sym_id) = sema_refs::resolve_symbol_at(analysis, content, position) {
+        if let Some(range) = sema_refs::decl_range(analysis, content, sym_id) {
             return Some(range);
         }
     }
 
     // A struct field or method, scoped by its owner type.
-    if let Some(key) = sema_refs::resolve_member_at(&analysis, content, position) {
-        if let Some(range) = sema_refs::member_decl_range(&analysis, content, &key) {
+    if let Some(key) = sema_refs::resolve_member_at(analysis, content, position) {
+        if let Some(range) = sema_refs::member_decl_range(analysis, content, &key) {
             return Some(range);
         }
     }
@@ -231,6 +241,11 @@ fn foo() {}
         Position { line, character }
     }
 
+    fn find_def(uri: &Url, content: &str, position: Position) -> Option<Location> {
+        let analysis = lirac::analyze(content).ok();
+        find_definition(uri, content, position, analysis.as_ref())
+    }
+
     #[test]
     fn test_goto_def_shadowed_inner_binding_jumps_to_inner() {
         // Two distinct `x` bindings: outer (line 0) and inner inside `f` (line
@@ -240,7 +255,7 @@ fn foo() {}
         let content = "let x = 1\nfn f() -> int {\n    let x = 2\n    return x\n}\nlet y = x\n";
         let uri = Url::parse("file:///test.li").unwrap();
         // Cursor on `return x` (line 3, col 11).
-        let loc = find_definition(&uri, content, pos(3, 11)).expect("resolves");
+        let loc = find_def(&uri, content, pos(3, 11)).expect("resolves");
         assert_eq!(loc.range.start.line, 2, "inner decl, got {:?}", loc.range);
     }
 
@@ -249,7 +264,7 @@ fn foo() {}
         let content = "let x = 1\nfn f() -> int {\n    let x = 2\n    return x\n}\nlet y = x\n";
         let uri = Url::parse("file:///test.li").unwrap();
         // Cursor on the outer use `let y = x` (line 5, col 8).
-        let loc = find_definition(&uri, content, pos(5, 8)).expect("resolves");
+        let loc = find_def(&uri, content, pos(5, 8)).expect("resolves");
         assert_eq!(loc.range.start.line, 0, "outer decl, got {:?}", loc.range);
     }
 
@@ -260,7 +275,7 @@ fn foo() {}
         let content = "let a = 99\nfn add(a: int, b: int) -> int {\n    return a + b\n}\n";
         let uri = Url::parse("file:///test.li").unwrap();
         // Cursor on `return a` (line 2, col 11).
-        let loc = find_definition(&uri, content, pos(2, 11)).expect("resolves");
+        let loc = find_def(&uri, content, pos(2, 11)).expect("resolves");
         assert_eq!(loc.range.start.line, 1, "param decl, got {:?}", loc.range);
     }
 
@@ -272,7 +287,7 @@ fn foo() {}
             "struct Point {\n    x: int,\n}\nfn main() {\n    let p = Point { x: 1 }\n}\n";
         let uri = Url::parse("file:///test.li").unwrap();
         // Cursor on `Point` in the literal (line 4, col 12).
-        let loc = find_definition(&uri, content, pos(4, 12)).expect("resolves");
+        let loc = find_def(&uri, content, pos(4, 12)).expect("resolves");
         assert_eq!(loc.range.start.line, 0, "struct decl, got {:?}", loc.range);
     }
 }

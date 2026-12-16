@@ -8,7 +8,8 @@
 use crate::sema_refs;
 use tower_lsp::lsp_types::*;
 
-/// Find all references to the symbol at the given position.
+/// Find all references to the symbol at the given position, reusing a
+/// precomputed (cached) analysis when available.
 ///
 /// Returns an empty vector when the buffer fails to parse or the cursor is not
 /// on a resolvable binding (e.g. a keyword, a struct field, or whitespace), so
@@ -18,15 +19,15 @@ pub fn find_references(
     content: &str,
     position: Position,
     include_declaration: bool,
+    analysis: Option<&lirac::Analysis>,
 ) -> Vec<Location> {
-    let analysis = match lirac::analyze(content) {
-        Ok(a) => a,
-        Err(_) => return vec![],
+    let Some(analysis) = analysis else {
+        return vec![];
     };
 
     // First try a variable/param/fn-name binding (resolved to a `SymbolId`).
-    if let Some(sym_id) = sema_refs::resolve_symbol_at(&analysis, content, position) {
-        return sema_refs::collect_symbol_ranges(&analysis, content, sym_id, include_declaration)
+    if let Some(sym_id) = sema_refs::resolve_symbol_at(analysis, content, position) {
+        return sema_refs::collect_symbol_ranges(analysis, content, sym_id, include_declaration)
             .into_iter()
             .map(|range| Location {
                 uri: uri.clone(),
@@ -37,8 +38,8 @@ pub fn find_references(
 
     // Otherwise the cursor may be on a struct field or method (scoped by owner
     // type), which is not a `SymbolId` but a `(owner_type, member_name)` pair.
-    if let Some(key) = sema_refs::resolve_member_at(&analysis, content, position) {
-        return sema_refs::collect_member_ranges(&analysis, content, &key, include_declaration)
+    if let Some(key) = sema_refs::resolve_member_at(analysis, content, position) {
+        return sema_refs::collect_member_ranges(analysis, content, &key, include_declaration)
             .into_iter()
             .map(|range| Location {
                 uri: uri.clone(),
@@ -60,6 +61,22 @@ mod tests {
 
     fn pos(line: u32, character: u32) -> Position {
         Position { line, character }
+    }
+
+    fn find_references(
+        uri: &Url,
+        content: &str,
+        position: Position,
+        include_declaration: bool,
+    ) -> Vec<Location> {
+        let analysis = lirac::analyze(content).ok();
+        super::find_references(
+            uri,
+            content,
+            position,
+            include_declaration,
+            analysis.as_ref(),
+        )
     }
 
     #[test]

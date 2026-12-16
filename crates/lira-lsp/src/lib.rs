@@ -14,6 +14,7 @@
 //! - Selection range (smart selection expand/shrink)
 //! - Workspace symbols (search across files)
 
+mod ast_visitor;
 mod call_hierarchy;
 mod code_actions;
 mod completion;
@@ -264,12 +265,11 @@ impl LanguageServer for LiraLanguageServer {
         let uri = params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
 
-        let content = match self.documents.get(&uri) {
-            Some(doc) => doc.content.to_string(),
-            None => return Ok(None),
+        let Some((content, analysis)) = self.analyzed(&uri) else {
+            return Ok(None);
         };
 
-        let completions = completion::get_completions(&content, position);
+        let completions = completion::get_completions(&content, position, analysis.as_deref());
         Ok(Some(CompletionResponse::Array(completions)))
     }
 
@@ -295,12 +295,11 @@ impl LanguageServer for LiraLanguageServer {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        let content = match self.documents.get(&uri) {
-            Some(doc) => doc.content.to_string(),
-            None => return Ok(None),
+        let Some((content, analysis)) = self.analyzed(&uri) else {
+            return Ok(None);
         };
 
-        let location = definition::find_definition(&uri, &content, position);
+        let location = definition::find_definition(&uri, &content, position, analysis.as_deref());
         Ok(location.map(GotoDefinitionResponse::Scalar))
     }
 
@@ -324,12 +323,17 @@ impl LanguageServer for LiraLanguageServer {
         let position = params.text_document_position.position;
         let include_declaration = params.context.include_declaration;
 
-        let content = match self.documents.get(&uri) {
-            Some(doc) => doc.content.to_string(),
-            None => return Ok(None),
+        let Some((content, analysis)) = self.analyzed(&uri) else {
+            return Ok(None);
         };
 
-        let refs = references::find_references(&uri, &content, position, include_declaration);
+        let refs = references::find_references(
+            &uri,
+            &content,
+            position,
+            include_declaration,
+            analysis.as_deref(),
+        );
         if refs.is_empty() {
             Ok(None)
         } else {
@@ -432,12 +436,17 @@ impl LanguageServer for LiraLanguageServer {
         let position = params.text_document_position.position;
         let new_name = params.new_name;
 
-        let content = match self.documents.get(&uri) {
-            Some(doc) => doc.content.to_string(),
-            None => return Ok(None),
+        let Some((content, analysis)) = self.analyzed(&uri) else {
+            return Ok(None);
         };
 
-        Ok(rename::rename(&uri, &content, position, &new_name))
+        Ok(rename::rename(
+            &uri,
+            &content,
+            position,
+            &new_name,
+            analysis.as_deref(),
+        ))
     }
 
     async fn prepare_call_hierarchy(
@@ -522,12 +531,12 @@ impl LanguageServer for LiraLanguageServer {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        let content = match self.documents.get(&uri) {
-            Some(doc) => doc.content.to_string(),
-            None => return Ok(None),
+        let Some((content, analysis)) = self.analyzed(&uri) else {
+            return Ok(None);
         };
 
-        let highlights = document_highlight::get_document_highlights(&content, position);
+        let highlights =
+            document_highlight::get_document_highlights(&content, position, analysis.as_deref());
         if highlights.is_empty() {
             Ok(None)
         } else {
@@ -585,12 +594,67 @@ impl LanguageServer for LiraLanguageServer {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        let content = match self.documents.get(&uri) {
-            Some(doc) => doc.content.to_string(),
-            None => return Ok(None),
+        let Some((content, analysis)) = self.analyzed(&uri) else {
+            return Ok(None);
         };
 
-        let location = type_definition::find_type_definition(&uri, &content, position);
+        let location =
+            type_definition::find_type_definition(&uri, &content, position, analysis.as_deref());
         Ok(location.map(GotoDefinitionResponse::Scalar))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower_lsp::LspService;
+
+    #[tokio::test]
+    async fn analyzed_caches_per_version_and_invalidates_on_edit() {
+        let (service, _socket) = LspService::new(LiraLanguageServer::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///cache_test.li").unwrap();
+
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "lira".to_string(),
+                    version: 1,
+                    text: "let x = 1\nlet y = x\n".to_string(),
+                },
+            })
+            .await;
+
+        let (_, first) = server.analyzed(&uri).expect("open doc");
+        let first_arc = first.expect("valid code analyzes");
+
+        let (_, second) = server.analyzed(&uri).expect("open doc");
+        let second_arc = second.expect("cached analysis");
+        assert!(
+            Arc::ptr_eq(&first_arc, &second_arc),
+            "repeated requests for the same version must reuse the cached Arc<Analysis>"
+        );
+
+        server
+            .did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: uri.clone(),
+                    version: 2,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: "let x = 2\nlet y = x\n".to_string(),
+                }],
+            })
+            .await;
+
+        let (_, third) = server.analyzed(&uri).expect("open doc");
+        let third_arc = third.expect("recomputed analysis");
+        assert!(
+            !Arc::ptr_eq(&first_arc, &third_arc),
+            "did_change must invalidate the cached Arc<Analysis>"
+        );
     }
 }

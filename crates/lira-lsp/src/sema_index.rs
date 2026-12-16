@@ -8,10 +8,8 @@
 //! is computed from its own start span plus its children's extents and the
 //! source text for leaf tokens.
 
-use lirac::ast::{
-    Argument, Block, Expression, ExpressionKind, MatchArm, Pattern, PatternKind, Program,
-    SelectArmKind, Statement, StatementKind,
-};
+use crate::ast_visitor::{walk_expression, walk_statement, AstVisitor};
+use lirac::ast::{Expression, ExpressionKind, PatternKind, Program, Statement, StatementKind};
 
 /// A 1-indexed source position, matching the convention of AST spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,71 +76,48 @@ pub fn binding_at<'a>(
 ) -> Option<BindingAtCursor<'a>> {
     let lines: Vec<&str> = source.lines().collect();
     let word = word_at(&lines, cursor)?;
-    for stmt in &program.statements {
-        if let Some(b) = binding_in_statement(stmt, &lines, cursor, &word) {
-            return Some(b);
-        }
-    }
-    None
+    let mut finder = BindingFinder {
+        cursor,
+        word: &word,
+        found: None,
+    };
+    finder.visit_program(program);
+    finder.found
 }
 
-fn binding_in_statement<'a>(
-    stmt: &'a Statement,
-    lines: &[&str],
+struct BindingFinder<'ast, 'w> {
     cursor: Cursor,
-    word: &str,
-) -> Option<BindingAtCursor<'a>> {
-    match &stmt.kind {
-        StatementKind::VarDecl {
+    word: &'w str,
+    found: Option<BindingAtCursor<'ast>>,
+}
+
+impl<'ast> AstVisitor<'ast> for BindingFinder<'ast, '_> {
+    fn visit_statement(&mut self, stmt: &'ast Statement) {
+        if self.found.is_some() {
+            return;
+        }
+        if let StatementKind::VarDecl {
             pattern,
             initializer,
             ..
-        } => {
+        } = &stmt.kind
+        {
             if let PatternKind::Variable(name) = &pattern.kind {
-                if name == word && cursor.line == pattern.span.line {
-                    return Some(BindingAtCursor {
+                if name == self.word && self.cursor.line == pattern.span.line {
+                    self.found = Some(BindingAtCursor {
                         name: name.clone(),
                         init: initializer.as_ref(),
                     });
+                    return;
                 }
             }
-            None
         }
-        StatementKind::FnDecl { body, .. } | StatementKind::Loop { body } => {
-            binding_in_block(body, lines, cursor, word)
-        }
-        StatementKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => binding_in_block(then_branch, lines, cursor, word).or_else(|| {
-            else_branch
-                .as_ref()
-                .and_then(|b| binding_in_block(b, lines, cursor, word))
-        }),
-        StatementKind::While { body, .. } | StatementKind::For { body, .. } => {
-            binding_in_block(body, lines, cursor, word)
-        }
-        StatementKind::Block(b) => binding_in_block(b, lines, cursor, word),
-        StatementKind::ClassDecl { methods, .. }
-        | StatementKind::StructDecl { methods, .. }
-        | StatementKind::ImplDecl { methods, .. } => methods
-            .iter()
-            .find_map(|m| binding_in_statement(m, lines, cursor, word)),
-        _ => None,
+        walk_statement(self, stmt);
     }
-}
 
-fn binding_in_block<'a>(
-    block: &'a Block,
-    lines: &[&str],
-    cursor: Cursor,
-    word: &str,
-) -> Option<BindingAtCursor<'a>> {
-    block
-        .statements
-        .iter()
-        .find_map(|s| binding_in_statement(s, lines, cursor, word))
+    fn visit_expression(&mut self, _expr: &'ast Expression) {
+        // Bindings live in statements/blocks; skip descending into expressions.
+    }
 }
 
 /// The identifier word at a 1-indexed cursor, if any.
@@ -158,195 +133,51 @@ fn word_at(lines: &[&str], cursor: Cursor) -> Option<String> {
 pub fn expr_at<'a>(program: &'a Program, source: &str, cursor: Cursor) -> Option<&'a Expression> {
     let lines: Vec<&str> = source.lines().collect();
     let target = Point::from_cursor(cursor);
-    for stmt in &program.statements {
-        if let Some(found) = expr_in_statement(stmt, &lines, target) {
-            return Some(found);
-        }
-    }
-    None
+    let mut finder = ExprFinder {
+        lines: &lines,
+        target,
+        found: None,
+    };
+    finder.visit_program(program);
+    finder.found
 }
 
-fn expr_in_statement<'a>(
-    stmt: &'a Statement,
-    lines: &[&str],
+struct ExprFinder<'ast, 'src> {
+    lines: &'src [&'src str],
     target: Point,
-) -> Option<&'a Expression> {
-    match &stmt.kind {
-        StatementKind::VarDecl { initializer, .. } => initializer
-            .as_ref()
-            .and_then(|e| expr_in_expr(e, lines, target)),
-        StatementKind::ConstDecl { initializer, .. } => expr_in_expr(initializer, lines, target),
-        StatementKind::Expression(e) => expr_in_expr(e, lines, target),
-        StatementKind::Return(Some(e)) => expr_in_expr(e, lines, target),
-        StatementKind::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => expr_in_expr(condition, lines, target)
-            .or_else(|| expr_in_block(then_branch, lines, target))
-            .or_else(|| {
-                else_branch
-                    .as_ref()
-                    .and_then(|b| expr_in_block(b, lines, target))
-            }),
-        StatementKind::While { condition, body } => {
-            expr_in_expr(condition, lines, target).or_else(|| expr_in_block(body, lines, target))
+    found: Option<&'ast Expression>,
+}
+
+impl<'ast> AstVisitor<'ast> for ExprFinder<'ast, '_> {
+    fn visit_statement(&mut self, stmt: &'ast Statement) {
+        if self.found.is_some() {
+            return;
         }
-        StatementKind::For { iterable, body, .. } => {
-            expr_in_expr(iterable, lines, target).or_else(|| expr_in_block(body, lines, target))
-        }
-        StatementKind::Loop { body } => expr_in_block(body, lines, target),
-        StatementKind::Break(Some(e)) => expr_in_expr(e, lines, target),
-        StatementKind::Block(b) => expr_in_block(b, lines, target),
-        StatementKind::FnDecl { body, .. } => expr_in_block(body, lines, target),
-        StatementKind::ClassDecl { methods, .. }
-        | StatementKind::StructDecl { methods, .. }
-        | StatementKind::ImplDecl { methods, .. } => methods
-            .iter()
-            .find_map(|m| expr_in_statement(m, lines, target)),
-        _ => None,
+        walk_statement(self, stmt);
     }
-}
 
-fn expr_in_block<'a>(block: &'a Block, lines: &[&str], target: Point) -> Option<&'a Expression> {
-    block
-        .statements
-        .iter()
-        .find_map(|s| expr_in_statement(s, lines, target))
-}
-
-/// Recurse into an expression. Children are visited first so the deepest
-/// containing node wins; if no child contains the cursor but the expression's
-/// own extent does, the expression itself is returned.
-fn expr_in_expr<'a>(expr: &'a Expression, lines: &[&str], target: Point) -> Option<&'a Expression> {
-    // Visit children first (deepest match wins).
-    if let Some(found) = expr_in_children(expr, lines, target) {
-        return Some(found);
-    }
-    if expr_extent(expr, lines).contains(target) {
-        return Some(expr);
-    }
-    None
-}
-
-fn expr_in_args<'a>(args: &'a [Argument], lines: &[&str], target: Point) -> Option<&'a Expression> {
-    args.iter()
-        .find_map(|a| expr_in_expr(&a.value, lines, target))
-}
-
-fn expr_in_children<'a>(
-    expr: &'a Expression,
-    lines: &[&str],
-    target: Point,
-) -> Option<&'a Expression> {
-    match &expr.kind {
-        ExpressionKind::Binary { left, right, .. } => {
-            expr_in_expr(left, lines, target).or_else(|| expr_in_expr(right, lines, target))
+    /// Recurse into an expression. Children are visited first so the deepest
+    /// containing node wins; if no child contains the cursor but the
+    /// expression's own extent does, the expression itself is recorded.
+    fn visit_expression(&mut self, expr: &'ast Expression) {
+        if self.found.is_some() {
+            return;
         }
-        ExpressionKind::Unary { operand, .. } => expr_in_expr(operand, lines, target),
-        ExpressionKind::Call { callee, args, .. } => {
-            expr_in_args(args, lines, target).or_else(|| expr_in_expr(callee, lines, target))
-        }
-        ExpressionKind::MethodCall { receiver, args, .. } => {
-            expr_in_args(args, lines, target).or_else(|| expr_in_expr(receiver, lines, target))
-        }
-        ExpressionKind::FieldAccess { object, .. }
-        | ExpressionKind::OptionalAccess { object, .. } => {
-            // The object shares this node's start span; only descend into it when
-            // the cursor falls within the object's own (narrower) extent so that
-            // the field portion resolves to the FieldAccess node itself.
-            let obj_extent = expr_extent(object, lines);
-            if obj_extent.contains(target) {
-                expr_in_expr(object, lines, target)
-            } else {
-                None
+        match &expr.kind {
+            ExpressionKind::FieldAccess { object, .. }
+            | ExpressionKind::OptionalAccess { object, .. } => {
+                // The object shares this node's start span; only descend into it when
+                // the cursor falls within the object's own (narrower) extent so that
+                // the field portion resolves to the FieldAccess node itself.
+                if expr_extent(object, self.lines).contains(self.target) {
+                    self.visit_expression(object);
+                }
             }
+            _ => walk_expression(self, expr),
         }
-        ExpressionKind::Index { object, index } => {
-            expr_in_expr(index, lines, target).or_else(|| expr_in_expr(object, lines, target))
+        if self.found.is_none() && expr_extent(expr, self.lines).contains(self.target) {
+            self.found = Some(expr);
         }
-        ExpressionKind::Array(items) | ExpressionKind::Tuple(items) => {
-            items.iter().find_map(|e| expr_in_expr(e, lines, target))
-        }
-        ExpressionKind::Map(pairs) => pairs.iter().find_map(|(k, v)| {
-            expr_in_expr(k, lines, target).or_else(|| expr_in_expr(v, lines, target))
-        }),
-        ExpressionKind::StructLiteral { fields, .. } => fields
-            .iter()
-            .find_map(|(_, e)| expr_in_expr(e, lines, target)),
-        ExpressionKind::Lambda { body, .. } => expr_in_expr(body, lines, target),
-        ExpressionKind::IfExpr {
-            condition,
-            then_expr,
-            else_expr,
-        } => expr_in_expr(condition, lines, target)
-            .or_else(|| expr_in_expr(then_expr, lines, target))
-            .or_else(|| expr_in_expr(else_expr, lines, target)),
-        ExpressionKind::Match { subject, arms } => {
-            expr_in_expr(subject, lines, target).or_else(|| {
-                arms.iter()
-                    .find_map(|a| expr_in_match_arm(a, lines, target))
-            })
-        }
-        ExpressionKind::Range { start, end, .. } => start
-            .as_ref()
-            .and_then(|e| expr_in_expr(e, lines, target))
-            .or_else(|| end.as_ref().and_then(|e| expr_in_expr(e, lines, target))),
-        ExpressionKind::Cast { expr, .. } | ExpressionKind::TypeCheck { expr, .. } => {
-            expr_in_expr(expr, lines, target)
-        }
-        ExpressionKind::Assign { target: t, value } => {
-            expr_in_expr(value, lines, target).or_else(|| expr_in_expr(t, lines, target))
-        }
-        ExpressionKind::CompoundAssign {
-            target: t, value, ..
-        } => expr_in_expr(value, lines, target).or_else(|| expr_in_expr(t, lines, target)),
-        ExpressionKind::Block(b) => expr_in_block_expr(b, lines, target),
-        ExpressionKind::Spawn(e) | ExpressionKind::Try(e) => expr_in_expr(e, lines, target),
-        ExpressionKind::Select(arms) => arms.iter().find_map(|arm| {
-            let from_kind = match &arm.kind {
-                SelectArmKind::Recv { channel, .. } => expr_in_expr(channel, lines, target),
-                SelectArmKind::Send { value, channel } => expr_in_expr(value, lines, target)
-                    .or_else(|| expr_in_expr(channel, lines, target)),
-                SelectArmKind::Default => None,
-            };
-            from_kind.or_else(|| expr_in_expr(&arm.body, lines, target))
-        }),
-        _ => None,
-    }
-}
-
-fn expr_in_block_expr<'a>(
-    block: &'a Block,
-    lines: &[&str],
-    target: Point,
-) -> Option<&'a Expression> {
-    block
-        .statements
-        .iter()
-        .find_map(|s| expr_in_statement(s, lines, target))
-}
-
-fn expr_in_match_arm<'a>(
-    arm: &'a MatchArm,
-    lines: &[&str],
-    target: Point,
-) -> Option<&'a Expression> {
-    arm.guard
-        .as_ref()
-        .and_then(|g| expr_in_expr(g, lines, target))
-        .or_else(|| expr_in_pattern(&arm.pattern, lines, target))
-        .or_else(|| expr_in_expr(&arm.body, lines, target))
-}
-
-fn expr_in_pattern<'a>(
-    pattern: &'a Pattern,
-    lines: &[&str],
-    target: Point,
-) -> Option<&'a Expression> {
-    match &pattern.kind {
-        PatternKind::Literal(e) => expr_in_expr(e, lines, target),
-        _ => None,
     }
 }
 
@@ -360,106 +191,49 @@ fn expr_extent(expr: &Expression, lines: &[&str]) -> Extent {
         line: expr.span.line,
         column: expr.span.column,
     };
-
-    let mut end = leaf_end(expr, lines, start);
-
-    let mut extend = |e: &Expression| {
-        let child = expr_extent(e, lines);
-        if child.end > end {
-            end = child.end;
-        }
+    let mut collector = ExtentCollector {
+        lines,
+        end: leaf_end(expr, lines, start),
     };
+    collector.visit_expression(expr);
+    Extent {
+        start,
+        end: collector.end,
+    }
+}
 
-    match &expr.kind {
-        ExpressionKind::Binary { left, right, .. } => {
-            extend(left);
-            extend(right);
+struct ExtentCollector<'src> {
+    lines: &'src [&'src str],
+    end: Point,
+}
+
+impl<'ast> AstVisitor<'ast> for ExtentCollector<'_> {
+    fn visit_expression(&mut self, expr: &'ast Expression) {
+        let start = Point {
+            line: expr.span.line,
+            column: expr.span.column,
+        };
+        let leaf = leaf_end(expr, self.lines, start);
+        if leaf > self.end {
+            self.end = leaf;
         }
-        ExpressionKind::Unary { operand, .. } => extend(operand),
-        ExpressionKind::Call { callee, args, .. } => {
-            extend(callee);
-            for a in args {
-                extend(&a.value);
-            }
-        }
-        ExpressionKind::MethodCall { receiver, args, .. } => {
-            extend(receiver);
-            for a in args {
-                extend(&a.value);
-            }
-        }
-        ExpressionKind::FieldAccess { object, field }
-        | ExpressionKind::OptionalAccess { object, field } => {
-            extend(object);
+        if let ExpressionKind::FieldAccess { object, field }
+        | ExpressionKind::OptionalAccess { object, field } = &expr.kind
+        {
             // Extend past `.field`. The object's end + 1 (dot) gives the field
             // start; advance by the field name length.
-            let obj_end = expr_extent(object, lines).end;
+            let obj_end = expr_extent(object, self.lines).end;
             let field_end = Point {
                 line: obj_end.line,
                 column: obj_end.column + 1 + field.chars().count(),
             };
-            if field_end > end {
-                end = field_end;
+            if field_end > self.end {
+                self.end = field_end;
             }
+            return;
         }
-        ExpressionKind::Index { object, index } => {
-            extend(object);
-            extend(index);
-        }
-        ExpressionKind::Array(items) | ExpressionKind::Tuple(items) => {
-            for e in items {
-                extend(e);
-            }
-        }
-        ExpressionKind::Map(pairs) => {
-            for (k, v) in pairs {
-                extend(k);
-                extend(v);
-            }
-        }
-        ExpressionKind::StructLiteral { fields, .. } => {
-            for (_, e) in fields {
-                extend(e);
-            }
-        }
-        ExpressionKind::Lambda { body, .. } => extend(body),
-        ExpressionKind::IfExpr {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            extend(condition);
-            extend(then_expr);
-            extend(else_expr);
-        }
-        ExpressionKind::Match { subject, arms } => {
-            extend(subject);
-            for arm in arms {
-                extend(&arm.body);
-            }
-        }
-        ExpressionKind::Range { start, end: e, .. } => {
-            if let Some(s) = start {
-                extend(s);
-            }
-            if let Some(e) = e {
-                extend(e);
-            }
-        }
-        ExpressionKind::Cast { expr, .. } | ExpressionKind::TypeCheck { expr, .. } => extend(expr),
-        ExpressionKind::Assign { target, value } => {
-            extend(target);
-            extend(value);
-        }
-        ExpressionKind::CompoundAssign { target, value, .. } => {
-            extend(target);
-            extend(value);
-        }
-        ExpressionKind::Spawn(e) | ExpressionKind::Try(e) => extend(e),
-        _ => {}
+        walk_expression(self, expr);
     }
-
-    Extent { start, end }
 }
 
 /// Compute the end point of a leaf token (identifier / literal / keyword-ish

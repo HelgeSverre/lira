@@ -2,11 +2,26 @@
 //!
 //! Navigates to the type definition of a variable or expression.
 
+use crate::sema_index::{self, Cursor};
 use crate::utils::{self, get_regex};
+use lirac::checker::Type;
 use tower_lsp::lsp_types::*;
 
-/// Find the type definition for the symbol at position
-pub fn find_type_definition(uri: &Url, content: &str, position: Position) -> Option<Location> {
+/// Find the type definition for the symbol at position, reusing a precomputed
+/// (cached) analysis when available.
+pub fn find_type_definition(
+    uri: &Url,
+    content: &str,
+    position: Position,
+    analysis: Option<&lirac::Analysis>,
+) -> Option<Location> {
+    // Prefer semantic type resolution when cached analysis is available.
+    if let Some(analysis) = analysis {
+        if let Some(type_name) = semantic_type_name(analysis, content, position) {
+            return find_type_location(uri, content, &type_name);
+        }
+    }
+
     let lines: Vec<&str> = content.lines().collect();
     let line_idx = position.line as usize;
 
@@ -25,6 +40,32 @@ pub fn find_type_definition(uri: &Url, content: &str, position: Position) -> Opt
 
     // Now find the definition of that type
     find_type_location(uri, content, &type_name)
+}
+
+/// Extract a nominal user-defined type name for the expression or binding under
+/// the cursor from the cached semantic tables.
+fn semantic_type_name(
+    analysis: &lirac::Analysis,
+    content: &str,
+    position: Position,
+) -> Option<String> {
+    let cursor = Cursor::from_lsp(position.line, position.character);
+    let ty = sema_index::expr_at(&analysis.program, content, cursor)
+        .and_then(|expr| analysis.sema.expr_types.get(&expr.id))
+        .or_else(|| {
+            sema_index::binding_at(&analysis.program, content, cursor)
+                .and_then(|b| b.init)
+                .and_then(|init| analysis.sema.expr_types.get(&init.id))
+        })?;
+    nominal_type_name(ty)
+}
+
+fn nominal_type_name(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Struct(name) | Type::Class(name) | Type::Enum(name) => Some(extract_base_type(name)),
+        Type::Optional(inner) | Type::Array(inner) => nominal_type_name(inner),
+        _ => None,
+    }
 }
 
 /// Find the type of a symbol by searching for its declaration
@@ -166,6 +207,11 @@ fn find_type_location(uri: &Url, content: &str, type_name: &str) -> Option<Locat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_type_definition(uri: &Url, content: &str, position: Position) -> Option<Location> {
+        let analysis = lirac::analyze(content).ok();
+        super::find_type_definition(uri, content, position, analysis.as_ref())
+    }
 
     #[test]
     fn test_explicit_type_annotation() {

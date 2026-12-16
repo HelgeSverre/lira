@@ -27,8 +27,13 @@ static CONST_RE: LazyLock<Regex> =
 static VAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:let|var)\s+([a-z_][a-zA-Z0-9_]*)\s*[=:]").unwrap());
 
-/// Get completions at a position in the document
-pub fn get_completions(content: &str, position: Position) -> Vec<CompletionItem> {
+/// Get completions at a position in the document, reusing a cached analysis
+/// when available.
+pub fn get_completions(
+    content: &str,
+    position: Position,
+    analysis: Option<&lirac::Analysis>,
+) -> Vec<CompletionItem> {
     let mut completions = Vec::new();
 
     // Get the line and determine context
@@ -47,7 +52,7 @@ pub fn get_completions(content: &str, position: Position) -> Vec<CompletionItem>
 
     // Member completion: if the cursor is in a `<receiver>.<prefix>` context,
     // resolve the receiver's type and offer its fields + methods.
-    if let Some(member_completions) = member_completions(content, position, line, col) {
+    if let Some(member_completions) = member_completions(content, position, line, col, analysis) {
         return member_completions;
     }
 
@@ -162,19 +167,39 @@ fn member_completions(
     position: Position,
     line: &str,
     col: usize,
+    cached_analysis: Option<&lirac::Analysis>,
 ) -> Option<Vec<CompletionItem>> {
     let ctx = detect_member_context(line, col)?;
-
-    // A trailing `.` (or `.prefix`) typically fails to parse, which would
-    // discard the whole AST/sema. Blank out the `.` + member prefix on the
-    // cursor line so the receiver parses as a bare expression, then analyze.
-    let patched = blank_member_access(content, position.line as usize, ctx.dot_col, col);
-    let analysis = lirac::analyze(&patched).ok()?;
 
     // Resolve the receiver expression: place the cursor just before the `.` so it
     // lands on the last character of the receiver expression.
     let receiver_cursor = Cursor::from_lsp(position.line, ctx.dot_col.saturating_sub(1) as u32);
-    let receiver = sema_index::expr_at(&analysis.program, &patched, receiver_cursor)?;
+
+    // Try the cached analysis first when the buffer already parsed cleanly
+    // (e.g. `p.a` where `a` is a valid identifier after `.`).
+    if let Some(analysis) = cached_analysis {
+        if let Some(items) =
+            member_completions_from_analysis(analysis, content, receiver_cursor, &ctx.prefix)
+        {
+            return Some(items);
+        }
+    }
+
+    // A trailing `.` (or incomplete `.prefix`) typically fails to parse, which
+    // discards the whole AST/sema. Blank out the `.` + member prefix on the
+    // cursor line so the receiver parses as a bare expression, then analyze.
+    let patched = blank_member_access(content, position.line as usize, ctx.dot_col, col);
+    let analysis = lirac::analyze(&patched).ok()?;
+    member_completions_from_analysis(&analysis, &patched, receiver_cursor, &ctx.prefix)
+}
+
+fn member_completions_from_analysis(
+    analysis: &lirac::Analysis,
+    source: &str,
+    receiver_cursor: Cursor,
+    prefix: &str,
+) -> Option<Vec<CompletionItem>> {
+    let receiver = sema_index::expr_at(&analysis.program, source, receiver_cursor)?;
     let recv_ty = analysis.sema.expr_types.get(&receiver.id)?;
 
     let type_name = type_member_key(recv_ty)?;
@@ -182,12 +207,12 @@ fn member_completions(
 
     let mut items: Vec<CompletionItem> = Vec::new();
     for field in &members.fields {
-        if matches_prefix(&field.name, &ctx.prefix) {
+        if matches_prefix(&field.name, prefix) {
             items.push(field_completion(field));
         }
     }
     for method in &members.methods {
-        if matches_prefix(&method.name, &ctx.prefix) {
+        if matches_prefix(&method.name, prefix) {
             items.push(method_completion(method));
         }
     }
@@ -702,6 +727,11 @@ mod tests {
         assert!(matches_prefix("fn", "f"));
         assert!(matches_prefix("function", "Fun"));
         assert!(!matches_prefix("fn", "x"));
+    }
+
+    fn get_completions(content: &str, position: Position) -> Vec<CompletionItem> {
+        let analysis = lirac::analyze(content).ok();
+        super::get_completions(content, position, analysis.as_ref())
     }
 
     #[test]
