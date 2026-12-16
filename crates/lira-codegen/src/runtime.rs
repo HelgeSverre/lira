@@ -1,9 +1,10 @@
-//! Declarations for the symbols exported by `liblira_rt`.
+//! Declarations for the symbols exported by `liblira_rt` and `lira_native_runtime`.
 //!
-//! The signatures here are the single source of truth on the Rust side; they
-//! must stay in step with `runtime/lira_rt.h`. A mismatch would be a silent ABI
-//! break, so the JIT re-exports the same list through `jit::runtime_symbols`
-//! and the linker checks it again for AOT builds.
+//! The tables here are the single source of truth on the Rust side for both
+//! Cranelift call signatures and JIT symbol registration; they must stay in
+//! step with `runtime/lira_rt.h`. A mismatch would be a silent ABI break, so
+//! the JIT registers the exact list produced here and the linker checks it
+//! again for AOT builds.
 
 use cranelift_codegen::ir::{types, AbiParam, Signature, Type as ClifType};
 use cranelift_codegen::isa::CallConv;
@@ -37,9 +38,9 @@ impl Ty {
 
 /// Lira-visible types a built-in can take or return.
 ///
-/// Everything here is expressed in the language's own types, so `lower.rs` can
-/// coerce each argument to the declared type and hand the result back without a
-/// per-builtin special case.
+/// Everything here is expressed in the language's own types, so the lowering
+/// pass can coerce each argument to the declared type and hand the result back
+/// without a per-builtin special case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sig {
     Int,
@@ -98,155 +99,176 @@ pub struct Builtin {
     pub ret: Sig,
 }
 
-macro_rules! builtins {
-    ($(($name:literal, $symbol:literal, [$($param:ident),*], $ret:ident)),* $(,)?) => {
+/// Declare Lira built-ins once, generating both [`BUILTINS`] (for Cranelift
+/// lowering and signatures) and `builtin_jit_symbols` (for JIT address
+/// registration).
+///
+/// Each entry specifies `c <symbol>` for symbols exported by `liblira_rt` or
+/// `rust <symbol>` for symbols exported by `lira_native_runtime`.
+macro_rules! define_builtins {
+    ($(($name:literal, $origin:ident $symbol:ident, [$($param:ident),*], $ret:ident)),* $(,)?) => {
         pub const BUILTINS: &[Builtin] = &[
             $(Builtin {
                 name: $name,
-                symbol: $symbol,
+                symbol: stringify!($symbol),
                 params: &[$(Sig::$param),*],
                 ret: Sig::$ret,
             }),*
         ];
+
+        fn builtin_jit_symbols() -> Vec<(&'static str, *const u8)> {
+            vec![
+                $((stringify!($symbol), define_builtins!(@addr $origin $symbol))),*
+            ]
+        }
+    };
+    (@addr c $symbol:ident) => {{
+        extern "C" {
+            fn $symbol();
+        }
+        $symbol as *const u8
+    }};
+    (@addr rust $symbol:ident) => {
+        lira_native_runtime::$symbol as *const u8
     };
 }
 
-builtins! {
+define_builtins! {
     // ---- Math -----------------------------------------------------------
     // `sqrt`, `abs`, `floor`, `ceil` and `trunc` are lowered to Cranelift
     // instructions instead and never reach this table.
-    ("pow", "lira_rt_math_pow", [Float, Float], Float),
-    ("exp", "lira_rt_math_exp", [Float], Float),
-    ("ln", "lira_rt_math_ln", [Float], Float),
-    ("log10", "lira_rt_math_log10", [Float], Float),
-    ("log2", "lira_rt_math_log2", [Float], Float),
-    ("sin", "lira_rt_math_sin", [Float], Float),
-    ("cos", "lira_rt_math_cos", [Float], Float),
-    ("tan", "lira_rt_math_tan", [Float], Float),
-    ("asin", "lira_rt_math_asin", [Float], Float),
-    ("acos", "lira_rt_math_acos", [Float], Float),
-    ("atan", "lira_rt_math_atan", [Float], Float),
-    ("atan2", "lira_rt_math_atan2", [Float, Float], Float),
-    ("sinh", "lira_rt_math_sinh", [Float], Float),
-    ("cosh", "lira_rt_math_cosh", [Float], Float),
-    ("tanh", "lira_rt_math_tanh", [Float], Float),
-    ("round", "lira_rt_math_round", [Float], Float),
+    ("pow", c lira_rt_math_pow, [Float, Float], Float),
+    ("exp", c lira_rt_math_exp, [Float], Float),
+    ("ln", c lira_rt_math_ln, [Float], Float),
+    ("log10", c lira_rt_math_log10, [Float], Float),
+    ("log2", c lira_rt_math_log2, [Float], Float),
+    ("sin", c lira_rt_math_sin, [Float], Float),
+    ("cos", c lira_rt_math_cos, [Float], Float),
+    ("tan", c lira_rt_math_tan, [Float], Float),
+    ("asin", c lira_rt_math_asin, [Float], Float),
+    ("acos", c lira_rt_math_acos, [Float], Float),
+    ("atan", c lira_rt_math_atan, [Float], Float),
+    ("atan2", c lira_rt_math_atan2, [Float, Float], Float),
+    ("sinh", c lira_rt_math_sinh, [Float], Float),
+    ("cosh", c lira_rt_math_cosh, [Float], Float),
+    ("tanh", c lira_rt_math_tanh, [Float], Float),
+    ("round", c lira_rt_math_round, [Float], Float),
 
     // ---- Strings --------------------------------------------------------
-    ("str_char_code", "lira_rt_str_char_code", [Str, Int], Int),
-    ("str_from_char_code", "lira_rt_str_from_char_code", [Int], Str),
-    ("str_to_upper", "lira_rt_str_to_upper", [Str], Str),
-    ("str_to_lower", "lira_rt_str_to_lower", [Str], Str),
-    ("str_substring", "lira_rt_str_substring", [Str, Int, Int], Str),
-    ("str_index_of", "lira_rt_str_index_of", [Str, Str], Int),
-    ("str_split", "lira_rt_str_split", [Str, Str], StrArray),
-    ("str_trim", "lira_rt_str_trim", [Str], Str),
-    ("str_trim_start", "lira_rt_str_trim_start", [Str], Str),
-    ("str_trim_end", "lira_rt_str_trim_end", [Str], Str),
+    ("str_char_code", c lira_rt_str_char_code, [Str, Int], Int),
+    ("str_from_char_code", c lira_rt_str_from_char_code, [Int], Str),
+    ("str_to_upper", c lira_rt_str_to_upper, [Str], Str),
+    ("str_to_lower", c lira_rt_str_to_lower, [Str], Str),
+    ("str_substring", c lira_rt_str_substring, [Str, Int, Int], Str),
+    ("str_index_of", c lira_rt_str_index_of, [Str, Str], Int),
+    ("str_split", c lira_rt_str_split, [Str, Str], StrArray),
+    ("str_trim", c lira_rt_str_trim, [Str], Str),
+    ("str_trim_start", c lira_rt_str_trim_start, [Str], Str),
+    ("str_trim_end", c lira_rt_str_trim_end, [Str], Str),
 
     // ---- Time -----------------------------------------------------------
-    ("time_ms", "lira_rt_time_ms", [], Int),
-    ("time_secs", "lira_rt_time_secs", [], Int),
-    ("time_micros", "lira_rt_time_micros", [], Int),
-    ("time_nanos", "lira_rt_time_nanos", [], Int),
-    ("sleep", "lira_rt_sleep", [Int], Void),
-    ("time_format_iso", "lira_rt_time_format_iso", [Int], Str),
-    ("time_parse_iso", "lira_rt_time_parse_iso", [Str], Int),
-    ("time_timezone_offset", "lira_rt_time_timezone_offset", [], Int),
-    ("time_components", "lira_rt_time_components", [Int], IntArray),
+    ("time_ms", c lira_rt_time_ms, [], Int),
+    ("time_secs", c lira_rt_time_secs, [], Int),
+    ("time_micros", c lira_rt_time_micros, [], Int),
+    ("time_nanos", c lira_rt_time_nanos, [], Int),
+    ("sleep", c lira_rt_sleep, [Int], Void),
+    ("time_format_iso", c lira_rt_time_format_iso, [Int], Str),
+    ("time_parse_iso", c lira_rt_time_parse_iso, [Str], Int),
+    ("time_timezone_offset", c lira_rt_time_timezone_offset, [], Int),
+    ("time_components", c lira_rt_time_components, [Int], IntArray),
     (
         "time_from_components",
-        "lira_rt_time_from_components",
+        c lira_rt_time_from_components,
         [Int, Int, Int, Int, Int, Int],
         Int
     ),
-    ("time_format", "lira_rt_time_format", [Int, Str], Str),
+    ("time_format", c lira_rt_time_format, [Int, Str], Str),
 
     // ---- Random ---------------------------------------------------------
-    ("random", "lira_rt_random", [], Float),
-    ("random_int", "lira_rt_random_int", [Int, Int], Int),
+    ("random", c lira_rt_random, [], Float),
+    ("random_int", c lira_rt_random_int, [Int, Int], Int),
 
     // ---- Environment ----------------------------------------------------
-    ("env_get", "lira_rt_env_get", [Str], Str),
-    ("env_set", "lira_rt_env_set", [Str, Str], Bool),
-    ("env_remove", "lira_rt_env_remove", [Str], Bool),
-    ("env_has", "lira_rt_env_has", [Str], Bool),
-    ("env_args", "lira_rt_env_args", [], StrArray),
-    ("env_all", "lira_rt_env_all", [], StrArray),
-    ("env_keys", "lira_rt_env_keys", [], StrArray),
-    ("env_exe", "lira_rt_env_exe", [], Str),
-    ("env_temp_dir", "lira_rt_env_temp_dir", [], Str),
-    ("env_home_dir", "lira_rt_env_home_dir", [], Str),
+    ("env_get", c lira_rt_env_get, [Str], Str),
+    ("env_set", c lira_rt_env_set, [Str, Str], Bool),
+    ("env_remove", c lira_rt_env_remove, [Str], Bool),
+    ("env_has", c lira_rt_env_has, [Str], Bool),
+    ("env_args", c lira_rt_env_args, [], StrArray),
+    ("env_all", c lira_rt_env_all, [], StrArray),
+    ("env_keys", c lira_rt_env_keys, [], StrArray),
+    ("env_exe", c lira_rt_env_exe, [], Str),
+    ("env_temp_dir", c lira_rt_env_temp_dir, [], Str),
+    ("env_home_dir", c lira_rt_env_home_dir, [], Str),
 
     // ---- Files ----------------------------------------------------------
-    ("file_open", "lira_rt_file_open", [Str, Int], Int),
-    ("file_read", "lira_rt_file_read", [Int, Int], Str),
-    ("file_write", "lira_rt_file_write", [Int, Str], Int),
-    ("file_close", "lira_rt_file_close", [Int], Bool),
-    ("file_exists", "lira_rt_file_exists", [Str], Bool),
-    ("file_size", "lira_rt_file_size", [Str], Int),
-    ("file_seek", "lira_rt_file_seek", [Int, Int, Int], Int),
+    ("file_open", c lira_rt_file_open, [Str, Int], Int),
+    ("file_read", c lira_rt_file_read, [Int, Int], Str),
+    ("file_write", c lira_rt_file_write, [Int, Str], Int),
+    ("file_close", c lira_rt_file_close, [Int], Bool),
+    ("file_exists", c lira_rt_file_exists, [Str], Bool),
+    ("file_size", c lira_rt_file_size, [Str], Int),
+    ("file_seek", c lira_rt_file_seek, [Int, Int, Int], Int),
 
     // ---- Filesystem -----------------------------------------------------
-    ("getcwd", "lira_rt_getcwd", [], Str),
-    ("chdir", "lira_rt_chdir", [Str], Bool),
-    ("mkdir", "lira_rt_mkdir", [Str], Bool),
-    ("mkdir_all", "lira_rt_mkdir_all", [Str], Bool),
-    ("rmdir", "lira_rt_rmdir", [Str], Bool),
-    ("remove", "lira_rt_remove", [Str], Bool),
-    ("remove_all", "lira_rt_remove_all", [Str], Bool),
-    ("listdir", "lira_rt_listdir", [Str], StrArray),
-    ("is_dir", "lira_rt_is_dir", [Str], Bool),
-    ("is_file", "lira_rt_is_file", [Str], Bool),
-    ("rename", "lira_rt_rename", [Str, Str], Bool),
-    ("copy", "lira_rt_copy", [Str, Str], Bool),
+    ("getcwd", c lira_rt_getcwd, [], Str),
+    ("chdir", c lira_rt_chdir, [Str], Bool),
+    ("mkdir", c lira_rt_mkdir, [Str], Bool),
+    ("mkdir_all", c lira_rt_mkdir_all, [Str], Bool),
+    ("rmdir", c lira_rt_rmdir, [Str], Bool),
+    ("remove", c lira_rt_remove, [Str], Bool),
+    ("remove_all", c lira_rt_remove_all, [Str], Bool),
+    ("listdir", c lira_rt_listdir, [Str], StrArray),
+    ("is_dir", c lira_rt_is_dir, [Str], Bool),
+    ("is_file", c lira_rt_is_file, [Str], Bool),
+    ("rename", c lira_rt_rename, [Str, Str], Bool),
+    ("copy", c lira_rt_copy, [Str, Str], Bool),
 
     // ---- Regular expressions -------------------------------------------
-    ("regex_match", "lira_rt_regex_match", [Str, Str], Bool),
-    ("regex_find", "lira_rt_regex_find", [Str, Str], Str),
-    ("regex_find_all", "lira_rt_regex_find_all", [Str, Str], StrArray),
-    ("regex_replace", "lira_rt_regex_replace", [Str, Str, Str], Str),
-    ("regex_replace_all", "lira_rt_regex_replace_all", [Str, Str, Str], Str),
-    ("regex_split", "lira_rt_regex_split", [Str, Str], StrArray),
-    ("regex_captures", "lira_rt_regex_captures", [Str, Str], StrArray),
-    ("regex_is_valid", "lira_rt_regex_is_valid", [Str], Bool),
+    ("regex_match", rust lira_rt_regex_match, [Str, Str], Bool),
+    ("regex_find", rust lira_rt_regex_find, [Str, Str], Str),
+    ("regex_find_all", rust lira_rt_regex_find_all, [Str, Str], StrArray),
+    ("regex_replace", rust lira_rt_regex_replace, [Str, Str, Str], Str),
+    ("regex_replace_all", rust lira_rt_regex_replace_all, [Str, Str, Str], Str),
+    ("regex_split", rust lira_rt_regex_split, [Str, Str], StrArray),
+    ("regex_captures", rust lira_rt_regex_captures, [Str, Str], StrArray),
+    ("regex_is_valid", rust lira_rt_regex_is_valid, [Str], Bool),
 
     // ---- Encoding -------------------------------------------------------
-    ("base64_encode", "lira_rt_base64_encode", [Str], Str),
-    ("base64_decode", "lira_rt_base64_decode", [Str], Str),
-    ("base64_encode_url", "lira_rt_base64_encode_url", [Str], Str),
-    ("base64_decode_url", "lira_rt_base64_decode_url", [Str], Str),
-    ("url_encode", "lira_rt_url_encode", [Str], Str),
-    ("url_decode", "lira_rt_url_decode", [Str], Str),
+    ("base64_encode", c lira_rt_base64_encode, [Str], Str),
+    ("base64_decode", c lira_rt_base64_decode, [Str], Str),
+    ("base64_encode_url", c lira_rt_base64_encode_url, [Str], Str),
+    ("base64_decode_url", c lira_rt_base64_decode_url, [Str], Str),
+    ("url_encode", c lira_rt_url_encode, [Str], Str),
+    ("url_decode", c lira_rt_url_decode, [Str], Str),
 
     // ---- Hashing --------------------------------------------------------
-    ("md5", "lira_rt_md5", [Str], Str),
-    ("sha1", "lira_rt_sha1", [Str], Str),
-    ("sha256", "lira_rt_sha256", [Str], Str),
-    ("sha512", "lira_rt_sha512", [Str], Str),
+    ("md5", c lira_rt_md5, [Str], Str),
+    ("sha1", c lira_rt_sha1, [Str], Str),
+    ("sha256", c lira_rt_sha256, [Str], Str),
+    ("sha512", c lira_rt_sha512, [Str], Str),
 
     // ---- UUID -----------------------------------------------------------
-    ("uuid_v4", "lira_rt_uuid_v4", [], Str),
-    ("uuid_v7", "lira_rt_uuid_v7", [], Str),
-    ("uuid_is_valid", "lira_rt_uuid_is_valid", [Str], Bool),
-    ("uuid_nil", "lira_rt_uuid_nil", [], Str),
+    ("uuid_v4", c lira_rt_uuid_v4, [], Str),
+    ("uuid_v7", c lira_rt_uuid_v7, [], Str),
+    ("uuid_is_valid", c lira_rt_uuid_is_valid, [Str], Bool),
+    ("uuid_nil", c lira_rt_uuid_nil, [], Str),
 
     // ---- Network --------------------------------------------------------
-    ("tcp_connect", "lira_rt_tcp_connect", [Str, Int], Int),
-    ("tcp_write", "lira_rt_tcp_write", [Int, Str], Int),
-    ("tcp_read", "lira_rt_tcp_read", [Int, Int], Str),
-    ("tcp_close", "lira_rt_tcp_close", [Int], Bool),
-    ("dns_lookup", "lira_rt_dns_lookup", [Str], Str),
+    ("tcp_connect", c lira_rt_tcp_connect, [Str, Int], Int),
+    ("tcp_write", c lira_rt_tcp_write, [Int, Str], Int),
+    ("tcp_read", c lira_rt_tcp_read, [Int, Int], Str),
+    ("tcp_close", c lira_rt_tcp_close, [Int], Bool),
+    ("dns_lookup", c lira_rt_dns_lookup, [Str], Str),
 
     // ---- JSON ----------------------------------------------------------
-    ("json_parse", "lira_rt_json_parse", [Str], Any),
-    ("json_stringify", "lira_rt_json_stringify", [Any], Str),
-    ("json_pretty", "lira_rt_json_stringify_pretty", [Any], Str),
+    ("json_parse", rust lira_rt_json_parse, [Str], Any),
+    ("json_stringify", rust lira_rt_json_stringify, [Any], Str),
+    ("json_pretty", rust lira_rt_json_stringify_pretty, [Any], Str),
 
     // ---- HTTP ----------------------------------------------------------
-    ("http_get", "lira_rt_http_get", [Str], HttpResponse),
-    ("http_post", "lira_rt_http_post", [Str, Str, Str], HttpResponse),
-    ("http_request", "lira_rt_http_request", [Str, Str, Str, Str], HttpResponse),
+    ("http_get", rust lira_rt_http_get, [Str], HttpResponse),
+    ("http_post", rust lira_rt_http_post, [Str, Str, Str], HttpResponse),
+    ("http_request", rust lira_rt_http_request, [Str, Str, Str, Str], HttpResponse),
 }
 
 /// Look up a built-in by the name it has in Lira source.
@@ -254,172 +276,184 @@ pub fn builtin(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
-/// (symbol, parameters, result) for the runtime entry points the code generator
-/// calls directly, rather than on behalf of a Lira built-in.
-const RUNTIME: &[(&str, &[Ty], Option<Ty>)] = &[
-    ("lira_rt_alloc", &[Ty::I64, Ty::I32], Some(Ty::P)),
-    ("lira_rt_abort", &[Ty::P], None),
+extern "C" {
+    /// Runs `entry` as fiber 0 and returns once no fiber can make progress.
+    pub(crate) fn lira_rt_boot(entry: extern "C" fn(*mut u8), env: *mut u8) -> i32;
+    /// Triggers a garbage collection cycle.
+    pub(crate) fn lira_rt_collect();
+    /// Drops all registered global root slots.
+    pub(crate) fn lira_gc_unregister_all_root_slots();
+    /// Checks that no try-allocation path leaked an uncommitted reservation.
+    pub(crate) fn lira_gc_validate_no_reservations() -> i32;
+}
+
+/// Declare low-level runtime entry points once, generating both `RUNTIME` (for
+/// Cranelift signatures) and `runtime_jit_symbols` (for JIT address
+/// registration).
+///
+/// Entries marked `typed` reuse the properly typed `extern "C"` declaration
+/// above so Rust callers and Cranelift share one declaration without clashing.
+macro_rules! define_runtime {
+    ($(($origin:ident $symbol:ident, [$($param:ident),*], $ret:tt)),* $(,)?) => {
+        const RUNTIME: &[(&str, &[Ty], Option<Ty>)] = &[
+            $((
+                stringify!($symbol),
+                &[$(Ty::$param),*],
+                define_runtime!(@ret $ret),
+            )),*
+        ];
+
+        fn runtime_jit_symbols() -> Vec<(&'static str, *const u8)> {
+            vec![
+                $((stringify!($symbol), define_runtime!(@addr $origin $symbol))),*
+            ]
+        }
+    };
+    (@ret None) => { None };
+    (@ret $ty:ident) => { Some(Ty::$ty) };
+    (@addr c $symbol:ident) => {{
+        extern "C" {
+            fn $symbol();
+        }
+        $symbol as *const u8
+    }};
+    (@addr typed $symbol:ident) => {
+        $symbol as *const u8
+    };
+}
+
+define_runtime! {
+    (c lira_rt_alloc, [I64, I32], P),
+    (c lira_rt_abort, [P], None),
     // Struct value copies share one context across all generated layout
     // helpers. The context memoizes source and destination pointers so
     // recursive values preserve cycles instead of recursing forever.
-    ("lira_rt_copy_ctx_new", &[], Some(Ty::P)),
-    ("lira_rt_copy_ctx_free", &[Ty::P], None),
-    ("lira_rt_copy_ctx_lookup", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_copy_ctx_insert", &[Ty::P, Ty::P, Ty::P], None),
+    (c lira_rt_copy_ctx_new, [], P),
+    (c lira_rt_copy_ctx_free, [P], None),
+    (c lira_rt_copy_ctx_lookup, [P, P], P),
+    (c lira_rt_copy_ctx_insert, [P, P, P], None),
     // Strings
-    ("lira_rt_str_new", &[Ty::P, Ty::I64], Some(Ty::P)),
-    ("lira_rt_str_concat", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_str_len", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_str_index", &[Ty::P, Ty::I64], Some(Ty::P)),
-    ("lira_rt_str_eq", &[Ty::P, Ty::P], Some(Ty::I8)),
-    ("lira_rt_str_cmp", &[Ty::P, Ty::P], Some(Ty::I64)),
-    ("lira_rt_int_to_str", &[Ty::I64], Some(Ty::P)),
-    ("lira_rt_str_to_int", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_float_to_str", &[Ty::F64], Some(Ty::P)),
-    ("lira_rt_bool_to_str", &[Ty::I8], Some(Ty::P)),
+    (c lira_rt_str_new, [P, I64], P),
+    (c lira_rt_str_concat, [P, P], P),
+    (c lira_rt_str_len, [P], I64),
+    (c lira_rt_str_index, [P, I64], P),
+    (c lira_rt_str_eq, [P, P], I8),
+    (c lira_rt_str_cmp, [P, P], I64),
+    (c lira_rt_int_to_str, [I64], P),
+    (c lira_rt_str_to_int, [P], I64),
+    (c lira_rt_float_to_str, [F64], P),
+    (c lira_rt_bool_to_str, [I8], P),
     // Uniformly boxed dynamic values (`Any`).
-    ("lira_rt_any_null", &[], Some(Ty::P)),
-    ("lira_rt_any_box_bool", &[Ty::I8], Some(Ty::P)),
-    ("lira_rt_any_box_int", &[Ty::I64], Some(Ty::P)),
-    ("lira_rt_any_box_float", &[Ty::F64], Some(Ty::P)),
-    ("lira_rt_any_box_string", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_box_array", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_box_array_typed", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_any_box_map", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_box_map_typed", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_any_box_object", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_box_object_typed", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_any_box_function", &[Ty::P], Some(Ty::P)),
-    (
-        "lira_rt_any_box_function_typed",
-        &[Ty::P, Ty::P],
-        Some(Ty::P),
-    ),
-    ("lira_rt_any_box_channel", &[Ty::P], Some(Ty::P)),
-    (
-        "lira_rt_any_box_channel_typed",
-        &[Ty::P, Ty::P],
-        Some(Ty::P),
-    ),
-    ("lira_rt_any_box_fiber", &[Ty::I64], Some(Ty::P)),
-    ("lira_rt_any_box_ref", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_box_optional", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_interface_new", &[Ty::I64, Ty::P], Some(Ty::P)),
-    ("lira_rt_interface_is", &[Ty::P, Ty::P], Some(Ty::I8)),
-    ("lira_rt_interface_spec", &[Ty::P], Some(Ty::P)),
-    (
-        "lira_rt_interface_payload",
-        &[Ty::P, Ty::I32],
-        Some(Ty::I64),
-    ),
-    (
-        "lira_rt_interface_method_slot",
-        &[Ty::P, Ty::I32],
-        Some(Ty::P),
-    ),
-    ("lira_rt_any_box_interface", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_unbox_interface", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_any_from_slot", &[Ty::I64], Some(Ty::P)),
-    ("lira_rt_any_copy", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_unbox_bool", &[Ty::P], Some(Ty::I8)),
-    ("lira_rt_any_unbox_int", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_any_unbox_float", &[Ty::P], Some(Ty::F64)),
-    ("lira_rt_any_unbox_string", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_unbox_array", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_unbox_map", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_any_unbox_ref", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_unbox_function", &[Ty::P], Some(Ty::P)),
-    (
-        "lira_rt_any_unbox_function_typed",
-        &[Ty::P, Ty::P],
-        Some(Ty::P),
-    ),
-    ("lira_rt_any_unbox_channel", &[Ty::P], Some(Ty::P)),
-    (
-        "lira_rt_any_unbox_channel_typed",
-        &[Ty::P, Ty::P],
-        Some(Ty::P),
-    ),
-    (
-        "lira_rt_any_unbox_object_typed",
-        &[Ty::P, Ty::P],
-        Some(Ty::P),
-    ),
-    ("lira_rt_any_unbox_optional", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_any_cast_int", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_any_cast_float", &[Ty::P], Some(Ty::F64)),
-    ("lira_rt_any_cast_bool", &[Ty::P], Some(Ty::I8)),
-    ("lira_rt_any_truthy", &[Ty::P], Some(Ty::I8)),
-    ("lira_rt_any_to_string", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_len", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_any_object_len", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_any_object_key_at", &[Ty::P, Ty::I64], Some(Ty::P)),
-    ("lira_rt_any_index", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_any_array_at", &[Ty::P, Ty::I64], Some(Ty::P)),
-    ("lira_rt_any_object_at", &[Ty::P, Ty::P], Some(Ty::P)),
-    ("lira_rt_any_set", &[Ty::P, Ty::P, Ty::P], None),
-    ("lira_rt_any_push", &[Ty::P, Ty::P], None),
-    ("lira_rt_any_pop", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_binary", &[Ty::I64, Ty::P, Ty::P], Some(Ty::P)),
-    (
-        "lira_rt_any_compare",
-        &[Ty::I64, Ty::P, Ty::P],
-        Some(Ty::I8),
-    ),
-    ("lira_rt_any_neg", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_bit_not", &[Ty::P], Some(Ty::P)),
-    ("lira_rt_any_is", &[Ty::P, Ty::I64], Some(Ty::I8)),
-    ("lira_rt_any_is_typed", &[Ty::P, Ty::P], Some(Ty::I8)),
+    (c lira_rt_any_null, [], P),
+    (c lira_rt_any_box_bool, [I8], P),
+    (c lira_rt_any_box_int, [I64], P),
+    (c lira_rt_any_box_float, [F64], P),
+    (c lira_rt_any_box_string, [P], P),
+    (c lira_rt_any_box_array, [P], P),
+    (c lira_rt_any_box_array_typed, [P, P], P),
+    (c lira_rt_any_box_map, [P], P),
+    (c lira_rt_any_box_map_typed, [P, P], P),
+    (c lira_rt_any_box_object, [P], P),
+    (c lira_rt_any_box_object_typed, [P, P], P),
+    (c lira_rt_any_box_function, [P], P),
+    (c lira_rt_any_box_function_typed, [P, P], P),
+    (c lira_rt_any_box_channel, [P], P),
+    (c lira_rt_any_box_channel_typed, [P, P], P),
+    (c lira_rt_any_box_fiber, [I64], P),
+    (c lira_rt_any_box_ref, [P], P),
+    (c lira_rt_any_box_optional, [P, P], P),
+    (c lira_rt_interface_new, [I64, P], P),
+    (c lira_rt_interface_is, [P, P], I8),
+    (c lira_rt_interface_spec, [P], P),
+    (c lira_rt_interface_payload, [P, I32], I64),
+    (c lira_rt_interface_method_slot, [P, I32], P),
+    (c lira_rt_any_box_interface, [P], P),
+    (c lira_rt_any_unbox_interface, [P, P], P),
+    (c lira_rt_any_from_slot, [I64], P),
+    (c lira_rt_any_copy, [P], P),
+    (c lira_rt_any_unbox_bool, [P], I8),
+    (c lira_rt_any_unbox_int, [P], I64),
+    (c lira_rt_any_unbox_float, [P], F64),
+    (c lira_rt_any_unbox_string, [P], P),
+    (c lira_rt_any_unbox_array, [P], P),
+    (c lira_rt_any_unbox_map, [P, P], P),
+    (c lira_rt_any_unbox_ref, [P], P),
+    (c lira_rt_any_unbox_function, [P], P),
+    (c lira_rt_any_unbox_function_typed, [P, P], P),
+    (c lira_rt_any_unbox_channel, [P], P),
+    (c lira_rt_any_unbox_channel_typed, [P, P], P),
+    (c lira_rt_any_unbox_object_typed, [P, P], P),
+    (c lira_rt_any_unbox_optional, [P, P], P),
+    (c lira_rt_any_cast_int, [P], I64),
+    (c lira_rt_any_cast_float, [P], F64),
+    (c lira_rt_any_cast_bool, [P], I8),
+    (c lira_rt_any_truthy, [P], I8),
+    (c lira_rt_any_to_string, [P], P),
+    (c lira_rt_any_len, [P], I64),
+    (c lira_rt_any_object_len, [P], I64),
+    (c lira_rt_any_object_key_at, [P, I64], P),
+    (c lira_rt_any_index, [P, P], P),
+    (c lira_rt_any_array_at, [P, I64], P),
+    (c lira_rt_any_object_at, [P, P], P),
+    (c lira_rt_any_set, [P, P, P], None),
+    (c lira_rt_any_push, [P, P], None),
+    (c lira_rt_any_pop, [P], P),
+    (c lira_rt_any_binary, [I64, P, P], P),
+    (c lira_rt_any_compare, [I64, P, P], I8),
+    (c lira_rt_any_neg, [P], P),
+    (c lira_rt_any_bit_not, [P], P),
+    (c lira_rt_any_is, [P, I64], I8),
+    (c lira_rt_any_is_typed, [P, P], I8),
     // Printing
-    ("lira_rt_print_str", &[Ty::P], None),
-    ("lira_rt_println_str", &[Ty::P], None),
-    ("lira_rt_print_int", &[Ty::I64], None),
-    ("lira_rt_println_int", &[Ty::I64], None),
-    ("lira_rt_print_float", &[Ty::F64], None),
-    ("lira_rt_println_float", &[Ty::F64], None),
-    ("lira_rt_print_bool", &[Ty::I8], None),
-    ("lira_rt_println_bool", &[Ty::I8], None),
+    (c lira_rt_print_str, [P], None),
+    (c lira_rt_println_str, [P], None),
+    (c lira_rt_print_int, [I64], None),
+    (c lira_rt_println_int, [I64], None),
+    (c lira_rt_print_float, [F64], None),
+    (c lira_rt_println_float, [F64], None),
+    (c lira_rt_print_bool, [I8], None),
+    (c lira_rt_println_bool, [I8], None),
     // Arrays
-    ("lira_rt_array_new", &[Ty::I64], Some(Ty::P)),
-    ("lira_rt_array_push", &[Ty::P, Ty::I64], None),
-    ("lira_rt_array_pop", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_array_get", &[Ty::P, Ty::I64], Some(Ty::I64)),
-    ("lira_rt_array_set", &[Ty::P, Ty::I64, Ty::I64], None),
-    ("lira_rt_array_len", &[Ty::P], Some(Ty::I64)),
+    (c lira_rt_array_new, [I64], P),
+    (c lira_rt_array_push, [P, I64], None),
+    (c lira_rt_array_pop, [P], I64),
+    (c lira_rt_array_get, [P, I64], I64),
+    (c lira_rt_array_set, [P, I64, I64], None),
+    (c lira_rt_array_len, [P], I64),
     // Maps
-    ("lira_rt_map_new", &[], Some(Ty::P)),
-    ("lira_rt_map_set", &[Ty::P, Ty::P, Ty::I64], None),
-    ("lira_rt_map_get", &[Ty::P, Ty::P], Some(Ty::I64)),
-    ("lira_rt_map_has", &[Ty::P, Ty::P], Some(Ty::I8)),
-    ("lira_rt_map_len", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_map_keys", &[Ty::P], Some(Ty::P)),
+    (c lira_rt_map_new, [], P),
+    (c lira_rt_map_set, [P, P, I64], None),
+    (c lira_rt_map_get, [P, P], I64),
+    (c lira_rt_map_has, [P, P], I8),
+    (c lira_rt_map_len, [P], I64),
+    (c lira_rt_map_keys, [P], P),
     // Arithmetic that needs a trap check
-    ("lira_rt_idiv", &[Ty::I64, Ty::I64], Some(Ty::I64)),
-    ("lira_rt_imod", &[Ty::I64, Ty::I64], Some(Ty::I64)),
-    ("lira_rt_udiv", &[Ty::I64, Ty::I64], Some(Ty::I64)),
-    ("lira_rt_umod", &[Ty::I64, Ty::I64], Some(Ty::I64)),
-    ("lira_rt_ipow", &[Ty::I64, Ty::I64], Some(Ty::I64)),
-    ("lira_rt_math_fmod", &[Ty::F64, Ty::F64], Some(Ty::F64)),
+    (c lira_rt_idiv, [I64, I64], I64),
+    (c lira_rt_imod, [I64, I64], I64),
+    (c lira_rt_udiv, [I64, I64], I64),
+    (c lira_rt_umod, [I64, I64], I64),
+    (c lira_rt_ipow, [I64, I64], I64),
+    (c lira_rt_math_fmod, [F64, F64], F64),
     // Fibers and channels
-    ("lira_rt_boot", &[Ty::P, Ty::P], Some(Ty::I32)),
+    (typed lira_rt_boot, [P, P], I32),
     // Handed argc/argv by the generated `main` so `env_args` can report them.
-    ("lira_rt_set_args", &[Ty::I32, Ty::P], None),
-    ("lira_rt_spawn", &[Ty::P, Ty::P], Some(Ty::I64)),
-    ("lira_rt_yield", &[], None),
-    ("lira_rt_select_block", &[], None),
-    ("lira_rt_select", &[Ty::P, Ty::I64, Ty::P], Some(Ty::I64)),
-    ("lira_rt_fiber_id", &[], Some(Ty::I64)),
-    ("lira_rt_chan_new", &[Ty::I64], Some(Ty::P)),
-    ("lira_rt_chan_send", &[Ty::P, Ty::I64], None),
-    ("lira_rt_chan_recv", &[Ty::P], Some(Ty::I64)),
-    ("lira_rt_chan_close", &[Ty::P], None),
+    (c lira_rt_set_args, [I32, P], None),
+    (c lira_rt_spawn, [P, P], I64),
+    (c lira_rt_yield, [], None),
+    (c lira_rt_select_block, [], None),
+    (c lira_rt_select, [P, I64, P], I64),
+    (c lira_rt_fiber_id, [], I64),
+    (c lira_rt_chan_new, [I64], P),
+    (c lira_rt_chan_send, [P, I64], None),
+    (c lira_rt_chan_recv, [P], I64),
+    (c lira_rt_chan_close, [P], None),
     // Non-blocking forms, used by `select`.
-    ("lira_rt_chan_try_recv", &[Ty::P, Ty::P], Some(Ty::I8)),
-    ("lira_rt_chan_try_send", &[Ty::P, Ty::I64], Some(Ty::I8)),
-    ("lira_rt_collect", &[], None),
-    ("lira_gc_register_root_slot", &[Ty::P], None),
-    ("lira_gc_unregister_all_root_slots", &[], None),
-];
+    (c lira_rt_chan_try_recv, [P, P], I8),
+    (c lira_rt_chan_try_send, [P, I64], I8),
+    (typed lira_rt_collect, [], None),
+    (c lira_gc_register_root_slot, [P], None),
+    (typed lira_gc_unregister_all_root_slots, [], None),
+}
 
 /// Build the Cranelift signature of a runtime symbol.
 pub fn signature(
@@ -458,6 +492,14 @@ pub fn symbol_names() -> impl Iterator<Item = &'static str> {
         .iter()
         .map(|(name, _, _)| *name)
         .chain(BUILTINS.iter().map(|b| b.symbol))
+}
+
+/// Every `(symbol_name, address)` pair the JIT registers with Cranelift,
+/// derived directly from the `RUNTIME` and `BUILTINS` tables.
+pub(crate) fn jit_symbols() -> Vec<(&'static str, *const u8)> {
+    let mut symbols = runtime_jit_symbols();
+    symbols.extend(builtin_jit_symbols());
+    symbols
 }
 
 /// Object kind tags stored in `LiraHeader.kind`. Mirrors `enum LiraKind`.

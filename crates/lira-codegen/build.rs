@@ -1,3 +1,8 @@
+// Force Cargo to treat the `[build-dependencies]` edge to `lira-native-runtime`
+// as used (it is needed so Cargo builds the `staticlib` archive and passes
+// `DEP_LIRA_NATIVE_RUNTIME_*` metadata before this build script runs).
+extern crate lira_native_runtime as _;
+
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
