@@ -16,7 +16,6 @@ path = "src/lib.rs"
 
 [dependencies]
 lira-core = { path = "../lira-core" }
-liravm = { path = "../liravm" }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
@@ -25,4 +24,5 @@ default = ["serde"]
 serde = ["dep:serde", "dep:serde_json"]
 
 [dev-dependencies]
+liravm = { path = "../liravm" }
 proptest = "1.11.0"

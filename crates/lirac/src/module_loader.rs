@@ -6,7 +6,7 @@
 //! - `std.fs` → `<stdlib_path>/fs.li`
 //! - `foo.bar` → `<source_dir>/foo/bar.li` or `<source_dir>/foo/bar/mod.li`
 
-use crate::ast::{Program, Statement, StatementKind};
+use crate::ast::{Pattern, PatternKind, Program, Statement, StatementKind};
 use crate::lexer;
 use crate::parser;
 use std::collections::{HashMap, HashSet};
@@ -213,46 +213,58 @@ impl ModuleLoader {
                 self.loading.remove(&path_key);
                 recurse_result?;
 
-                // Then add this module's statements (functions, structs, etc.)
+                // Then add this module's statements (functions, types, constants, etc.)
                 for module_stmt in &module.statements {
                     match &module_stmt.kind {
-                        StatementKind::FnDecl { name, .. } => {
+                        StatementKind::FnDecl { name, .. }
+                        | StatementKind::StructDecl { name, .. }
+                        | StatementKind::EnumDecl { name, .. }
+                        | StatementKind::ClassDecl { name, .. }
+                        | StatementKind::TraitDecl { name, .. }
+                        | StatementKind::InterfaceDecl { name, .. }
+                        | StatementKind::TypeAlias { name, .. }
+                        | StatementKind::ConstDecl { name, .. } => {
                             // Import specific items or all if items is None
                             let should_import =
                                 items.as_ref().map(|i| i.contains(name)).unwrap_or(true);
 
-                            if should_import && !imported_names.contains(name) {
-                                imported_names.insert(name.clone());
+                            if should_import && imported_names.insert(name.clone()) {
                                 all_statements.push(module_stmt.clone());
                             }
                         }
-                        StatementKind::StructDecl { name, .. } => {
-                            let should_import =
-                                items.as_ref().map(|i| i.contains(name)).unwrap_or(true);
+                        StatementKind::VarDecl { pattern, .. } => {
+                            let mut names = Vec::new();
+                            Self::collect_pattern_names(pattern, &mut names);
+                            let should_import = !names.is_empty()
+                                && items
+                                    .as_ref()
+                                    .map(|i| names.iter().any(|n| i.contains(n)))
+                                    .unwrap_or(true);
 
-                            if should_import && !imported_names.contains(name) {
-                                imported_names.insert(name.clone());
+                            if should_import && names.iter().any(|n| !imported_names.contains(n)) {
+                                for name in names {
+                                    imported_names.insert(name);
+                                }
                                 all_statements.push(module_stmt.clone());
                             }
                         }
-                        StatementKind::EnumDecl { name, .. } => {
-                            let should_import =
-                                items.as_ref().map(|i| i.contains(name)).unwrap_or(true);
-
-                            if should_import && !imported_names.contains(name) {
-                                imported_names.insert(name.clone());
-                                all_statements.push(module_stmt.clone());
-                            }
-                        }
-                        StatementKind::ImplDecl { type_name, .. } => {
+                        StatementKind::ImplDecl {
+                            trait_name,
+                            type_name,
+                            ..
+                        } => {
                             // Impl blocks extend types - always import them when the module is imported.
                             // They can't be selectively imported by name since they don't have their own name.
-                            // Use module path + type name as key to allow multiple impl blocks
+                            // Use module path + trait name + type name as key to allow multiple impl blocks
                             // for the same type from different modules (e.g., impl int in core.li
                             // and impl int in math.li should both be imported).
-                            let impl_key = format!("__impl_{}_{}", path.join("."), type_name);
-                            if !imported_names.contains(&impl_key) {
-                                imported_names.insert(impl_key);
+                            let impl_key = format!(
+                                "__impl_{}_{}_{}",
+                                path.join("."),
+                                trait_name.as_deref().unwrap_or(""),
+                                type_name
+                            );
+                            if imported_names.insert(impl_key) {
                                 all_statements.push(module_stmt.clone());
                             }
                         }
@@ -262,6 +274,38 @@ impl ModuleLoader {
             }
         }
         Ok(())
+    }
+
+    /// Collect all identifier names bound by a `VarDecl` pattern.
+    fn collect_pattern_names(pattern: &Pattern, out: &mut Vec<String>) {
+        match &pattern.kind {
+            PatternKind::Variable(name) => out.push(name.clone()),
+            PatternKind::Binding { name, pattern } => {
+                out.push(name.clone());
+                Self::collect_pattern_names(pattern, out);
+            }
+            PatternKind::Tuple(elements) => {
+                for element in elements {
+                    Self::collect_pattern_names(element, out);
+                }
+            }
+            PatternKind::Struct { fields, .. } => {
+                for (_, field_pattern) in fields {
+                    Self::collect_pattern_names(field_pattern, out);
+                }
+            }
+            PatternKind::Constructor { fields, .. } => {
+                for field in fields {
+                    Self::collect_pattern_names(field, out);
+                }
+            }
+            PatternKind::Or(alternatives) => {
+                if let Some(first) = alternatives.first() {
+                    Self::collect_pattern_names(first, out);
+                }
+            }
+            PatternKind::Wildcard | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
+        }
     }
 }
 
@@ -449,5 +493,163 @@ mod tests {
             loader.loading.is_empty(),
             "loading set must be empty after parse error"
         );
+    }
+
+    #[test]
+    fn test_wildcard_import_includes_all_declaration_kinds() {
+        let dir = TempDir::new("all_decl_kinds_wildcard");
+        dir.write(
+            "defs.li",
+            r#"
+type Num = int
+const ANSWER: Num = 42
+let SHARED: int = 7
+
+interface Greeter {
+    fn greet(self) -> string
+}
+
+trait Measurable {
+    fn size(self) -> int
+}
+
+class Boxed : Greeter {
+    value: int
+
+    fn greet(self) -> string {
+        return "hi"
+    }
+}
+
+struct Item {
+    n: int
+}
+
+impl Measurable for Item {
+    fn size(self) -> int {
+        return self.n
+    }
+}
+"#,
+        );
+        let main_path = dir.write(
+            "main.li",
+            r#"
+import defs
+
+let b = Boxed { value: ANSWER }
+let g: Greeter = b
+let it = Item { n: SHARED }
+println(g.greet())
+println(b.value)
+println(it.size())
+"#,
+        );
+
+        let main_src = std::fs::read_to_string(&main_path).unwrap();
+        let bytecode = crate::compile_with_imports(main_path.to_str().unwrap(), &main_src)
+            .expect("wildcard import of all declaration kinds should compile");
+        let (status, lines) = liravm::run_with_capture(&bytecode).expect("VM execution");
+        assert_eq!(status, 0);
+        assert_eq!(lines, vec!["hi", "42", "7"]);
+    }
+
+    #[test]
+    fn test_selective_import_filters_all_declaration_kinds() {
+        let dir = TempDir::new("all_decl_kinds_selective");
+        dir.write(
+            "defs.li",
+            r#"
+type Num = int
+type UnusedAlias = string
+const KEPT_CONST: Num = 10
+const DROPPED_CONST: int = 99
+let KEPT_VAR: int = 5
+let DROPPED_VAR: int = 88
+
+interface KeptIface {
+    fn ping(self) -> int
+}
+
+interface DroppedIface {
+    fn pong(self) -> int
+}
+
+trait KeptTrait {
+    fn score(self) -> int
+}
+
+trait DroppedTrait {
+    fn unused(self) -> int
+}
+
+class KeptClass : KeptIface {
+    x: Num
+
+    fn ping(self) -> int {
+        return self.x
+    }
+}
+
+class DroppedClass {
+    y: int
+}
+"#,
+        );
+        let main_path = dir.write(
+            "main.li",
+            r#"
+import defs.{Num, KEPT_CONST, KEPT_VAR, KeptIface, KeptTrait, KeptClass}
+
+let c = KeptClass { x: KEPT_CONST + KEPT_VAR }
+let iface: KeptIface = c
+println(iface.ping())
+"#,
+        );
+
+        let main_src = std::fs::read_to_string(&main_path).unwrap();
+        let main_tokens = lexer::tokenize(&main_src).unwrap();
+        let main_ast = parser::parse(&main_tokens).unwrap();
+
+        let mut loader = ModuleLoader::new(main_path.to_str().unwrap());
+        let merged = loader
+            .process_imports(&main_ast)
+            .expect("selective import should succeed");
+
+        let has_name = |target: &str| {
+            merged.statements.iter().any(|stmt| match &stmt.kind {
+                StatementKind::TypeAlias { name, .. }
+                | StatementKind::ConstDecl { name, .. }
+                | StatementKind::InterfaceDecl { name, .. }
+                | StatementKind::TraitDecl { name, .. }
+                | StatementKind::ClassDecl { name, .. } => name == target,
+                StatementKind::VarDecl { pattern, .. } => {
+                    let mut names = Vec::new();
+                    ModuleLoader::collect_pattern_names(pattern, &mut names);
+                    names.iter().any(|n| n == target)
+                }
+                _ => false,
+            })
+        };
+
+        assert!(has_name("Num"));
+        assert!(has_name("KEPT_CONST"));
+        assert!(has_name("KEPT_VAR"));
+        assert!(has_name("KeptIface"));
+        assert!(has_name("KeptTrait"));
+        assert!(has_name("KeptClass"));
+
+        assert!(!has_name("UnusedAlias"));
+        assert!(!has_name("DROPPED_CONST"));
+        assert!(!has_name("DROPPED_VAR"));
+        assert!(!has_name("DroppedIface"));
+        assert!(!has_name("DroppedTrait"));
+        assert!(!has_name("DroppedClass"));
+
+        let bytecode = crate::compile_with_imports(main_path.to_str().unwrap(), &main_src)
+            .expect("selective import should compile");
+        let (status, lines) = liravm::run_with_capture(&bytecode).expect("VM execution");
+        assert_eq!(status, 0);
+        assert_eq!(lines, vec!["15"]);
     }
 }

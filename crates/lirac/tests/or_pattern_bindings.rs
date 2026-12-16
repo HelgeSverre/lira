@@ -25,7 +25,8 @@ fn matching_alternative_binds_its_own_payload_on_the_vm() {
         fn value(choice: Choice) -> int {
             return match choice {
                 Choice::Left(x) | Choice::Right(x) => x,
-                Choice::Pair(x, 0 | 1) => x
+                Choice::Pair(x, 0 | 1) => x,
+                _ => 0
             }
         }
 
@@ -91,4 +92,45 @@ fn or_pattern_alternatives_must_bind_the_same_type() {
         .expect("incompatible OR-pattern binding types must be diagnosed");
     assert_eq!(mismatch.line, 4);
     assert!(mismatch.column > 0);
+}
+
+#[test]
+fn refutable_constructor_subpattern_without_wildcard_is_non_exhaustive() {
+    let pair_source = r#"
+        enum Choice { Left(int), Right(int), Pair(int, int) }
+
+        fn value(choice: Choice) -> int {
+            return match choice {
+                Choice::Left(x) | Choice::Right(x) => x,
+                Choice::Pair(x, 0 | 1) => x
+            }
+        }
+    "#;
+    let pair_errors = diagnostics(pair_source);
+    assert!(
+        pair_errors.iter().any(|error| {
+            error.message.contains("is not exhaustive") && error.message.contains("Pair")
+        }),
+        "expected non-exhaustive match diagnostic mentioning Pair, got: {:?}",
+        pair_errors
+    );
+
+    let some_source = r#"
+        enum Maybe { Some(int), None }
+
+        fn is_zero(m: Maybe) -> bool {
+            return match m {
+                Maybe::Some(0) => true,
+                Maybe::None => false
+            }
+        }
+    "#;
+    let some_errors = diagnostics(some_source);
+    assert!(
+        some_errors.iter().any(|error| {
+            error.message.contains("is not exhaustive") && error.message.contains("Some")
+        }),
+        "expected non-exhaustive match diagnostic mentioning Some, got: {:?}",
+        some_errors
+    );
 }
