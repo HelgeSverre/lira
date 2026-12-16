@@ -186,7 +186,7 @@ fn tcp_connect_refused_returns_negative() {
 #[test]
 fn env_all_keys_and_exe() {
     let key = "LIRA_COV_TEST_VAR_8421";
-    let rt = Runtime::new();
+    let mut rt = Runtime::new();
     assert!(rt.env_set(key, "value-xyz"));
 
     assert!(

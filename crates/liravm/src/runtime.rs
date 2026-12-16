@@ -491,8 +491,8 @@ pub struct Runtime {
     tcp_sockets: HashMap<i64, TcpStream>,
     /// Next socket ID to assign
     next_socket_id: i64,
-    /// Per-VM environment values used by hermetic embedders and tests.
-    env_overrides: HashMap<String, String>,
+    /// Per-VM environment overrides (`Some(v)` = set, `None` = removed).
+    env_overrides: HashMap<String, Option<String>>,
 }
 
 impl Runtime {
@@ -572,21 +572,23 @@ impl Runtime {
 
     /// Format timestamp as ISO 8601 string
     pub fn time_format_iso(&self, timestamp_ms: i64) -> String {
-        use chrono::{DateTime, Utc};
-        let secs = timestamp_ms / 1000;
-        let nsecs = ((timestamp_ms % 1000) * 1_000_000) as u32;
-        DateTime::<Utc>::from_timestamp(secs, nsecs)
+        use chrono::DateTime;
+        DateTime::from_timestamp_millis(timestamp_ms)
             .map(|dt| dt.to_rfc3339())
             .unwrap_or_default()
     }
 
-    /// Format timestamp with custom format string
+    /// Format timestamp with custom format string.
+    /// Returns an empty string if the timestamp is out of range or the format
+    /// string is invalid.
     pub fn time_format(&self, timestamp_ms: i64, format: &str) -> String {
-        use chrono::{DateTime, Utc};
-        let secs = timestamp_ms / 1000;
-        let nsecs = ((timestamp_ms % 1000) * 1_000_000) as u32;
-        DateTime::<Utc>::from_timestamp(secs, nsecs)
-            .map(|dt| dt.format(format).to_string())
+        use chrono::DateTime;
+        use std::fmt::Write;
+        DateTime::from_timestamp_millis(timestamp_ms)
+            .and_then(|dt| {
+                let mut out = String::new();
+                write!(&mut out, "{}", dt.format(format)).ok().map(|()| out)
+            })
             .unwrap_or_default()
     }
 
@@ -606,10 +608,8 @@ impl Runtime {
 
     /// Get date components from timestamp (year, month, day, hour, minute, second)
     pub fn time_components(&self, timestamp_ms: i64) -> Vec<i64> {
-        use chrono::{DateTime, Datelike, Timelike, Utc};
-        let secs = timestamp_ms / 1000;
-        let nsecs = ((timestamp_ms % 1000) * 1_000_000) as u32;
-        DateTime::<Utc>::from_timestamp(secs, nsecs)
+        use chrono::{DateTime, Datelike, Timelike};
+        DateTime::from_timestamp_millis(timestamp_ms)
             .map(|dt| {
                 vec![
                     dt.year() as i64,
@@ -828,15 +828,15 @@ impl Runtime {
 
     /// Get an environment variable
     pub fn env_get(&self, name: &str) -> Option<String> {
-        self.env_overrides
-            .get(name)
-            .cloned()
-            .or_else(|| std::env::var(name).ok())
+        match self.env_overrides.get(name) {
+            Some(value) => value.clone(),
+            None => std::env::var(name).ok(),
+        }
     }
 
     /// Override an environment value for this runtime instance only.
     pub(crate) fn set_env_override(&mut self, name: impl Into<String>, value: impl Into<String>) {
-        self.env_overrides.insert(name.into(), value.into());
+        self.env_overrides.insert(name.into(), Some(value.into()));
     }
 
     /// Get command line arguments
@@ -844,35 +844,66 @@ impl Runtime {
         std::env::args().collect()
     }
 
-    /// Set environment variable
-    pub fn env_set(&self, name: &str, value: &str) -> bool {
-        // SAFETY: We accept the risk of data races in this single-threaded VM context
-        unsafe { std::env::set_var(name, value) };
+    /// Set environment variable (isolated to this Runtime instance)
+    pub fn env_set(&mut self, name: &str, value: &str) -> bool {
+        if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') {
+            return false;
+        }
+        self.env_overrides
+            .insert(name.to_string(), Some(value.to_string()));
         true
     }
 
-    /// Remove environment variable
-    pub fn env_remove(&self, name: &str) -> bool {
-        // SAFETY: We accept the risk of data races in this single-threaded VM context
-        unsafe { std::env::remove_var(name) };
+    /// Remove environment variable (isolated to this Runtime instance)
+    pub fn env_remove(&mut self, name: &str) -> bool {
+        if name.is_empty() || name.contains('=') || name.contains('\0') {
+            return false;
+        }
+        self.env_overrides.insert(name.to_string(), None);
         true
     }
 
     /// Get all environment variables as key=value pairs
     pub fn env_all(&self) -> Vec<String> {
-        std::env::vars()
+        let mut vars: HashMap<String, String> = std::env::vars().collect();
+        for (k, v) in &self.env_overrides {
+            match v {
+                Some(val) => {
+                    vars.insert(k.clone(), val.clone());
+                }
+                None => {
+                    vars.remove(k);
+                }
+            }
+        }
+        vars.into_iter()
             .map(|(k, v)| format!("{}={}", k, v))
             .collect()
     }
 
     /// Get all environment variable names
     pub fn env_keys(&self) -> Vec<String> {
-        std::env::vars().map(|(k, _)| k).collect()
+        let mut keys: std::collections::HashSet<String> =
+            std::env::vars().map(|(k, _)| k).collect();
+        for (k, v) in &self.env_overrides {
+            match v {
+                Some(_) => {
+                    keys.insert(k.clone());
+                }
+                None => {
+                    keys.remove(k);
+                }
+            }
+        }
+        keys.into_iter().collect()
     }
 
     /// Check if environment variable exists
     pub fn env_has(&self, name: &str) -> bool {
-        std::env::var(name).is_ok()
+        match self.env_overrides.get(name) {
+            Some(value) => value.is_some(),
+            None => std::env::var(name).is_ok(),
+        }
     }
 
     /// Get executable path
@@ -907,13 +938,9 @@ impl Runtime {
 
     /// Generate random float 0.0 to 1.0 using the OS CSPRNG
     pub fn random_float(&self) -> f64 {
-        use std::io::Read;
         let mut buf = [0u8; 8];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut buf))
-            .expect("Failed to read from /dev/urandom");
-        let raw: [u8; 8] = buf;
-        (u64::from_le_bytes(raw) as f64) / (u64::MAX as f64)
+        getrandom::getrandom(&mut buf).expect("Failed to get random bytes from OS");
+        (u64::from_le_bytes(buf) as f64) / (u64::MAX as f64)
     }
 
     /// Generate random integer in range [min, max] (inclusive), overflow-safe
@@ -1983,6 +2010,83 @@ mod env_tests {
 
         assert_eq!(runtime.env_get(NAME).as_deref(), Some("local-value"));
         assert_eq!(std::env::var(NAME).ok(), process_value);
+    }
+
+    #[test]
+    fn env_set_and_remove_are_isolated_per_runtime_without_process_mutation() {
+        const NAME: &str = "LIRA_VM_ISOLATED_ENV_TEST_9001";
+        let mut rt1 = Runtime::new();
+        let rt2 = Runtime::new();
+
+        assert!(rt1.env_set(NAME, "alpha"));
+        assert_eq!(rt1.env_get(NAME).as_deref(), Some("alpha"));
+        assert!(rt1.env_has(NAME));
+        assert!(rt1.env_keys().iter().any(|k| k == NAME));
+        assert!(rt1
+            .env_all()
+            .iter()
+            .any(|kv| kv == "LIRA_VM_ISOLATED_ENV_TEST_9001=alpha"));
+
+        // Process environment and other runtimes must not observe rt1's mutations.
+        assert_eq!(std::env::var(NAME).ok(), None);
+        assert_eq!(rt2.env_get(NAME), None);
+        assert!(!rt2.env_has(NAME));
+
+        // Tombstone removal hides both local overrides and inherited process vars.
+        assert!(rt1.env_remove(NAME));
+        assert_eq!(rt1.env_get(NAME), None);
+        assert!(!rt1.env_has(NAME));
+        assert!(!rt1.env_keys().iter().any(|k| k == NAME));
+
+        if let Some((existing_key, _)) = std::env::vars().next() {
+            assert!(rt1.env_has(&existing_key));
+            assert!(rt1.env_remove(&existing_key));
+            assert!(!rt1.env_has(&existing_key));
+            assert_eq!(rt1.env_get(&existing_key), None);
+            assert!(!rt1.env_keys().iter().any(|k| k == &existing_key));
+            // Process env & rt2 still see it.
+            assert!(rt2.env_has(&existing_key));
+            assert!(std::env::var(&existing_key).is_ok());
+        }
+
+        // Invalid names return false without panicking.
+        assert!(!rt1.env_set("", "v"));
+        assert!(!rt1.env_set("A=B", "v"));
+        assert!(!rt1.env_set("A\0B", "v"));
+        assert!(!rt1.env_set("VALID", "val\0ue"));
+        assert!(!rt1.env_remove(""));
+        assert!(!rt1.env_remove("A=B"));
+    }
+
+    #[test]
+    fn time_format_invalid_specifier_returns_empty_without_panicking() {
+        let rt = Runtime::new();
+        assert_eq!(rt.time_format(0, "%Q"), "");
+        assert_eq!(rt.time_format(0, "%"), "");
+        assert_eq!(rt.time_format(0, "%Y-%m-%d"), "1970-01-01");
+    }
+
+    #[test]
+    fn time_functions_handle_pre_1970_negative_timestamps() {
+        let rt = Runtime::new();
+        // -1500 ms is 1969-12-31T23:59:58.500Z
+        assert_eq!(rt.time_format_iso(-1_500), "1969-12-31T23:59:58.500+00:00");
+        assert_eq!(
+            rt.time_format(-1_500, "%Y-%m-%d %H:%M:%S"),
+            "1969-12-31 23:59:58"
+        );
+        assert_eq!(rt.time_components(-1_500), vec![1969, 12, 31, 23, 59, 58]);
+        // -86_400_000 ms is 1969-12-31T00:00:00Z
+        assert_eq!(rt.time_components(-86_400_000), vec![1969, 12, 31, 0, 0, 0]);
+    }
+
+    #[test]
+    fn random_float_uses_os_csprng_and_stays_in_unit_interval() {
+        let rt = Runtime::new();
+        for _ in 0..32 {
+            let v = rt.random_float();
+            assert!((0.0..=1.0).contains(&v), "random_float out of range: {v}");
+        }
     }
 }
 

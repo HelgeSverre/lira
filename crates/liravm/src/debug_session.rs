@@ -4,12 +4,27 @@
 //! Provides high-level debugging operations for use by IDE integrations,
 //! WebSocket sessions, and future DAP adapters.
 
-use crate::bytecode::load;
+use crate::bytecode::{load, Program};
 use crate::debug::{DebugSnapshot, PauseFlag, StepOutcome};
 use crate::fiber::FiberEvent;
 use crate::vm::VM;
 use crate::vm_snapshot::SchedulerSnapshot;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn read_or_recover<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_or_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Session state for tracking what phase we're in
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -89,85 +104,85 @@ impl DebugSession {
         }
     }
 
+    /// Build a configured VM instance wired with this session's pause flag,
+    /// fiber event channel, fiber mode, and breakpoints.
+    fn build_vm(&self, program: Program) -> VM {
+        let mut vm = VM::new(program);
+        vm.prepare();
+        vm.set_capture_output(true);
+        vm.set_fiber_mode(*read_or_recover(&self.fiber_mode));
+        vm.set_pause_flag(self.pause_flag.clone());
+        vm.enable_fiber_events();
+        let breakpoints = read_or_recover(&self.breakpoints).clone();
+        vm.set_breakpoints(breakpoints);
+        vm
+    }
+
     /// Enable or disable fiber (concurrent) mode for subsequently loaded/started
     /// programs. Takes effect on the next `load`/`start`.
     pub fn set_fiber_mode(&self, enabled: bool) {
-        *self.fiber_mode.write().unwrap() = enabled;
+        *write_or_recover(&self.fiber_mode) = enabled;
 
         // Apply to an already-loaded VM so a toggle before the first run takes
         // effect without requiring a reload.
-        if let Some(ref mut vm) = *self.vm.lock().unwrap() {
+        if let Some(ref mut vm) = *lock_or_recover(&self.vm) {
             vm.set_fiber_mode(enabled);
         }
     }
 
     /// Whether fiber mode is currently enabled.
     pub fn is_fiber_mode(&self) -> bool {
-        *self.fiber_mode.read().unwrap()
+        *read_or_recover(&self.fiber_mode)
     }
 
     /// Load source code and compile to bytecode
     /// Returns error message if compilation fails
     pub fn load(&self, source: &str, bytecode: Vec<u8>) -> Result<(), String> {
         // Store source
-        *self.source.write().unwrap() = Some(source.to_string());
-        *self.bytecode.write().unwrap() = Some(bytecode.clone());
+        *write_or_recover(&self.source) = Some(source.to_string());
+        *write_or_recover(&self.bytecode) = Some(bytecode.clone());
 
         // Load bytecode into program
         let program = load(&bytecode)?;
-
-        // Create VM
-        let mut vm = VM::new(program);
-        vm.prepare();
-        vm.set_capture_output(true);
-        vm.set_fiber_mode(*self.fiber_mode.read().unwrap());
-
-        // Apply breakpoints
-        let breakpoints = self.breakpoints.read().unwrap().clone();
-        vm.set_breakpoints(breakpoints);
+        let vm = self.build_vm(program);
 
         // Store VM
-        *self.vm.lock().unwrap() = Some(vm);
-        *self.state.write().unwrap() = SessionState::Ready;
+        *lock_or_recover(&self.vm) = Some(vm);
+        *write_or_recover(&self.state) = SessionState::Ready;
 
         Ok(())
     }
 
     /// Start or restart execution from the beginning
     pub fn start(&self) -> Result<DebugSnapshot, String> {
-        let bytecode = self.bytecode.read().unwrap();
-        let bytecode = bytecode.as_ref().ok_or("No program loaded")?.clone();
+        let bytecode = read_or_recover(&self.bytecode)
+            .as_ref()
+            .ok_or("No program loaded")?
+            .clone();
 
         // Reload the program to reset state
         let program = load(&bytecode)?;
-        let mut vm = VM::new(program);
-        vm.prepare();
-        vm.set_capture_output(true);
-        vm.set_fiber_mode(*self.fiber_mode.read().unwrap());
-
-        // Apply breakpoints
-        let breakpoints = self.breakpoints.read().unwrap().clone();
-        vm.set_breakpoints(breakpoints);
+        let vm = self.build_vm(program);
 
         // Clear output
-        *self.output.write().unwrap() = Vec::new();
+        *write_or_recover(&self.output) = Vec::new();
 
         // Get initial snapshot
         let snapshot = vm.get_debug_snapshot();
 
         // Store VM
-        *self.vm.lock().unwrap() = Some(vm);
-        *self.state.write().unwrap() = SessionState::Ready;
+        *lock_or_recover(&self.vm) = Some(vm);
+        *write_or_recover(&self.state) = SessionState::Ready;
 
         Ok(snapshot)
     }
 
     /// Continue execution until breakpoint or completion
     pub fn continue_execution(&self) -> Result<DebugEvent, String> {
-        let mut vm_guard = self.vm.lock().unwrap();
+        let mut vm_guard = lock_or_recover(&self.vm);
         let vm = vm_guard.as_mut().ok_or("No program loaded")?;
 
-        *self.state.write().unwrap() = SessionState::Running;
+        *write_or_recover(&self.state) = SessionState::Running;
 
         let outcome = vm.continue_execution();
         let event = self.outcome_to_event(outcome, vm);
@@ -189,10 +204,10 @@ impl DebugSession {
     /// actually run their fibers. On return, the final scheduler state is
     /// available via [`DebugSession::scheduler_snapshot`].
     pub fn run_to_completion(&self) -> Result<DebugEvent, String> {
-        let mut vm_guard = self.vm.lock().unwrap();
+        let mut vm_guard = lock_or_recover(&self.vm);
         let vm = vm_guard.as_mut().ok_or("No program loaded")?;
 
-        *self.state.write().unwrap() = SessionState::Running;
+        *write_or_recover(&self.state) = SessionState::Running;
 
         let event = match vm.run() {
             Ok(exit_code) => DebugEvent::Finished { exit_code },
@@ -211,16 +226,16 @@ impl DebugSession {
     /// Get a detailed, value-carrying snapshot of the fiber scheduler (fibers,
     /// channels, ready queue). `None` when no program is loaded.
     pub fn scheduler_snapshot(&self) -> Option<SchedulerSnapshot> {
-        let vm_guard = self.vm.lock().unwrap();
+        let vm_guard = lock_or_recover(&self.vm);
         vm_guard.as_ref().map(|vm| vm.scheduler_snapshot())
     }
 
     /// Execute a single bytecode instruction
     pub fn step_instruction(&self) -> Result<DebugEvent, String> {
-        let mut vm_guard = self.vm.lock().unwrap();
+        let mut vm_guard = lock_or_recover(&self.vm);
         let vm = vm_guard.as_mut().ok_or("No program loaded")?;
 
-        *self.state.write().unwrap() = SessionState::Running;
+        *write_or_recover(&self.state) = SessionState::Running;
 
         let outcome = vm.step_instruction();
         let event = self.outcome_to_event(outcome, vm);
@@ -233,10 +248,10 @@ impl DebugSession {
 
     /// Step to next source line
     pub fn step_line(&self) -> Result<DebugEvent, String> {
-        let mut vm_guard = self.vm.lock().unwrap();
+        let mut vm_guard = lock_or_recover(&self.vm);
         let vm = vm_guard.as_mut().ok_or("No program loaded")?;
 
-        *self.state.write().unwrap() = SessionState::Running;
+        *write_or_recover(&self.state) = SessionState::Running;
 
         let outcome = vm.step_line();
         let event = self.outcome_to_event(outcome, vm);
@@ -249,10 +264,10 @@ impl DebugSession {
 
     /// Step into function calls
     pub fn step_into(&self) -> Result<DebugEvent, String> {
-        let mut vm_guard = self.vm.lock().unwrap();
+        let mut vm_guard = lock_or_recover(&self.vm);
         let vm = vm_guard.as_mut().ok_or("No program loaded")?;
 
-        *self.state.write().unwrap() = SessionState::Running;
+        *write_or_recover(&self.state) = SessionState::Running;
 
         let outcome = vm.step_into();
         let event = self.outcome_to_event(outcome, vm);
@@ -265,10 +280,10 @@ impl DebugSession {
 
     /// Step over function calls
     pub fn step_over(&self) -> Result<DebugEvent, String> {
-        let mut vm_guard = self.vm.lock().unwrap();
+        let mut vm_guard = lock_or_recover(&self.vm);
         let vm = vm_guard.as_mut().ok_or("No program loaded")?;
 
-        *self.state.write().unwrap() = SessionState::Running;
+        *write_or_recover(&self.state) = SessionState::Running;
 
         let outcome = vm.step_over();
         let event = self.outcome_to_event(outcome, vm);
@@ -281,10 +296,10 @@ impl DebugSession {
 
     /// Step out of current function
     pub fn step_out(&self) -> Result<DebugEvent, String> {
-        let mut vm_guard = self.vm.lock().unwrap();
+        let mut vm_guard = lock_or_recover(&self.vm);
         let vm = vm_guard.as_mut().ok_or("No program loaded")?;
 
-        *self.state.write().unwrap() = SessionState::Running;
+        *write_or_recover(&self.state) = SessionState::Running;
 
         let outcome = vm.step_out();
         let event = self.outcome_to_event(outcome, vm);
@@ -302,39 +317,39 @@ impl DebugSession {
 
     /// Stop execution and reset
     pub fn stop(&self) {
-        *self.vm.lock().unwrap() = None;
-        *self.state.write().unwrap() = SessionState::Empty;
+        *lock_or_recover(&self.vm) = None;
+        *write_or_recover(&self.state) = SessionState::Empty;
     }
 
     /// Set breakpoints (replaces all existing breakpoints)
     pub fn set_breakpoints(&self, lines: Vec<u32>) {
-        *self.breakpoints.write().unwrap() = lines.clone();
+        *write_or_recover(&self.breakpoints) = lines.clone();
 
         // Apply to VM if loaded
-        if let Some(ref mut vm) = *self.vm.lock().unwrap() {
+        if let Some(ref mut vm) = *lock_or_recover(&self.vm) {
             vm.set_breakpoints(lines);
         }
     }
 
     /// Get current breakpoints
     pub fn get_breakpoints(&self) -> Vec<u32> {
-        self.breakpoints.read().unwrap().clone()
+        read_or_recover(&self.breakpoints).clone()
     }
 
     /// Get current session state
     pub fn get_state(&self) -> SessionState {
-        self.state.read().unwrap().clone()
+        read_or_recover(&self.state).clone()
     }
 
     /// Get debug snapshot (current VM state)
     pub fn get_snapshot(&self) -> Option<DebugSnapshot> {
-        let vm_guard = self.vm.lock().unwrap();
+        let vm_guard = lock_or_recover(&self.vm);
         vm_guard.as_ref().map(|vm| vm.get_debug_snapshot())
     }
 
     /// Get accumulated output
     pub fn get_output(&self) -> Vec<String> {
-        self.output.read().unwrap().clone()
+        read_or_recover(&self.output).clone()
     }
 
     /// Get the pause flag for external use
@@ -344,7 +359,7 @@ impl DebugSession {
 
     /// Drain all pending fiber/channel events from the VM
     pub fn drain_fiber_events(&self) -> Vec<FiberEvent> {
-        let vm_guard = self.vm.lock().unwrap();
+        let vm_guard = lock_or_recover(&self.vm);
         if let Some(ref vm) = *vm_guard {
             vm.drain_fiber_events()
         } else {
@@ -386,12 +401,12 @@ impl DebugSession {
                 message: message.clone(),
             },
         };
-        *self.state.write().unwrap() = new_state;
+        *write_or_recover(&self.state) = new_state;
     }
 
     fn capture_output(&self, vm: &VM) {
         let vm_output = vm.get_output();
-        let mut output = self.output.write().unwrap();
+        let mut output = write_or_recover(&self.output);
         if vm_output.len() > output.len() {
             for line in vm_output.iter().skip(output.len()) {
                 output.push(line.clone());
@@ -435,5 +450,82 @@ mod tests {
         let session = DebugSession::new();
         session.stop();
         assert_eq!(session.get_state(), SessionState::Empty);
+    }
+
+    fn make_bytecode(code: &[u8]) -> Vec<u8> {
+        use lira_core::{BYTECODE_MAGIC, BYTECODE_VERSION};
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&BYTECODE_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&BYTECODE_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // flags
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // entry_point
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // constant_count
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // function_count
+        bytes.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(code);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // line_count
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // filename_len
+        bytes
+    }
+
+    #[test]
+    fn test_pause_actually_pauses_running_vm() {
+        use lira_core::opcode::Opcode;
+        use std::thread;
+        use std::time::Duration;
+
+        // Infinite loop: Nop (@0); Jump -4 (@1..4 -> jumps back to @0)
+        let rel = (-4i16).to_le_bytes();
+        let code = [Opcode::Nop as u8, Opcode::Jump as u8, rel[0], rel[1]];
+        let bytecode = make_bytecode(&code);
+
+        let session = DebugSession::new();
+        session.load("while true {}", bytecode).expect("load");
+
+        // 1. Direct session.pause() must pause the wired VM.
+        session.pause();
+        let event = session.continue_execution().expect("continue after pause");
+        assert!(
+            matches!(event, DebugEvent::Paused { .. }),
+            "expected DebugEvent::Paused, got {event:?}"
+        );
+        assert_eq!(session.get_state(), SessionState::Paused);
+
+        // 2. External thread requesting via session.get_pause_flag() must pause a running loop.
+        let flag = session.get_pause_flag();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            flag.request();
+        });
+
+        let event = session
+            .continue_execution()
+            .expect("continue until external pause");
+        handle.join().expect("join");
+
+        assert!(
+            matches!(event, DebugEvent::Paused { .. }),
+            "expected DebugEvent::Paused from external thread, got {event:?}"
+        );
+        assert_eq!(session.get_state(), SessionState::Paused);
+    }
+
+    #[test]
+    fn test_debug_session_records_fiber_events() {
+        use lira_core::opcode::Opcode;
+
+        // Simple program that halts immediately; in fiber mode, spawning main
+        // emits at least a FiberSpawned event.
+        let bytecode = make_bytecode(&[Opcode::Halt as u8]);
+        let session = DebugSession::new();
+        session.set_fiber_mode(true);
+        session.load("", bytecode).expect("load");
+
+        let event = session.run_to_completion().expect("run");
+        assert!(matches!(event, DebugEvent::Finished { exit_code: 0 }));
+        assert!(
+            !session.drain_fiber_events().is_empty(),
+            "DebugSession should enable fiber event recording"
+        );
     }
 }

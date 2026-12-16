@@ -282,6 +282,67 @@ impl Scheduler {
         }
     }
 
+    /// Format a value for a `FiberEvent` only when an observer is attached,
+    /// using cycle-safe shallow formatting.
+    fn format_event_value(&self, value: &Value) -> Option<String> {
+        self.event_sender.as_ref().map(|_| value.debug_summary())
+    }
+
+    /// Deterministically wake `BlockedSelect` fibers in ascending `FiberId`
+    /// order, deduplicating any repeated registrations.
+    fn wake_fibers_sorted(&mut self, mut fiber_ids: Vec<FiberId>) {
+        fiber_ids.sort_unstable();
+        fiber_ids.dedup();
+        for fiber_id in fiber_ids {
+            if let Some(fiber) = self.fibers.get_mut(&fiber_id) {
+                if matches!(fiber.state, FiberState::BlockedSelect) {
+                    fiber.state = FiberState::Ready;
+                    self.emit_event(FiberEvent::FiberStateChanged {
+                        fiber_id,
+                        new_state: "Ready".to_string(),
+                    });
+                    self.ready_queue.push_back(fiber_id);
+                }
+            }
+        }
+    }
+
+    /// Pop one value from a buffered channel and promote a waiting ordinary
+    /// sender into the freed slot (or wake parked select senders so they can
+    /// re-arbitrate against the newly available buffer space).
+    fn pop_buffered_and_wake_sender(&mut self, channel_id: ChannelId) -> Option<Value> {
+        let value = self
+            .channels
+            .get_mut(&channel_id)
+            .and_then(|channel| channel.buffer.pop_front())?;
+        if let Some(sender_index) = self.first_ordinary_sender(channel_id) {
+            if let Some((sender_id, sender_value)) = self
+                .channels
+                .get_mut(&channel_id)
+                .and_then(|channel| channel.senders.remove(sender_index))
+            {
+                if let Some(channel) = self.channels.get_mut(&channel_id) {
+                    channel.buffer.push_back(sender_value);
+                }
+                if let Some(sender) = self.fibers.get_mut(&sender_id) {
+                    sender.state = FiberState::Ready;
+                    self.emit_event(FiberEvent::FiberStateChanged {
+                        fiber_id: sender_id,
+                        new_state: "Ready".to_string(),
+                    });
+                    self.ready_queue.push_back(sender_id);
+                }
+            }
+        } else if self
+            .channels
+            .get(&channel_id)
+            .is_some_and(|channel| !channel.senders.is_empty())
+        {
+            self.wake_select_senders(channel_id);
+        }
+        Some(value)
+    }
+
     /// Set the time slice (instructions per fiber before yielding)
     pub fn set_time_slice(&mut self, slice: usize) {
         self.default_time_slice = slice;
@@ -497,24 +558,31 @@ impl Scheduler {
         !self.ready_queue.is_empty() || self.current.is_some()
     }
 
-    /// Check if all fibers are finished or blocked
+    /// Check if execution is deadlocked: no fibers are runnable and at least
+    /// one fiber is blocked. Returns `false` when all fibers are finished or
+    /// failed (or when no fibers exist).
     pub fn is_deadlocked(&self) -> bool {
-        if self.fibers.is_empty() {
-            return true;
+        if !self.ready_queue.is_empty() {
+            return false;
         }
 
+        let mut has_blocked = false;
         for fiber in self.fibers.values() {
             match fiber.state {
                 FiberState::Ready | FiberState::Running | FiberState::Yielded => {
                     return false;
                 }
                 FiberState::Finished | FiberState::Failed(_) => continue,
-                _ => continue, // Blocked fibers
+                FiberState::BlockedReceive(_)
+                | FiberState::BlockedSend(_)
+                | FiberState::BlockedSelect
+                | FiberState::BlockedIo => {
+                    has_blocked = true;
+                }
             }
         }
 
-        // All fibers are either finished or blocked
-        self.ready_queue.is_empty()
+        has_blocked
     }
 
     /// Get the number of active (non-finished) fibers
@@ -551,7 +619,7 @@ impl Scheduler {
     /// Send a value on a channel, returns true if sent immediately, false if blocked
     pub fn channel_send(&mut self, channel_id: ChannelId, value: Value) -> Result<bool, String> {
         let current_id = self.current.ok_or("No current fiber")?;
-        let value_str = format!("{:?}", value);
+        let value_str = self.format_event_value(&value);
 
         let channel = self
             .channels
@@ -594,11 +662,13 @@ impl Scheduler {
                 });
                 self.ready_queue.push_back(receiver_id);
             }
-            self.emit_event(FiberEvent::ChannelMessage {
-                channel_id,
-                operation: "send".to_string(),
-                value: value_str,
-            });
+            if let Some(value_str) = value_str {
+                self.emit_event(FiberEvent::ChannelMessage {
+                    channel_id,
+                    operation: "send".to_string(),
+                    value: value_str,
+                });
+            }
             // Re-queue any select-waiters we skipped so they stay registered.
             if let Some(channel) = self.channels.get_mut(&channel_id) {
                 for id in woken_selectors {
@@ -608,9 +678,34 @@ impl Scheduler {
             return Ok(true);
         }
 
-        // No blocking receiver: if a select-waiter is parked here, park this
-        // send in `senders` and wake the select-waiters so they re-evaluate and
-        // pull the value via `try_select`.
+        // Check buffer capacity BEFORE blocking on `woken_selectors`: a send
+        // to a buffered channel with spare capacity must not block even if a
+        // select-waiter is parked on the channel.
+        let can_buffer = self
+            .channels
+            .get(&channel_id)
+            .is_some_and(|channel| channel.capacity > 0 && channel.buffer.len() < channel.capacity);
+        if can_buffer {
+            if let Some(channel) = self.channels.get_mut(&channel_id) {
+                channel.buffer.push_back(value);
+                for &id in woken_selectors.iter().rev() {
+                    channel.receivers.push_front(id);
+                }
+            }
+            if let Some(value_str) = value_str {
+                self.emit_event(FiberEvent::ChannelMessage {
+                    channel_id,
+                    operation: "send".to_string(),
+                    value: value_str,
+                });
+            }
+            self.wake_fibers_sorted(woken_selectors);
+            return Ok(true);
+        }
+
+        // No blocking receiver and no buffer space: if a select-waiter is
+        // parked here, park this send in `senders` and wake the select-waiters
+        // so they re-evaluate and pull the value via `try_select`.
         if !woken_selectors.is_empty() {
             if let Some(fiber) = self.fibers.get_mut(&current_id) {
                 fiber.state = FiberState::BlockedSend(channel_id);
@@ -622,33 +717,9 @@ impl Scheduler {
             if let Some(channel) = self.channels.get_mut(&channel_id) {
                 channel.senders.push_back((current_id, value));
             }
-            woken_selectors.sort_unstable();
-            woken_selectors.dedup();
-            for receiver_id in woken_selectors {
-                if let Some(receiver) = self.fibers.get_mut(&receiver_id) {
-                    if matches!(receiver.state, FiberState::BlockedSelect) {
-                        receiver.state = FiberState::Ready;
-                        self.emit_event(FiberEvent::FiberStateChanged {
-                            fiber_id: receiver_id,
-                            new_state: "Ready".to_string(),
-                        });
-                        self.ready_queue.push_back(receiver_id);
-                    }
-                }
-            }
+            self.wake_fibers_sorted(woken_selectors);
             self.current = None;
             return Ok(false);
-        }
-
-        // Check if we can buffer
-        if channel.capacity > 0 && channel.buffer.len() < channel.capacity {
-            channel.buffer.push_back(value);
-            self.emit_event(FiberEvent::ChannelMessage {
-                channel_id,
-                operation: "send".to_string(),
-                value: value_str,
-            });
-            return Ok(true);
         }
 
         // Need to block
@@ -681,44 +752,14 @@ impl Scheduler {
         }
 
         // Check buffer first.
-        let buffered = self
-            .channels
-            .get_mut(&channel_id)
-            .and_then(|channel| channel.buffer.pop_front());
-        if let Some(value) = buffered {
-            let value_str = format!("{:?}", value);
-            if let Some(sender_index) = self.first_ordinary_sender(channel_id) {
-                if let Some((sender_id, sender_value)) = self
-                    .channels
-                    .get_mut(&channel_id)
-                    .and_then(|channel| channel.senders.remove(sender_index))
-                {
-                    if let Some(channel) = self.channels.get_mut(&channel_id) {
-                        channel.buffer.push_back(sender_value);
-                    }
-                    if let Some(sender) = self.fibers.get_mut(&sender_id) {
-                        if Self::is_parked_select(sender) {
-                            sender.select_resolution = Some(SelectResolution {
-                                channel_id,
-                                recv: None,
-                            });
-                        }
-                        sender.state = FiberState::Ready;
-                        self.ready_queue.push_back(sender_id);
-                    }
-                }
-            } else if self
-                .channels
-                .get(&channel_id)
-                .is_some_and(|channel| !channel.senders.is_empty())
-            {
-                self.wake_select_senders(channel_id);
+        if let Some(value) = self.pop_buffered_and_wake_sender(channel_id) {
+            if let Some(value_str) = self.format_event_value(&value) {
+                self.emit_event(FiberEvent::ChannelMessage {
+                    channel_id,
+                    operation: "receive".to_string(),
+                    value: value_str,
+                });
             }
-            self.emit_event(FiberEvent::ChannelMessage {
-                channel_id,
-                operation: "receive".to_string(),
-                value: value_str,
-            });
             return Ok(Some((value, true)));
         }
 
@@ -730,7 +771,7 @@ impl Scheduler {
                 .get_mut(&channel_id)
                 .and_then(|channel| channel.senders.remove(sender_index))
             {
-                let value_str = format!("{:?}", value);
+                let value_str = self.format_event_value(&value);
                 if let Some(sender) = self.fibers.get_mut(&sender_id) {
                     if Self::is_parked_select(sender) {
                         sender.select_resolution = Some(SelectResolution {
@@ -745,11 +786,13 @@ impl Scheduler {
                     });
                     self.ready_queue.push_back(sender_id);
                 }
-                self.emit_event(FiberEvent::ChannelMessage {
-                    channel_id,
-                    operation: "receive".to_string(),
-                    value: value_str,
-                });
+                if let Some(value_str) = value_str {
+                    self.emit_event(FiberEvent::ChannelMessage {
+                        channel_id,
+                        operation: "receive".to_string(),
+                        value: value_str,
+                    });
+                }
                 return Ok(Some((value, true)));
             }
         }
@@ -816,21 +859,7 @@ impl Scheduler {
             })
             .unwrap_or_default();
 
-        let mut sender_ids = sender_ids;
-        sender_ids.sort_unstable();
-        sender_ids.dedup();
-        for fiber_id in sender_ids {
-            if let Some(sender) = self.fibers.get_mut(&fiber_id) {
-                if matches!(sender.state, FiberState::BlockedSelect) {
-                    sender.state = FiberState::Ready;
-                    self.emit_event(FiberEvent::FiberStateChanged {
-                        fiber_id,
-                        new_state: "Ready".to_string(),
-                    });
-                    self.ready_queue.push_back(fiber_id);
-                }
-            }
-        }
+        self.wake_fibers_sorted(sender_ids);
     }
 
     /// Close a channel
@@ -1139,23 +1168,21 @@ impl Scheduler {
                 }
             }
         }
-        wake.sort_unstable();
-        wake.dedup();
-        for fiber_id in wake {
-            if let Some(fiber) = self.fibers.get_mut(&fiber_id) {
-                fiber.state = FiberState::Ready;
-                self.ready_queue.push_back(fiber_id);
-            }
-        }
+        self.wake_fibers_sorted(wake);
     }
 
     /// Commit a receive on exactly one channel selected by fair arbitration.
     /// Readiness probing is intentionally separate so probing another arm
     /// cannot consume this arm's value.
     pub fn try_select_receive(&mut self, channel_id: ChannelId) -> Option<(Value, bool)> {
-        let buffered = self.channels.get(&channel_id)?.buffer.front().cloned();
-        if let Some(value) = buffered {
-            self.channels.get_mut(&channel_id)?.buffer.pop_front();
+        if let Some(value) = self.pop_buffered_and_wake_sender(channel_id) {
+            if let Some(value_str) = self.format_event_value(&value) {
+                self.emit_event(FiberEvent::ChannelMessage {
+                    channel_id,
+                    operation: "receive".to_string(),
+                    value: value_str,
+                });
+            }
             return Some((value, true));
         }
 
@@ -1240,7 +1267,7 @@ impl Scheduler {
                 },
                 None => return false,
             };
-            let value_str = format!("{:?}", value);
+            let value_str = self.format_event_value(&value);
             let is_select = self
                 .fibers
                 .get(&receiver_id)
@@ -1275,27 +1302,31 @@ impl Scheduler {
                     self.ready_queue.push_back(receiver_id);
                 }
             }
-            self.emit_event(FiberEvent::ChannelMessage {
-                channel_id,
-                operation: "send".to_string(),
-                value: value_str,
-            });
+            if let Some(value_str) = value_str {
+                self.emit_event(FiberEvent::ChannelMessage {
+                    channel_id,
+                    operation: "send".to_string(),
+                    value: value_str,
+                });
+            }
             return true;
         }
 
         // Buffer if there is room.
+        let value_str = self.format_event_value(&value);
         let channel = match self.channels.get_mut(&channel_id) {
             Some(channel) => channel,
             None => return false,
         };
         if channel.capacity > 0 && channel.buffer.len() < channel.capacity {
-            let value_str = format!("{:?}", value);
             channel.buffer.push_back(value);
-            self.emit_event(FiberEvent::ChannelMessage {
-                channel_id,
-                operation: "send".to_string(),
-                value: value_str,
-            });
+            if let Some(value_str) = value_str {
+                self.emit_event(FiberEvent::ChannelMessage {
+                    channel_id,
+                    operation: "send".to_string(),
+                    value: value_str,
+                });
+            }
             return true;
         }
 
@@ -1429,24 +1460,26 @@ impl Scheduler {
         channels: &[ChannelId],
         withdrawn_fiber: FiberId,
     ) {
-        let mut wake = std::collections::HashSet::new();
+        let mut wake = Vec::new();
         for channel_id in channels {
             if let Some(channel) = self.channels.get(channel_id) {
-                wake.extend(channel.receivers.iter().copied());
-                wake.extend(channel.senders.iter().map(|(id, _)| *id));
+                wake.extend(
+                    channel
+                        .receivers
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != withdrawn_fiber),
+                );
+                wake.extend(
+                    channel
+                        .senders
+                        .iter()
+                        .map(|(id, _)| *id)
+                        .filter(|&id| id != withdrawn_fiber),
+                );
             }
         }
-        for fiber_id in wake {
-            if fiber_id == withdrawn_fiber {
-                continue;
-            }
-            if let Some(fiber) = self.fibers.get_mut(&fiber_id) {
-                if matches!(fiber.state, FiberState::BlockedSelect) {
-                    fiber.state = FiberState::Ready;
-                    self.ready_queue.push_back(fiber_id);
-                }
-            }
-        }
+        self.wake_fibers_sorted(wake);
     }
 }
 
@@ -1634,8 +1667,8 @@ mod tests {
     #[test]
     fn test_is_deadlocked_empty_scheduler() {
         let sched = Scheduler::new();
-        // An empty scheduler has no fibers at all — it is deadlocked
-        assert!(sched.is_deadlocked());
+        // An empty scheduler has zero blocked fibers — not deadlocked
+        assert!(!sched.is_deadlocked());
     }
 
     #[test]
@@ -1652,8 +1685,8 @@ mod tests {
         let _id = sched.spawn(0);
         sched.schedule(); // make it running
         sched.finish_current(Value::Int(42)); // mark finished
-                                              // The only fiber is finished → deadlocked
-        assert!(sched.is_deadlocked());
+                                              // All fibers are finished (zero blocked) → not deadlocked
+        assert!(!sched.is_deadlocked());
     }
 
     #[test]
@@ -1674,5 +1707,140 @@ mod tests {
         sched.current = None;
         // One finished + one blocked with no ready_queue → deadlocked
         assert!(sched.is_deadlocked());
+    }
+
+    #[test]
+    fn test_is_deadlocked_all_failed_is_false() {
+        let mut sched = Scheduler::new();
+        sched.spawn(0);
+        sched.schedule();
+        sched.fail_current("boom".to_string());
+        assert!(!sched.is_deadlocked());
+    }
+
+    #[test]
+    fn cyclic_value_channel_send_receive_does_not_stack_overflow() {
+        use gc::{Gc, GcCell};
+        use std::sync::mpsc::channel;
+
+        let arr = Gc::new(GcCell::new(Vec::<Value>::new()));
+        arr.borrow_mut().push(Value::Array(arr.clone()));
+        let cyclic = Value::Array(arr);
+
+        // With an event observer attached, formatting must use cycle-safe summary.
+        let mut sched = Scheduler::new();
+        let (tx, rx) = channel();
+        sched.set_event_sender(tx);
+        let ch = sched.create_channel(1).expect("create channel");
+        sched.spawn(0);
+        sched.schedule();
+
+        assert_eq!(sched.channel_send(ch, cyclic), Ok(true));
+        let received = sched
+            .channel_receive(ch)
+            .expect("receive")
+            .expect("buffered value");
+        assert!(received.1);
+
+        let events: Vec<FiberEvent> = rx.try_iter().collect();
+        let send_msg = events.iter().find_map(|e| match e {
+            FiberEvent::ChannelMessage {
+                operation, value, ..
+            } if operation == "send" => Some(value.as_str()),
+            _ => None,
+        });
+        assert_eq!(send_msg, Some("[1 elements]"));
+    }
+
+    #[test]
+    fn try_select_receive_promotes_blocked_sender_on_full_buffered_channel() {
+        let mut sched = Scheduler::new();
+        let ch = sched.create_channel(1).expect("create channel");
+
+        let sender = sched.spawn(0);
+        let selector = sched.spawn(10);
+
+        // Sender fills buffer with 1, then blocks trying to send 2.
+        assert_eq!(sched.schedule(), Some(sender));
+        assert_eq!(sched.channel_send(ch, Value::Int(1)), Ok(true));
+        assert_eq!(sched.channel_send(ch, Value::Int(2)), Ok(false));
+        assert_eq!(
+            sched.fibers.get(&sender).map(|f| &f.state),
+            Some(&FiberState::BlockedSend(ch))
+        );
+
+        // Selector pops 1 via try_select_receive: must promote 2 into buffer and wake sender!
+        assert_eq!(sched.schedule(), Some(selector));
+        assert!(matches!(
+            sched.try_select_receive(ch),
+            Some((Value::Int(1), true))
+        ));
+        assert_eq!(
+            sched.fibers.get(&sender).map(|f| &f.state),
+            Some(&FiberState::Ready)
+        );
+        assert!(sched.ready_queue.contains(&sender));
+        assert!(matches!(
+            sched.try_select_receive(ch),
+            Some((Value::Int(2), true))
+        ));
+    }
+
+    #[test]
+    fn channel_send_buffers_when_capacity_available_even_with_parked_select_receiver() {
+        let mut sched = Scheduler::new();
+        let ch = sched.create_channel(1).expect("create channel");
+
+        let selector = sched.spawn(0);
+        let sender = sched.spawn(10);
+
+        // Selector parks on receiving from empty buffered channel `ch`.
+        assert_eq!(sched.schedule(), Some(selector));
+        sched.park_select(&[ch], &[]);
+        assert_eq!(
+            sched.fibers.get(&selector).map(|f| &f.state),
+            Some(&FiberState::BlockedSelect)
+        );
+
+        // Sender sends to `ch`: must buffer immediately (Ok(true)) and wake selector!
+        assert_eq!(sched.schedule(), Some(sender));
+        assert_eq!(sched.channel_send(ch, Value::Int(99)), Ok(true));
+        assert_eq!(
+            sched.fibers.get(&selector).map(|f| &f.state),
+            Some(&FiberState::Ready)
+        );
+        assert!(sched.ready_queue.contains(&selector));
+        assert!(matches!(
+            sched.try_select_receive(ch),
+            Some((Value::Int(99), true))
+        ));
+    }
+
+    #[test]
+    fn wake_select_waiters_after_offer_withdrawal_wakes_in_deterministic_order() {
+        let mut sched = Scheduler::new();
+        let ch = sched.create_channel(0).expect("create channel");
+
+        let f1 = sched.spawn(0);
+        let f2 = sched.spawn(1);
+        let f3 = sched.spawn(2);
+        let f4 = sched.spawn(3);
+        let withdrawn = sched.spawn(4);
+
+        // Park all four selectors on `ch`, then scramble receiver queue order.
+        for f in [f1, f2, f3, f4] {
+            sched.current = Some(f);
+            sched.park_select(&[ch], &[]);
+        }
+        sched.ready_queue.clear();
+        if let Some(channel) = sched.channels.get_mut(&ch) {
+            channel.receivers.clear();
+            channel.receivers.extend([f4, f2, f3, f1]);
+        }
+
+        sched.wake_select_waiters_after_offer_withdrawal(&[ch], withdrawn);
+
+        let woken: Vec<FiberId> = sched.ready_queue.iter().copied().collect();
+        assert_eq!(woken, vec![f1, f2, f3, f4]);
     }
 }

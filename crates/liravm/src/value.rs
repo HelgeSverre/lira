@@ -413,7 +413,7 @@ fn fmt_value(
             active.remove(&identity);
             result
         }
-        Value::Object(obj) => {
+        Value::Object(obj) | Value::Struct(obj) => {
             write!(f, "{{")?;
             let identity = Gc::as_ptr(obj) as usize;
             if depth >= DISPLAY_DEPTH_LIMIT || !active.insert(identity) {
@@ -440,29 +440,6 @@ fn fmt_value(
             result
         }
         Value::Interface(interface) => fmt_value(&interface.receiver, f, active, depth),
-        Value::Struct(obj) => {
-            write!(f, "{{")?;
-            let identity = Gc::as_ptr(obj) as usize;
-            if depth >= DISPLAY_DEPTH_LIMIT || !active.insert(identity) {
-                return write!(f, "...}}");
-            }
-
-            let obj = obj.borrow();
-            let mut fields: Vec<(&String, &Value)> = obj.iter().collect();
-            fields.sort_unstable_by_key(|(name, _)| *name);
-            let result = (|| {
-                for (index, (key, value)) in fields.iter().enumerate() {
-                    if index > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{}: ", key)?;
-                    fmt_value(value, f, active, depth + 1)?;
-                }
-                write!(f, "}}")
-            })();
-            active.remove(&identity);
-            result
-        }
         // User-facing rendering must not expose bytecode offsets or scheduler
         // ids. Those identities are backend implementation details and make
         // otherwise equivalent VM/native programs print different strings.

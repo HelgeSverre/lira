@@ -277,6 +277,10 @@ pub struct VM {
 impl VM {
     const DEFAULT_SELECT_SEED: u64 = 0x6a09_e667_f3bc_c909;
 
+    /// Maximum non-tail call nesting depth before the VM reports a stack
+    /// overflow error instead of exhausting host memory.
+    const MAX_CALL_DEPTH: usize = 10_000;
+
     /// Number of cyclic-capable heap allocations between automatic collections.
     ///
     /// The tracing cycle collector is also driven implicitly by rust-gc's own
@@ -296,10 +300,7 @@ impl VM {
 
     /// Create a new VM with the given program
     pub fn new(program: Program) -> Self {
-        // Set up fiber event channel
-        let (tx, rx) = channel();
-        let mut scheduler = Scheduler::new();
-        scheduler.set_event_sender(tx);
+        let scheduler = Scheduler::new();
 
         let select_rng = std::env::var("LIRA_SELECT_SEED")
             .ok()
@@ -330,7 +331,7 @@ impl VM {
             execution_state: ExecutionState::Ready,
             step_context: StepContext::new(),
             pause_flag: PauseFlag::new(),
-            fiber_event_rx: Some(rx),
+            fiber_event_rx: None,
             main_fiber_id: 0,
             main_exit_code: 0,
             select_rng,
@@ -339,6 +340,23 @@ impl VM {
             allocations: 0,
             error_context: None,
         }
+    }
+
+    /// Enable fiber/channel event recording (used by the debugger / playground).
+    /// Normal runs leave events disabled so unbounded events are not buffered
+    /// when nothing is draining them.
+    pub fn enable_fiber_events(&mut self) {
+        if self.fiber_event_rx.is_none() {
+            let (tx, rx) = channel();
+            self.scheduler.set_event_sender(tx);
+            self.fiber_event_rx = Some(rx);
+        }
+    }
+
+    /// Attach a shared pause flag so an external controller (such as
+    /// `DebugSession`) can pause the VM while it is running.
+    pub fn set_pause_flag(&mut self, pause_flag: PauseFlag) {
+        self.pause_flag = pause_flag;
     }
 
     /// Enable output capture mode (for testing)
@@ -1460,156 +1478,156 @@ impl VM {
 
             // ── Typed integer arithmetic: no Value tag matching ──
             Opcode::IAdd => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Int(a.wrapping_add(b)));
                 Ok(None)
             }
             Opcode::ISub => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Int(a.wrapping_sub(b)));
                 Ok(None)
             }
             Opcode::IMul => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Int(a.wrapping_mul(b)));
                 Ok(None)
             }
             Opcode::IDiv => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 if b == 0 {
                     return Err("Division by zero".to_string());
                 }
-                self.stack.push(Value::Int(a / b));
+                self.stack.push(Value::Int(a.wrapping_div(b)));
                 Ok(None)
             }
             Opcode::IMod => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 if b == 0 {
                     return Err("Modulo by zero".to_string());
                 }
-                self.stack.push(Value::Int(a % b));
+                self.stack.push(Value::Int(a.wrapping_rem(b)));
                 Ok(None)
             }
             Opcode::INeg => {
-                let a = pop_int_fast(&mut self.stack)?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Int(a.wrapping_neg()));
                 Ok(None)
             }
 
             // ── Typed float arithmetic ──
             Opcode::FAdd => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Float(a + b));
                 Ok(None)
             }
             Opcode::FSub => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Float(a - b));
                 Ok(None)
             }
             Opcode::FMul => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Float(a * b));
                 Ok(None)
             }
             Opcode::FDiv => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Float(a / b));
                 Ok(None)
             }
             Opcode::FMod => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Float(a % b));
                 Ok(None)
             }
             Opcode::FNeg => {
-                let a = pop_float_fast(&mut self.stack)?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Float(-a));
                 Ok(None)
             }
 
             // ── Typed integer comparison ──
             Opcode::IEq => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Bool(a == b));
                 Ok(None)
             }
             Opcode::INe => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Bool(a != b));
                 Ok(None)
             }
             Opcode::ILt => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Bool(a < b));
                 Ok(None)
             }
             Opcode::ILe => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Bool(a <= b));
                 Ok(None)
             }
             Opcode::IGt => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Bool(a > b));
                 Ok(None)
             }
             Opcode::IGe => {
-                let b = pop_int_fast(&mut self.stack)?;
-                let a = pop_int_fast(&mut self.stack)?;
+                let b = self.pop_int_fast()?;
+                let a = self.pop_int_fast()?;
                 self.stack.push(Value::Bool(a >= b));
                 Ok(None)
             }
 
             // ── Typed float comparison ──
             Opcode::FEq => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Bool(a == b));
                 Ok(None)
             }
             Opcode::FNe => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Bool(a != b));
                 Ok(None)
             }
             Opcode::FLt => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Bool(a < b));
                 Ok(None)
             }
             Opcode::FLe => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Bool(a <= b));
                 Ok(None)
             }
             Opcode::FGt => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Bool(a > b));
                 Ok(None)
             }
             Opcode::FGe => {
-                let b = pop_float_fast(&mut self.stack)?;
-                let a = pop_float_fast(&mut self.stack)?;
+                let b = self.pop_float_fast()?;
+                let a = self.pop_float_fast()?;
                 self.stack.push(Value::Bool(a >= b));
                 Ok(None)
             }
@@ -1718,6 +1736,9 @@ impl VM {
             }
 
             Opcode::Dup => {
+                if self.stack.len() <= self.stack_base() {
+                    return Err("Stack underflow".to_string());
+                }
                 let value = self.stack.last().cloned().ok_or("Stack underflow")?;
                 self.stack.push(value);
             }
@@ -2231,7 +2252,7 @@ impl VM {
                         if *b == 0 {
                             return Err("Division by zero".to_string());
                         }
-                        Value::Int(a / b)
+                        Value::Int(a.wrapping_div(*b))
                     }
                     (Value::Float(a), Value::Float(b)) => Value::Float(a / b),
                     (Value::Int(a), Value::Float(b)) => Value::Float(*a as f64 / b),
@@ -2255,7 +2276,7 @@ impl VM {
                         if *b == 0 {
                             return Err("Modulo by zero".to_string());
                         }
-                        Value::Int(a % b)
+                        Value::Int(a.wrapping_rem(*b))
                     }
                     (Value::Float(a), Value::Float(b)) => Value::Float(a % b),
                     (Value::Int(a), Value::Float(b)) => {
@@ -2484,35 +2505,18 @@ impl VM {
     /// Control flow, function calls and program halt.
     #[inline(always)]
     fn execute_control_flow(&mut self, opcode: Opcode) -> Result<Option<i32>, String> {
-        /// Compute the target of a relative jump and validate it lies within
-        /// the code section. A jump past the end would otherwise fall through
-        /// the interpreter loop and silently report a clean exit.
-        fn jump_target(ip: usize, offset: i16, code_len: usize) -> Result<usize, String> {
-            let target = (ip as isize).wrapping_add(offset as isize);
-            if target < 0 {
-                return Err("jump target out of bounds".to_string());
-            }
-            let target = target as usize;
-            if target >= code_len {
-                return Err(format!(
-                    "jump target {target} is out of bounds for a {code_len} byte code section"
-                ));
-            }
-            Ok(target)
-        }
-
         match opcode {
             // Control flow
             Opcode::Jump => {
                 let offset = self.read_i16()?;
-                self.ip = jump_target(self.ip, offset, self.program.code.len())?;
+                self.ip = self.compute_jump_target(offset)?;
             }
 
             Opcode::JumpIfTrue => {
                 let offset = self.read_i16()?;
                 let condition = self.pop()?;
                 if condition.is_truthy() {
-                    self.ip = jump_target(self.ip, offset, self.program.code.len())?;
+                    self.ip = self.compute_jump_target(offset)?;
                 }
             }
 
@@ -2520,7 +2524,7 @@ impl VM {
                 let offset = self.read_i16()?;
                 let condition = self.pop()?;
                 if !condition.is_truthy() {
-                    self.ip = jump_target(self.ip, offset, self.program.code.len())?;
+                    self.ip = self.compute_jump_target(offset)?;
                 }
             }
 
@@ -2550,8 +2554,11 @@ impl VM {
                         self.stack[start] = interface.receiver.clone();
                         match callee {
                             Value::Function(code_offset) => {
+                                let code_offset =
+                                    self.validate_code_offset(*code_offset, "call")?;
+                                self.check_call_depth()?;
                                 let frame = CallFrame {
-                                    func_offset: *code_offset,
+                                    func_offset: code_offset,
                                     return_addr: self.ip,
                                     locals_base: self.locals.len(),
                                     local_count: arg_count + 1,
@@ -2560,11 +2567,14 @@ impl VM {
                                 };
                                 self.call_stack.push(frame);
                                 self.locals.extend(self.stack.drain(start..));
-                                self.ip = *code_offset;
+                                self.ip = code_offset;
                             }
                             Value::Closure(closure_data) => {
+                                let code_offset =
+                                    self.validate_code_offset(closure_data.code_offset, "call")?;
+                                self.check_call_depth()?;
                                 let frame = CallFrame {
-                                    func_offset: closure_data.code_offset,
+                                    func_offset: code_offset,
                                     return_addr: self.ip,
                                     locals_base: self.locals.len(),
                                     local_count: arg_count + 1,
@@ -2573,7 +2583,7 @@ impl VM {
                                 };
                                 self.call_stack.push(frame);
                                 self.locals.extend(self.stack.drain(start..));
-                                self.ip = closure_data.code_offset;
+                                self.ip = code_offset;
                             }
                             other => return Err(format!("Cannot call {}", other.type_name())),
                         }
@@ -2645,7 +2655,8 @@ impl VM {
                 // a cheap root-count bump.
                 match &callee {
                     Value::Function(code_offset) => {
-                        let code_offset = *code_offset;
+                        let code_offset = self.validate_code_offset(*code_offset, "call")?;
+                        self.check_call_depth()?;
                         // The arguments are the top `arg_count` operand-stack
                         // slots, already in declaration order; move them into
                         // locals with one drain instead of pop + reverse into a
@@ -2669,11 +2680,14 @@ impl VM {
                         self.ip = code_offset;
                     }
                     Value::Closure(closure_data) => {
+                        let code_offset =
+                            self.validate_code_offset(closure_data.code_offset, "call")?;
+                        self.check_call_depth()?;
                         let start = self.stack_top_start(arg_count)?;
 
                         // Save stack base AFTER reserving args - this isolates the caller's stack
                         let frame = CallFrame {
-                            func_offset: closure_data.code_offset,
+                            func_offset: code_offset,
                             return_addr: self.ip,
                             locals_base: self.locals.len(),
                             local_count: arg_count,
@@ -2685,7 +2699,7 @@ impl VM {
                         self.locals.extend(self.stack.drain(start..));
 
                         // Jump to closure code
-                        self.ip = closure_data.code_offset;
+                        self.ip = code_offset;
                     }
                     _ => return Err(format!("Cannot call {}", callee.type_name())),
                 }
@@ -2697,7 +2711,7 @@ impl VM {
 
                 match &callee {
                     Value::Function(code_offset) => {
-                        let code_offset = *code_offset;
+                        let code_offset = self.validate_code_offset(*code_offset, "tail-call")?;
                         let start = self.stack_top_start(arg_count)?;
 
                         // Reuse the current frame: overwrite locals and jump.
@@ -2713,6 +2727,8 @@ impl VM {
                         self.ip = code_offset;
                     }
                     Value::Closure(closure_data) => {
+                        let code_offset =
+                            self.validate_code_offset(closure_data.code_offset, "tail-call")?;
                         let start = self.stack_top_start(arg_count)?;
 
                         let locals_base = self.locals_base();
@@ -2720,10 +2736,10 @@ impl VM {
                         self.locals.extend(self.stack.drain(start..));
                         if let Some(frame) = self.call_stack.last_mut() {
                             frame.captures = Some(closure_data.clone());
-                            frame.func_offset = closure_data.code_offset;
+                            frame.func_offset = code_offset;
                             frame.local_count = arg_count;
                         }
-                        self.ip = closure_data.code_offset;
+                        self.ip = code_offset;
                     }
                     _ => return Err(format!("Cannot tail-call {}", callee.type_name())),
                 }
@@ -2937,6 +2953,7 @@ impl VM {
             // Fiber operations
             Opcode::Spawn => {
                 let code_offset = self.read_u16()? as usize;
+                let code_offset = self.validate_code_offset(code_offset, "spawn")?;
                 let arg_count = self.read_u8()? as usize;
 
                 // Collect arguments from stack
@@ -3105,7 +3122,7 @@ impl VM {
         for _ in 0..arm_count {
             let rel = self.read_i16()?;
             // Target is relative to the byte after this i16 field.
-            let target = (self.ip as isize + rel as isize) as usize;
+            let target = self.compute_jump_target(rel)?;
             body_targets.push(target);
         }
 
@@ -3376,26 +3393,66 @@ impl VM {
     fn stack_base(&self) -> usize {
         self.call_stack.last().map(|f| f.stack_base).unwrap_or(0)
     }
-}
 
-/// Fast unchecked pop of an int from the stack. Skips the stack-base guard
-/// (the codegen ensures balanced pushes before typed opcodes). Returns the
-/// raw i64 value on success or an error if the stack is empty / wrong type.
-#[inline(always)]
-fn pop_int_fast(stack: &mut Vec<Value>) -> Result<i64, String> {
-    match stack.pop() {
-        Some(Value::Int(n)) => Ok(n),
-        Some(v) => Err(format!("Expected int, got {}", v.type_name())),
-        None => Err("Stack underflow".to_string()),
+    #[inline(always)]
+    fn check_call_depth(&self) -> Result<(), String> {
+        if self.call_stack.len() >= Self::MAX_CALL_DEPTH {
+            return Err(format!(
+                "Call stack overflow (maximum depth {} exceeded)",
+                Self::MAX_CALL_DEPTH
+            ));
+        }
+        Ok(())
     }
-}
 
-#[inline(always)]
-fn pop_float_fast(stack: &mut Vec<Value>) -> Result<f64, String> {
-    match stack.pop() {
-        Some(Value::Float(f)) => Ok(f),
-        Some(v) => Err(format!("Expected float, got {}", v.type_name())),
-        None => Err("Stack underflow".to_string()),
+    #[inline(always)]
+    fn validate_code_offset(&self, offset: usize, context: &str) -> Result<usize, String> {
+        let code_len = self.program.code.len();
+        if offset >= code_len {
+            return Err(format!(
+                "{context} target {offset} is out of bounds for a {code_len} byte code section"
+            ));
+        }
+        Ok(offset)
+    }
+
+    /// Compute the target of a relative jump and validate it lies within the
+    /// code section. A jump past the end would otherwise fall through the
+    /// interpreter loop and silently report a clean exit.
+    #[inline(always)]
+    fn compute_jump_target(&self, offset: i16) -> Result<usize, String> {
+        let target = (self.ip as isize).wrapping_add(offset as isize);
+        if target < 0 {
+            return Err("jump target out of bounds".to_string());
+        }
+        self.validate_code_offset(target as usize, "jump")
+    }
+
+    /// Fast pop of an int from the stack, enforcing `stack_base()` so a
+    /// malformed function cannot read into its caller's operand stack.
+    #[inline(always)]
+    fn pop_int_fast(&mut self) -> Result<i64, String> {
+        if self.stack.len() <= self.stack_base() {
+            return Err("Stack underflow".to_string());
+        }
+        match self.stack.pop() {
+            Some(Value::Int(n)) => Ok(n),
+            Some(v) => Err(format!("Expected int, got {}", v.type_name())),
+            None => Err("Stack underflow".to_string()),
+        }
+    }
+
+    /// Fast pop of a float from the stack, enforcing `stack_base()`.
+    #[inline(always)]
+    fn pop_float_fast(&mut self) -> Result<f64, String> {
+        if self.stack.len() <= self.stack_base() {
+            return Err("Stack underflow".to_string());
+        }
+        match self.stack.pop() {
+            Some(Value::Float(f)) => Ok(f),
+            Some(v) => Err(format!("Expected float, got {}", v.type_name())),
+            None => Err("Stack underflow".to_string()),
+        }
     }
 }
 
@@ -6900,6 +6957,187 @@ mod tests {
         match &vm.stack[0] {
             Value::Closure(c) => assert_eq!(c.code_offset, u16::MAX as usize),
             other => panic!("Expected Closure, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_min_int_div_and_mod_by_neg_one_wrap_matching_native() {
+        for (op, expected) in [
+            (Opcode::IDiv, i64::MIN),
+            (Opcode::IMod, 0),
+            (Opcode::Div, i64::MIN),
+            (Opcode::Mod, 0),
+        ] {
+            let program = make_program(
+                vec![Value::Int(i64::MIN), Value::Int(-1)],
+                vec![
+                    Opcode::LoadConst as u8,
+                    0,
+                    0,
+                    Opcode::LoadConst as u8,
+                    1,
+                    0,
+                    op as u8,
+                    Opcode::Halt as u8,
+                ],
+            );
+            let mut vm = VM::new(program);
+            let result = vm.run();
+            assert!(result.is_ok(), "{op:?} failed: {result:?}");
+            assert!(
+                matches!(vm.stack.last(), Some(Value::Int(v)) if *v == expected),
+                "{op:?}: expected {expected}, got {:?}",
+                vm.stack.last()
+            );
+        }
+    }
+
+    #[test]
+    fn test_fiber_events_disabled_by_default_and_enabled_explicitly() {
+        // Program that creates a channel and halts.
+        let make = || {
+            make_program(
+                vec![Value::Int(1)],
+                vec![
+                    Opcode::LoadConst as u8,
+                    0,
+                    0,
+                    Opcode::ChanNew as u8,
+                    Opcode::Halt as u8,
+                ],
+            )
+        };
+
+        let mut vm_default = VM::new(make());
+        vm_default.set_fiber_mode(true);
+        assert!(vm_default.run().is_ok());
+        assert!(
+            vm_default.drain_fiber_events().is_empty(),
+            "normal VM runs must not buffer undrained FiberEvents"
+        );
+
+        let mut vm_debug = VM::new(make());
+        vm_debug.set_fiber_mode(true);
+        vm_debug.enable_fiber_events();
+        assert!(vm_debug.run().is_ok());
+        assert!(
+            !vm_debug.drain_fiber_events().is_empty(),
+            "enable_fiber_events() must record fiber/channel events"
+        );
+    }
+
+    #[test]
+    fn test_call_depth_limit_prevents_unbounded_recursion() {
+        // Code at offset 0: LoadConst 0 (Function(0)); Call 0; Halt
+        let program = make_program(
+            vec![Value::Function(0)],
+            vec![
+                Opcode::LoadConst as u8,
+                0,
+                0,
+                Opcode::Call as u8,
+                0,
+                Opcode::Halt as u8,
+            ],
+        );
+        let mut vm = VM::new(program);
+        let err = vm.run().expect_err("infinite recursion must fail");
+        assert!(
+            err.contains("Call stack overflow"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_call_spawn_and_select_reject_out_of_bounds_targets() {
+        // Out-of-bounds Call
+        let call_prog = make_program(
+            vec![Value::Function(9999)],
+            vec![
+                Opcode::LoadConst as u8,
+                0,
+                0,
+                Opcode::Call as u8,
+                0,
+                Opcode::Halt as u8,
+            ],
+        );
+        let mut vm = VM::new(call_prog);
+        let err = vm.run().expect_err("OOB call must fail");
+        assert!(err.contains("out of bounds"), "unexpected error: {err}");
+
+        // Out-of-bounds Spawn
+        let spawn_prog = make_program(
+            vec![],
+            vec![
+                Opcode::Spawn as u8,
+                0x0F,
+                0x27, // 9999u16 LE
+                0,    // 0 args
+                Opcode::Halt as u8,
+            ],
+        );
+        let mut vm = VM::new(spawn_prog);
+        let err = vm.run().expect_err("OOB spawn must fail");
+        assert!(err.contains("out of bounds"), "unexpected error: {err}");
+
+        // Out-of-bounds Select body target
+        let select_prog = make_program(
+            vec![],
+            vec![
+                Opcode::Select as u8,
+                1, // 1 arm
+                2, // tag = default
+                0xE8,
+                0x03, // rel = +1000 (past end of code)
+                Opcode::Halt as u8,
+            ],
+        );
+        let mut vm = VM::new(select_prog);
+        let err = vm.run().expect_err("OOB select target must fail");
+        assert!(err.contains("out of bounds"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_dup_and_fast_pops_enforce_stack_base() {
+        // Caller pushes two values below callee's stack_base, then calls callee
+        // at offset 12 which tries Dup / IAdd / FAdd on an empty callee stack.
+        for (callee_op, caller_val) in [
+            (Opcode::Dup, Value::Int(7)),
+            (Opcode::IAdd, Value::Int(7)),
+            (Opcode::FAdd, Value::Float(1.5)),
+        ] {
+            let program = make_program(
+                vec![caller_val, Value::Function(12)],
+                vec![
+                    // @0: push two caller values
+                    Opcode::LoadConst as u8,
+                    0,
+                    0,
+                    Opcode::LoadConst as u8,
+                    0,
+                    0,
+                    // @6: load callee function @12 and call with 0 args
+                    Opcode::LoadConst as u8,
+                    1,
+                    0,
+                    Opcode::Call as u8,
+                    0,
+                    // @11: Halt
+                    Opcode::Halt as u8,
+                    // @12: callee tries to pop/dup across stack_base
+                    callee_op as u8,
+                    Opcode::Return as u8,
+                ],
+            );
+            let mut vm = VM::new(program);
+            let err = vm
+                .run()
+                .expect_err("callee must not read caller stack below stack_base");
+            assert!(
+                err.contains("Stack underflow"),
+                "{callee_op:?}: expected Stack underflow, got {err}"
+            );
         }
     }
 }
