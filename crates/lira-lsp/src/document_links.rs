@@ -4,7 +4,15 @@
 
 use regex::Regex;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use tower_lsp::lsp_types::*;
+
+static IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*import\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)").unwrap()
+});
+static USE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*use\s+([a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)*)").unwrap()
+});
 
 /// Get document links for import statements
 pub fn get_document_links(uri: &Url, content: &str) -> Vec<DocumentLink> {
@@ -45,10 +53,7 @@ fn parse_import_statement(
     stdlib_dir: Option<&Path>,
 ) -> Option<DocumentLink> {
     // Match: import std.fs or import std.io.{File, Dir}
-    let re =
-        Regex::new(r"^\s*import\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)").ok()?;
-
-    let caps = re.captures(line)?;
+    let caps = IMPORT_RE.captures(line)?;
     let path_match = caps.get(1)?;
     let path_str = path_match.as_str();
 
@@ -89,9 +94,7 @@ fn parse_use_statement(
     stdlib_dir: Option<&Path>,
 ) -> Option<DocumentLink> {
     // Match: use std::fs or use std::io::{File}
-    let re = Regex::new(r"^\s*use\s+([a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)*)").ok()?;
-
-    let caps = re.captures(line)?;
+    let caps = USE_RE.captures(line)?;
     let path_match = caps.get(1)?;
     let path_str = path_match.as_str();
 

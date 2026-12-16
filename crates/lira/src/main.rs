@@ -49,8 +49,9 @@ fn main() {
                 eprintln!("Usage: lira build <file.li> [-o <output>]");
                 process::exit(1);
             }
-            let output = parse_output_arg_with_default(&args, &native_output_name(&args[2]));
-            build_command(&args[2], &output).map(|_| 0)
+            parse_output_arg_with_default(&args, &native_output_name(&args[2]))
+                .and_then(|output| build_command(&args[2], &output))
+                .map(|_| 0)
         }
         "jit" => {
             if args.len() < 3 {
@@ -66,8 +67,9 @@ fn main() {
                 eprintln!("Usage: lira compile <file.li> [-o <output.lic>]");
                 process::exit(1);
             }
-            let output = parse_output_arg(&args, &args[2]);
-            compile_command(&args[2], &output).map(|_| 0)
+            parse_output_arg(&args, &args[2])
+                .and_then(|output| compile_command(&args[2], &output))
+                .map(|_| 0)
         }
         "check" => {
             if args.len() < 3 {
@@ -602,7 +604,7 @@ fn relative_target(
 }
 
 /// Parse -o/--output argument, defaulting to input file with .lic extension
-fn parse_output_arg(args: &[String], input: &str) -> String {
+fn parse_output_arg(args: &[String], input: &str) -> Result<String, String> {
     // Default: replace .li with .lic
     let default = if input.ends_with(".li") {
         format!("{}c", input)
@@ -612,13 +614,16 @@ fn parse_output_arg(args: &[String], input: &str) -> String {
     parse_output_arg_with_default(args, &default)
 }
 
-fn parse_output_arg_with_default(args: &[String], default: &str) -> String {
-    for i in 3..args.len() {
-        if (args[i] == "-o" || args[i] == "--output") && i + 1 < args.len() {
-            return args[i + 1].clone();
+fn parse_output_arg_with_default(args: &[String], default: &str) -> Result<String, String> {
+    for (i, arg) in args.iter().enumerate().skip(3) {
+        if arg == "-o" || arg == "--output" {
+            return args
+                .get(i + 1)
+                .cloned()
+                .ok_or_else(|| format!("Error: {} requires an output path argument", arg));
         }
     }
-    default.to_string()
+    Ok(default.to_string())
 }
 
 /// Default executable name for `lira build`: the source path without its
@@ -665,7 +670,7 @@ EXAMPLES:
 
 #[cfg(test)]
 mod tests {
-    use super::disassemble;
+    use super::{disassemble, parse_output_arg, parse_output_arg_with_default};
     use lira_core::opcode::Opcode;
 
     fn bytecode_with_code(code: &[u8]) -> Vec<u8> {
@@ -701,5 +706,51 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("method 0"), "{error}");
+    }
+
+    #[test]
+    fn parse_output_arg_errors_when_flag_missing_value() {
+        let short_args = vec![
+            "lira".to_string(),
+            "compile".to_string(),
+            "main.li".to_string(),
+            "-o".to_string(),
+        ];
+        let err = parse_output_arg(&short_args, "main.li").unwrap_err();
+        assert!(err.contains("-o"), "{err}");
+
+        let long_args = vec![
+            "lira".to_string(),
+            "build".to_string(),
+            "main.li".to_string(),
+            "--output".to_string(),
+        ];
+        let err = parse_output_arg_with_default(&long_args, "main").unwrap_err();
+        assert!(err.contains("--output"), "{err}");
+    }
+
+    #[test]
+    fn parse_output_arg_accepts_value_or_uses_default() {
+        let with_flag = vec![
+            "lira".to_string(),
+            "compile".to_string(),
+            "main.li".to_string(),
+            "-o".to_string(),
+            "custom.lic".to_string(),
+        ];
+        assert_eq!(
+            parse_output_arg(&with_flag, "main.li").unwrap(),
+            "custom.lic"
+        );
+
+        let without_flag = vec![
+            "lira".to_string(),
+            "compile".to_string(),
+            "main.li".to_string(),
+        ];
+        assert_eq!(
+            parse_output_arg(&without_flag, "main.li").unwrap(),
+            "main.lic"
+        );
     }
 }

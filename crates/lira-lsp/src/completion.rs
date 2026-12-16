@@ -5,10 +5,27 @@
 //! semantic tables.
 
 use crate::sema_index::{self, Cursor};
+use crate::utils;
 use lirac::checker::Type;
 use lirac::sema::MemberInfo;
 use regex::Regex;
+use std::sync::LazyLock;
 use tower_lsp::lsp_types::*;
+
+static FN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]").unwrap());
+static STRUCT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"struct\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]").unwrap());
+static CLASS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"class\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]").unwrap());
+static ENUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"enum\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]").unwrap());
+static TRAIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"trait\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]").unwrap());
+static CONST_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"const\s+([A-Z_][A-Z0-9_]*)\s*[=:]").unwrap());
+static VAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:let|var)\s+([a-z_][a-zA-Z0-9_]*)\s*[=:]").unwrap());
 
 /// Get completions at a position in the document
 pub fn get_completions(content: &str, position: Position) -> Vec<CompletionItem> {
@@ -76,14 +93,17 @@ pub fn get_completions(content: &str, position: Position) -> Vec<CompletionItem>
 }
 
 fn get_word_prefix(line: &str, col: usize) -> &str {
-    if col > line.len() {
+    if col > utils::utf16_len(line) {
         return "";
     }
 
-    let before_cursor = &line[..col];
+    let byte_col = utils::utf16_col_to_byte_offset(line, col);
+    let before_cursor = &line[..byte_col];
     let start = before_cursor
-        .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !c.is_alphanumeric() && c != '_')
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
 
     &before_cursor[start..]
@@ -108,12 +128,16 @@ struct MemberContext {
 /// Detect a member-access context by scanning the text before the cursor for a
 /// trailing `.<ident-chars>`. Returns `None` if there is no preceding `.`.
 fn detect_member_context(line: &str, col: usize) -> Option<MemberContext> {
+    if col > utils::utf16_len(line) {
+        return None;
+    }
+    let char_col = utils::utf16_col_to_char_col(line, col);
     let chars: Vec<char> = line.chars().collect();
-    if col > chars.len() {
+    if char_col > chars.len() {
         return None;
     }
     // Walk back over the (possibly empty) member prefix being typed.
-    let mut i = col;
+    let mut i = char_col;
     while i > 0 {
         let c = chars[i - 1];
         if c.is_alphanumeric() || c == '_' {
@@ -127,7 +151,7 @@ fn detect_member_context(line: &str, col: usize) -> Option<MemberContext> {
         return None;
     }
     let dot_col = i - 1;
-    let prefix: String = chars[i..col].iter().collect();
+    let prefix: String = chars[i..char_col].iter().collect();
     Some(MemberContext { dot_col, prefix })
 }
 
@@ -522,8 +546,7 @@ fn user_symbol_completions(content: &str) -> Vec<CompletionItem> {
     let mut completions = Vec::new();
 
     // Function pattern: fn name( or fn name<
-    let fn_re = Regex::new(r"fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]").unwrap();
-    for caps in fn_re.captures_iter(content) {
+    for caps in FN_RE.captures_iter(content) {
         if let Some(name) = caps.get(1) {
             let name = name.as_str();
             // Extract the full signature for detail
@@ -540,8 +563,7 @@ fn user_symbol_completions(content: &str) -> Vec<CompletionItem> {
     }
 
     // Struct pattern: struct Name
-    let struct_re = Regex::new(r"struct\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]").unwrap();
-    for caps in struct_re.captures_iter(content) {
+    for caps in STRUCT_RE.captures_iter(content) {
         if let Some(name) = caps.get(1) {
             completions.push(CompletionItem {
                 label: name.as_str().to_string(),
@@ -553,8 +575,7 @@ fn user_symbol_completions(content: &str) -> Vec<CompletionItem> {
     }
 
     // Class pattern: class Name
-    let class_re = Regex::new(r"class\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]").unwrap();
-    for caps in class_re.captures_iter(content) {
+    for caps in CLASS_RE.captures_iter(content) {
         if let Some(name) = caps.get(1) {
             completions.push(CompletionItem {
                 label: name.as_str().to_string(),
@@ -566,8 +587,7 @@ fn user_symbol_completions(content: &str) -> Vec<CompletionItem> {
     }
 
     // Enum pattern: enum Name
-    let enum_re = Regex::new(r"enum\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]").unwrap();
-    for caps in enum_re.captures_iter(content) {
+    for caps in ENUM_RE.captures_iter(content) {
         if let Some(name) = caps.get(1) {
             completions.push(CompletionItem {
                 label: name.as_str().to_string(),
@@ -579,8 +599,7 @@ fn user_symbol_completions(content: &str) -> Vec<CompletionItem> {
     }
 
     // Trait pattern: trait Name
-    let trait_re = Regex::new(r"trait\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]").unwrap();
-    for caps in trait_re.captures_iter(content) {
+    for caps in TRAIT_RE.captures_iter(content) {
         if let Some(name) = caps.get(1) {
             completions.push(CompletionItem {
                 label: name.as_str().to_string(),
@@ -592,8 +611,7 @@ fn user_symbol_completions(content: &str) -> Vec<CompletionItem> {
     }
 
     // Constant pattern: const NAME
-    let const_re = Regex::new(r"const\s+([A-Z_][A-Z0-9_]*)\s*[=:]").unwrap();
-    for caps in const_re.captures_iter(content) {
+    for caps in CONST_RE.captures_iter(content) {
         if let Some(name) = caps.get(1) {
             completions.push(CompletionItem {
                 label: name.as_str().to_string(),
@@ -605,10 +623,9 @@ fn user_symbol_completions(content: &str) -> Vec<CompletionItem> {
     }
 
     // Variable pattern: let/var name (top-level only, simple heuristic)
-    let var_re = Regex::new(r"^(?:let|var)\s+([a-z_][a-zA-Z0-9_]*)\s*[=:]").unwrap();
     for line in content.lines() {
         let trimmed = line.trim_start();
-        if let Some(caps) = var_re.captures(trimmed) {
+        if let Some(caps) = VAR_RE.captures(trimmed) {
             if let Some(name) = caps.get(1) {
                 completions.push(CompletionItem {
                     label: name.as_str().to_string(),
@@ -633,7 +650,7 @@ fn extract_function_detail(content: &str, func_name: &str) -> Option<String> {
         r"fn\s+{}\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?:->\s*([^\s{{]+))?",
         regex::escape(func_name)
     );
-    let re = Regex::new(&pattern).ok()?;
+    let re = utils::get_regex(&pattern)?;
 
     for line in content.lines() {
         if let Some(caps) = re.captures(line) {
@@ -660,6 +677,24 @@ mod tests {
         assert_eq!(get_word_prefix("", 0), "");
         assert_eq!(get_word_prefix("let x", 3), "let"); // cursor after "let"
         assert_eq!(get_word_prefix("  fn", 4), "fn"); // cursor after "fn"
+    }
+
+    #[test]
+    fn test_get_word_prefix_utf8_and_emoji_no_panic() {
+        // Multi-byte non-identifier char (emoji = 2 UTF-16 code units, 4 UTF-8 bytes)
+        // followed by identifier "foo".
+        let line = "🎉foo";
+        // UTF-16 col 2 is right after 🎉, col 5 is after "foo"
+        assert_eq!(get_word_prefix(line, 2), "");
+        assert_eq!(get_word_prefix(line, 5), "foo");
+        // Mid-surrogate pair must not panic
+        assert_eq!(get_word_prefix(line, 1), "");
+        // Em-dash (3 UTF-8 bytes, 1 UTF-16 unit) before identifier
+        let dash_line = "—bar";
+        assert_eq!(get_word_prefix(dash_line, 4), "bar");
+        // CJK prefix
+        let cjk_line = "let 変数 = 1";
+        assert_eq!(get_word_prefix(cjk_line, 6), "変数");
     }
 
     #[test]

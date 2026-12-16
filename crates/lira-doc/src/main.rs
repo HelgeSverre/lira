@@ -168,8 +168,15 @@ fn main() {
                             // Generate index
                             let index_path = Path::new(&output_dir).join("index.md");
 
-                            if let Ok(index) = lira_doc::generate_index(&output_dir, dir_name) {
-                                let _ = fs::write(&index_path, index);
+                            if let Err(e) = lira_doc::generate_index(&output_dir, dir_name)
+                                .and_then(|index| {
+                                    fs::write(&index_path, index).map_err(|err| {
+                                        format!("Failed to write {}: {}", index_path.display(), err)
+                                    })
+                                })
+                            {
+                                eprintln!("Error: {}", e);
+                                process::exit(1);
                             }
 
                             println!("Generated documentation for {} modules", count);

@@ -7,8 +7,14 @@
 //! - Generate impl block for structs
 //! - Extract variable from expression
 
+use crate::utils;
 use regex::Regex;
+use std::sync::LazyLock;
 use tower_lsp::lsp_types::*;
+
+static DECL_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:fn|struct|enum|trait|class|const)\s+([a-zA-Z_][a-zA-Z0-9_]*)").unwrap()
+});
 
 /// Get available code actions for the given range
 pub fn get_code_actions(
@@ -174,7 +180,7 @@ fn generate_impl_action(
 
     // Check if there's already an impl block for this struct
     let impl_pattern = format!(r"impl\s+{}\s*\{{", regex::escape(&struct_name));
-    let impl_re = Regex::new(&impl_pattern).ok()?;
+    let impl_re = utils::get_regex(&impl_pattern)?;
     if impl_re.is_match(content) {
         return None;
     }
@@ -338,14 +344,21 @@ fn extract_variable_action(uri: &Url, content: &str, range: Range) -> Option<Cod
     }
 
     let line = lines[line_idx];
-    let start_char = range.start.character as usize;
-    let end_char = range.end.character as usize;
+    let start_col = range.start.character as usize;
+    let end_col = range.end.character as usize;
+    let line_utf16_len = utils::utf16_len(line);
 
-    if end_char > line.len() || start_char >= end_char {
+    if end_col > line_utf16_len || start_col >= end_col {
         return None;
     }
 
-    let selected_text = &line[start_char..end_char];
+    let start_byte = utils::utf16_col_to_byte_offset(line, start_col);
+    let end_byte = utils::utf16_col_to_byte_offset(line, end_col);
+    if start_byte >= end_byte {
+        return None;
+    }
+
+    let selected_text = &line[start_byte..end_byte];
 
     // Don't extract if it's just whitespace or already a simple identifier
     if selected_text.trim().is_empty() {
@@ -367,7 +380,7 @@ fn extract_variable_action(uri: &Url, content: &str, range: Range) -> Option<Cod
     let var_decl = format!("{}let {} = {}\n", indent, var_name, selected_text);
 
     // Replace selected text with variable name
-    let new_line = format!("{}{}{}", &line[..start_char], var_name, &line[end_char..]);
+    let new_line = format!("{}{}{}", &line[..start_byte], var_name, &line[end_byte..]);
 
     let edits = vec![
         // Insert variable declaration
@@ -393,7 +406,7 @@ fn extract_variable_action(uri: &Url, content: &str, range: Range) -> Option<Cod
                 },
                 end: Position {
                     line: line_idx as u32,
-                    character: line.len() as u32,
+                    character: line_utf16_len as u32,
                 },
             },
             new_text: new_line,
@@ -413,8 +426,8 @@ fn extract_variable_action(uri: &Url, content: &str, range: Range) -> Option<Cod
 
 /// Helper: Extract declaration name from a line
 fn extract_declaration_name(line: &str) -> Option<String> {
-    let re = Regex::new(r"(?:fn|struct|enum|trait|class|const)\s+([a-zA-Z_][a-zA-Z0-9_]*)").ok()?;
-    re.captures(line)
+    DECL_NAME_RE
+        .captures(line)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string())
 }
@@ -436,7 +449,7 @@ fn create_replace_line_action(
             },
             end: Position {
                 line: line_idx as u32,
-                character: old_line.len() as u32,
+                character: utils::utf16_len(old_line) as u32,
             },
         },
         new_text: new_line.to_string(),
@@ -531,5 +544,40 @@ mod tests {
             extract_declaration_name("enum Color {"),
             Some("Color".to_string())
         );
+    }
+
+    #[test]
+    fn test_extract_variable_utf8_and_emoji_no_panic() {
+        let content = "let s = \"🎉\" + \"世界\"";
+        // Select `"🎉" + "世界"` using UTF-16 offsets:
+        // "let s = " = 8 UTF-16 units; total length = 19 UTF-16 units
+        let range = Range {
+            start: Position {
+                line: 0,
+                character: 8,
+            },
+            end: Position {
+                line: 0,
+                character: utils::utf16_len(content) as u32,
+            },
+        };
+        let action = extract_variable_action(&test_uri(), content, range).unwrap();
+        assert_eq!(action.title, "Extract to variable");
+        let edits = &action.edit.unwrap().changes.unwrap()[&test_uri()];
+        assert_eq!(edits[0].new_text, "let extracted = \"🎉\" + \"世界\"\n");
+        assert_eq!(edits[1].new_text, "let s = extracted");
+
+        // Mid-surrogate selection inside emoji must not panic
+        let bad_range = Range {
+            start: Position {
+                line: 0,
+                character: 9,
+            },
+            end: Position {
+                line: 0,
+                character: 10,
+            },
+        };
+        let _ = extract_variable_action(&test_uri(), content, bad_range);
     }
 }

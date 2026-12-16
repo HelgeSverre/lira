@@ -38,6 +38,45 @@ pub fn generate_markdown(source_path: &str, source: &str) -> Result<String, Stri
     Ok(generator::generate_markdown(&module_doc))
 }
 
+/// Generate Markdown documentation for all `.li` files directly inside `input_path`,
+/// writing `<stem>.md` into `output_path`, and return the sorted module names.
+fn generate_docs_for_dir(input_path: &Path, output_path: &Path) -> Result<Vec<String>, String> {
+    let mut modules = Vec::new();
+
+    let entries = fs::read_dir(input_path)
+        .map_err(|e| format!("Failed to read directory {}: {}", input_path.display(), e))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
+        let path = entry.path();
+
+        if path.extension().and_then(|e| e.to_str()) == Some("li") {
+            let file_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+
+            let output_file = output_path.join(format!("{}.md", file_name));
+
+            match generate_file(
+                path.to_str().unwrap_or(""),
+                output_file.to_str().unwrap_or(""),
+            ) {
+                Ok(()) => {
+                    modules.push(file_name);
+                }
+                Err(e) => {
+                    eprintln!("Warning: Failed to generate docs for {:?}: {}", path, e);
+                }
+            }
+        }
+    }
+
+    modules.sort();
+    Ok(modules)
+}
+
 /// Generate documentation for a directory of Lira source files
 pub fn generate_dir(input_dir: &str, output_dir: &str) -> Result<usize, String> {
     let input_path = Path::new(input_dir);
@@ -51,39 +90,8 @@ pub fn generate_dir(input_dir: &str, output_dir: &str) -> Result<usize, String> 
     fs::create_dir_all(output_path)
         .map_err(|e| format!("Failed to create output directory: {}", e))?;
 
-    let mut count = 0;
-
-    // Find all .li files
-    let entries = fs::read_dir(input_path)
-        .map_err(|e| format!("Failed to read directory {}: {}", input_dir, e))?;
-
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-        let path = entry.path();
-
-        if path.extension().and_then(|e| e.to_str()) == Some("li") {
-            let file_name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown");
-
-            let output_file = output_path.join(format!("{}.md", file_name));
-
-            match generate_file(
-                path.to_str().unwrap_or(""),
-                output_file.to_str().unwrap_or(""),
-            ) {
-                Ok(()) => {
-                    count += 1;
-                }
-                Err(e) => {
-                    eprintln!("Warning: Failed to generate docs for {:?}: {}", path, e);
-                }
-            }
-        }
-    }
-
-    Ok(count)
+    let modules = generate_docs_for_dir(input_path, output_path)?;
+    Ok(modules.len())
 }
 
 /// Generate an index page for a directory of documentation
@@ -141,42 +149,8 @@ pub fn generate_mdbook(input_dir: &str, output_dir: &str, title: &str) -> Result
     fs::write(output_path.join("book.toml"), book_toml)
         .map_err(|e| format!("Failed to write book.toml: {}", e))?;
 
-    // Collect module names for SUMMARY.md
-    let mut modules: Vec<String> = Vec::new();
-
-    // Find all .li files and generate docs
-    let entries = fs::read_dir(input_path)
-        .map_err(|e| format!("Failed to read directory {}: {}", input_dir, e))?;
-
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-        let path = entry.path();
-
-        if path.extension().and_then(|e| e.to_str()) == Some("li") {
-            let file_name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-
-            let output_file = src_path.join(format!("{}.md", file_name));
-
-            match generate_file(
-                path.to_str().unwrap_or(""),
-                output_file.to_str().unwrap_or(""),
-            ) {
-                Ok(()) => {
-                    modules.push(file_name);
-                }
-                Err(e) => {
-                    eprintln!("Warning: Failed to generate docs for {:?}: {}", path, e);
-                }
-            }
-        }
-    }
-
-    // Sort modules alphabetically
-    modules.sort();
+    // Generate docs for all .li files in the directory
+    let modules = generate_docs_for_dir(input_path, &src_path)?;
 
     // Generate SUMMARY.md
     let summary = generate_summary(title, &modules);
@@ -191,8 +165,28 @@ pub fn generate_mdbook(input_dir: &str, output_dir: &str, title: &str) -> Result
     Ok(modules.len())
 }
 
+/// Escape a string for inclusion inside a TOML basic string (`"..."`).
+fn escape_toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Generate book.toml for mdBook
 fn generate_book_toml(title: &str) -> String {
+    let escaped_title = escape_toml_basic_string(title);
     format!(
         r#"[book]
 title = "{}"
@@ -208,7 +202,7 @@ preferred-dark-theme = "ayu"
 git-repository-url = "https://github.com/HelgeSverre/lira"
 additional-css = ["theme/lira.css"]
 "#,
-        title
+        escaped_title
     )
 }
 
@@ -288,41 +282,8 @@ pub fn generate_mdbook_multi(
         fs::create_dir_all(&section_path)
             .map_err(|e| format!("Failed to create section directory: {}", e))?;
 
-        let mut modules: Vec<String> = Vec::new();
-
-        // Find all .li files
-        let entries = fs::read_dir(input_path)
-            .map_err(|e| format!("Failed to read directory {}: {}", input_dir, e))?;
-
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-            let path = entry.path();
-
-            if path.extension().and_then(|e| e.to_str()) == Some("li") {
-                let file_name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-
-                let output_file = section_path.join(format!("{}.md", file_name));
-
-                match generate_file(
-                    path.to_str().unwrap_or(""),
-                    output_file.to_str().unwrap_or(""),
-                ) {
-                    Ok(()) => {
-                        modules.push(file_name);
-                        total_count += 1;
-                    }
-                    Err(e) => {
-                        eprintln!("Warning: Failed to generate docs for {:?}: {}", path, e);
-                    }
-                }
-            }
-        }
-
-        modules.sort();
+        let modules = generate_docs_for_dir(input_path, &section_path)?;
+        total_count += modules.len();
 
         if !modules.is_empty() {
             sections.push(DocSection {
@@ -393,4 +354,18 @@ fn generate_intro_multi(title: &str, sections: &[DocSection]) -> String {
     output.push_str("```\n");
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_book_toml_escapes_special_characters() {
+        let toml = generate_book_toml("Lira \"Docs\" \\ Guide\nLine2");
+        assert!(
+            toml.contains(r#"title = "Lira \"Docs\" \\ Guide\nLine2""#),
+            "unexpected book.toml:\n{toml}"
+        );
+    }
 }

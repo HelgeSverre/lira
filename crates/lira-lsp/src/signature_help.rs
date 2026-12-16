@@ -2,7 +2,7 @@
 //!
 //! Provides parameter hints while typing function calls.
 
-use regex::Regex;
+use crate::utils;
 use tower_lsp::lsp_types::*;
 
 /// Get signature help at a position (inside a function call)
@@ -32,23 +32,23 @@ pub fn get_signature_help(content: &str, position: Position) -> Option<Signature
 
 /// Find the function being called and which parameter we're in
 fn find_call_context(line: &str, col: usize) -> Option<(String, u32)> {
-    if col > line.len() {
+    if col > utils::utf16_len(line) {
         return None;
     }
 
-    let before_cursor = &line[..col];
+    let byte_col = utils::utf16_col_to_byte_offset(line, col);
+    let before_cursor = &line[..byte_col];
 
-    // Find the opening paren by scanning backwards
+    // Find the opening paren by scanning backwards using byte indices
     let mut paren_depth = 0;
-    let mut paren_pos = None;
-    let chars: Vec<char> = before_cursor.chars().collect();
+    let mut paren_byte_pos = None;
 
-    for i in (0..chars.len()).rev() {
-        match chars[i] {
+    for (byte_idx, ch) in before_cursor.char_indices().rev() {
+        match ch {
             ')' => paren_depth += 1,
             '(' => {
                 if paren_depth == 0 {
-                    paren_pos = Some(i);
+                    paren_byte_pos = Some(byte_idx);
                     break;
                 }
                 paren_depth -= 1;
@@ -57,14 +57,14 @@ fn find_call_context(line: &str, col: usize) -> Option<(String, u32)> {
         }
     }
 
-    let paren_pos = paren_pos?;
+    let paren_byte_pos = paren_byte_pos?;
 
     // Extract function name before the paren
-    let before_paren = &before_cursor[..paren_pos];
+    let before_paren = &before_cursor[..paren_byte_pos];
     let func_name = extract_identifier_before(before_paren)?;
 
     // Count commas to determine active parameter
-    let inside_call = &before_cursor[paren_pos + 1..];
+    let inside_call = &before_cursor[paren_byte_pos + '('.len_utf8()..];
     let active_param = count_parameters(inside_call);
 
     Some((func_name, active_param))
@@ -157,7 +157,7 @@ fn find_function_signature(content: &str, func_name: &str) -> Option<SignatureIn
         regex::escape(func_name)
     );
 
-    let re = Regex::new(&pattern).ok()?;
+    let re = utils::get_regex(&pattern)?;
 
     for line in content.lines() {
         if let Some(caps) = re.captures(line) {
@@ -387,5 +387,18 @@ fn main() {
         let help = help.unwrap();
         assert_eq!(help.signatures.len(), 1);
         assert_eq!(help.active_parameter, Some(1)); // Second parameter
+    }
+
+    #[test]
+    fn test_find_call_context_utf8_and_emoji_no_panic() {
+        // Emoji before function call: "/* 🎉 */ foo(\"日本語\", "
+        let line = "/* 🎉 */ foo(\"日本語\", ";
+        let col = utils::utf16_len(line);
+        let (name, param) = find_call_context(line, col).unwrap();
+        assert_eq!(name, "foo");
+        assert_eq!(param, 1);
+
+        // Mid-surrogate column must not panic
+        let _ = find_call_context(line, 4);
     }
 }

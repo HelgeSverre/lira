@@ -8,8 +8,12 @@ use tower_lsp::lsp_types::*;
 
 /// Check a document and return diagnostics
 pub fn check_document(uri: &Url, content: &str) -> Vec<Diagnostic> {
-    let file_path = uri.path();
-    lirac::check_with_imports_diagnostics(file_path, content)
+    let file_path = uri
+        .to_file_path()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| uri.path().to_string());
+    lirac::check_with_imports_diagnostics(&file_path, content)
         .iter()
         .map(|diag| to_lsp_diagnostic(diag, content))
         .collect()
@@ -84,5 +88,12 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].range.start.line, 1);
         assert_eq!(diagnostics[0].message, "Undefined variable: missing");
+    }
+
+    #[test]
+    fn percent_encoded_file_uri_is_decoded_for_imports() {
+        let uri = Url::parse("file:///path%20with%20spaces/test.li").unwrap();
+        let diagnostics = check_document(&uri, "let y = 1\nprintln(y)");
+        assert!(diagnostics.is_empty());
     }
 }

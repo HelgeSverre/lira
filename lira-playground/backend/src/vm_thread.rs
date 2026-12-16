@@ -20,6 +20,9 @@ const CHANNEL_BUFFER_SIZE: usize = 32;
 /// Default timeout for command responses (30 seconds)
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
+/// Default timeout for waiting on VM thread join during shutdown (5 seconds)
+const SHUTDOWN_JOIN_TIMEOUT_SECS: u64 = 5;
+
 /// Commands sent from WebSocket handler to VM thread
 pub enum VmCommand {
     /// Execute a client message and get response
@@ -110,14 +113,26 @@ impl VmThreadHandle {
         }
     }
 
-    /// Shutdown the VM thread gracefully
+    /// Shutdown the VM thread gracefully without blocking the Tokio worker thread.
     pub async fn shutdown(&mut self) {
-        // Send shutdown command (ignore errors if thread is already dead)
-        let _ = self.command_tx.send(VmCommand::Shutdown).await;
+        self.shutdown_with_timeout(Duration::from_secs(SHUTDOWN_JOIN_TIMEOUT_SECS))
+            .await;
+    }
 
-        // Wait for thread to finish
+    /// Shutdown the VM thread with a bounded timeout so a wedged VM thread
+    /// cannot hang shutdown forever.
+    async fn shutdown_with_timeout(&mut self, timeout: Duration) {
+        // Send shutdown command (bounded so a full channel cannot hang shutdown)
+        let _ = tokio::time::timeout(timeout, self.command_tx.send(VmCommand::Shutdown)).await;
+
+        // Wait for thread to finish on a blocking pool thread, bounded by timeout
         if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
+            let join_task = tokio::task::spawn_blocking(move || handle.join());
+            match tokio::time::timeout(timeout, join_task).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!("VM thread join task failed: {}", e),
+                Err(_) => tracing::warn!("Timed out waiting for VM thread to shut down"),
+            }
         }
     }
 }
@@ -191,4 +206,49 @@ fn vm_thread_main(mut command_rx: mpsc::Receiver<VmCommand>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_completes_gracefully_without_blocking_runtime() {
+        let mut handle = VmThreadHandle::spawn();
+        let resp = handle
+            .send_command(ClientMessage::Ping)
+            .await
+            .expect("ping succeeds");
+        assert!(matches!(resp.messages.as_slice(), [ServerMessage::Pong]));
+
+        handle.shutdown().await;
+        assert!(handle.join_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_times_out_cleanly_if_thread_is_wedged() {
+        let (command_tx, _command_rx) = mpsc::channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let join_handle = thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+
+        let mut handle = VmThreadHandle {
+            command_tx,
+            join_handle: Some(join_handle),
+        };
+
+        let start = std::time::Instant::now();
+        handle
+            .shutdown_with_timeout(Duration::from_millis(50))
+            .await;
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "shutdown must not hang forever on a wedged thread"
+        );
+        assert!(handle.join_handle.is_none());
+
+        // Let the dummy thread exit cleanly so it isn't leaked.
+        let _ = release_tx.send(());
+    }
 }

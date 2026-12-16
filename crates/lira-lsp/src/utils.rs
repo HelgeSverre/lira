@@ -115,6 +115,53 @@ pub enum TextContext {
     Char,
 }
 
+/// Return the largest valid UTF-8 char boundary in `s` that is `<= byte_offset`.
+#[inline]
+pub fn floor_char_boundary(s: &str, byte_offset: usize) -> usize {
+    let mut idx = byte_offset.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Length of `line` in UTF-16 code units (LSP column units).
+#[inline]
+pub fn utf16_len(line: &str) -> usize {
+    line.encode_utf16().count()
+}
+
+/// Convert an LSP UTF-16 column offset to a valid UTF-8 byte offset in `line`.
+///
+/// If `utf16_col` lands in the middle of a surrogate pair (e.g. inside an emoji),
+/// this returns the start byte offset of that character so the returned index is
+/// always a valid UTF-8 char boundary. If `utf16_col` is past the end of `line`,
+/// returns `line.len()`.
+pub fn utf16_col_to_byte_offset(line: &str, utf16_col: usize) -> usize {
+    let mut utf16_acc = 0;
+    for (byte_idx, ch) in line.char_indices() {
+        let ch_utf16 = ch.len_utf16();
+        if utf16_acc >= utf16_col || utf16_acc + ch_utf16 > utf16_col {
+            return byte_idx;
+        }
+        utf16_acc += ch_utf16;
+    }
+    line.len()
+}
+
+/// Convert an LSP UTF-16 column offset to a Unicode scalar (`char`) index in `line`.
+pub fn utf16_col_to_char_col(line: &str, utf16_col: usize) -> usize {
+    let byte_offset = utf16_col_to_byte_offset(line, utf16_col);
+    line[..byte_offset].chars().count()
+}
+
+/// Convert a UTF-8 byte offset in `line` to an LSP UTF-16 column offset.
+#[allow(dead_code)]
+pub fn byte_offset_to_utf16_col(line: &str, byte_offset: usize) -> usize {
+    let safe = floor_char_boundary(line, byte_offset);
+    line[..safe].encode_utf16().count()
+}
+
 /// Determine the text context at a specific position in a line.
 /// This properly handles escape sequences and nested structures.
 ///
@@ -125,15 +172,13 @@ pub enum TextContext {
 /// # Returns
 /// The `TextContext` at the given position
 pub fn get_context_at_position(line: &str, pos: usize) -> TextContext {
-    let before = if pos <= line.len() {
-        &line[..pos]
-    } else {
-        line
-    };
+    let safe_pos = floor_char_boundary(line, pos);
+    let before = &line[..safe_pos];
 
     let mut context = TextContext::Code;
     let mut chars = before.chars().peekable();
-    let mut prev_char = '\0';
+    let mut escaped = false;
+    let mut prev_was_star = false;
 
     while let Some(ch) = chars.next() {
         match context {
@@ -144,27 +189,41 @@ pub fn get_context_at_position(line: &str, pos: usize) -> TextContext {
                     } else if chars.peek() == Some(&'*') {
                         chars.next();
                         context = TextContext::BlockComment;
+                        prev_was_star = false;
                         continue;
                     }
-                } else if ch == '"' && prev_char != '\\' {
+                } else if ch == '"' {
                     context = TextContext::String;
-                } else if ch == '\'' && prev_char != '\\' {
+                    escaped = false;
+                } else if ch == '\'' {
                     context = TextContext::Char;
+                    escaped = false;
                 }
             }
             TextContext::String => {
-                if ch == '"' && prev_char != '\\' {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
                     context = TextContext::Code;
                 }
             }
             TextContext::Char => {
-                if ch == '\'' && prev_char != '\\' {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '\'' {
                     context = TextContext::Code;
                 }
             }
             TextContext::BlockComment => {
-                if prev_char == '*' && ch == '/' {
+                if prev_was_star && ch == '/' {
                     context = TextContext::Code;
+                    prev_was_star = false;
+                } else {
+                    prev_was_star = ch == '*';
                 }
             }
             TextContext::LineComment => {
@@ -172,7 +231,6 @@ pub fn get_context_at_position(line: &str, pos: usize) -> TextContext {
                 return TextContext::LineComment;
             }
         }
-        prev_char = ch;
     }
 
     context
@@ -190,9 +248,10 @@ pub fn is_in_string_or_comment(line: &str, pos: usize) -> bool {
 }
 
 /// Convert a byte offset to a character column.
-/// Handles UTF-8 correctly.
+/// Handles UTF-8 correctly without panicking on mid-character offsets.
 pub fn byte_offset_to_char_col(line: &str, byte_offset: usize) -> usize {
-    line[..byte_offset.min(line.len())].chars().count()
+    let safe = floor_char_boundary(line, byte_offset);
+    line[..safe].chars().count()
 }
 
 /// Lira keywords that cannot be used as identifiers
@@ -345,6 +404,41 @@ mod tests {
     fn test_byte_offset_to_char_col() {
         assert_eq!(byte_offset_to_char_col("日本語", 3), 1);
         assert_eq!(byte_offset_to_char_col("日本語", 6), 2);
+        // Mid-character byte offsets must not panic
+        assert_eq!(byte_offset_to_char_col("日本語", 1), 0);
+        assert_eq!(byte_offset_to_char_col("日本語", 4), 1);
+        assert_eq!(byte_offset_to_char_col("🎉a", 2), 0);
+    }
+
+    #[test]
+    fn test_utf16_position_helpers_with_emoji_and_cjk() {
+        let line = "let 🎉 = \"日本語\"";
+        // "let " = 4 bytes, 4 UTF-16 units
+        assert_eq!(utf16_col_to_byte_offset(line, 4), 4);
+        // '🎉' = 4 UTF-8 bytes, 2 UTF-16 units (surrogate pair)
+        // Mid-surrogate (col 5) safely floors to start of emoji (byte 4)
+        assert_eq!(utf16_col_to_byte_offset(line, 5), 4);
+        // After emoji (col 6) -> byte 8
+        assert_eq!(utf16_col_to_byte_offset(line, 6), 8);
+        assert_eq!(utf16_col_to_char_col(line, 6), 5);
+        assert_eq!(byte_offset_to_utf16_col(line, 8), 6);
+        // Past end clamps cleanly
+        assert_eq!(utf16_col_to_byte_offset(line, 100), line.len());
+    }
+
+    #[test]
+    fn test_context_string_escaped_backslash_before_closing_quote() {
+        // `"path\\"` ends with an escaped backslash, so the closing quote DOES close the string.
+        let line = r#"let p = "path\\" + x"#;
+        let x_pos = line.find('x').unwrap();
+        assert_eq!(get_context_at_position(line, x_pos), TextContext::Code);
+    }
+
+    #[test]
+    fn test_context_mid_utf8_byte_offset_does_not_panic() {
+        let line = "let s = \"🎉\" + x";
+        // Byte 10 is inside the 4-byte emoji
+        assert_eq!(get_context_at_position(line, 10), TextContext::String);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 use regex::Regex;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use tower_lsp::lsp_types::*;
 
 use lirac::ast::{
@@ -1308,6 +1309,60 @@ fn extract_keywords_regex(content: &str, tokens: &mut Vec<Token>, used: &mut Has
     }
 }
 
+static KEYWORDS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\b(?:fn|let|var|const|struct|class|enum|trait|impl|if|else|",
+        r"match|while|for|loop|break|continue|return|spawn|select|async|",
+        r"try|catch|finally|import|use|as|is|in|pub|priv|true|",
+        r"false|null|self|Self|super|extends)\b"
+    ))
+    .unwrap()
+});
+static STRING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"\\]|\\.)*""#).unwrap());
+static CHAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"'([^'\\]|\\.)'").unwrap());
+static NUMBER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(0x[0-9a-fA-F]+|0b[01]+|\d+\.?\d*([eE][+-]?\d+)?)\b").unwrap());
+static FN_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bfn\s+([a-zA-Z_][a-zA-Z0-9_]*)").unwrap());
+static VAR_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(let|var)\s+([a-zA-Z_][a-zA-Z0-9_]*)").unwrap());
+static CONST_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bconst\s+([A-Z][A-Z0-9_]*)").unwrap());
+static STRUCT_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bstruct\s+([A-Z][a-zA-Z0-9_]*)").unwrap());
+static CLASS_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bclass\s+([A-Z][a-zA-Z0-9_]*)").unwrap());
+static ENUM_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\benum\s+([A-Z][a-zA-Z0-9_]*)").unwrap());
+static TRAIT_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\btrait\s+([A-Z][a-zA-Z0-9_]*)").unwrap());
+static IMPL_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bimpl\s+([A-Z][a-zA-Z0-9_]*)").unwrap());
+static PARENS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(([^)]*)\)").unwrap());
+static PARAM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([a-z_][a-zA-Z0-9_]*)\s*:").unwrap());
+static BUILTIN_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\b(?:int|int8|int16|int32|int64|uint8|uint16|uint32|uint64|float|",
+        r"bool|string|char|void|List|Map|Set|Option|Result|Channel)\b"
+    ))
+    .unwrap()
+});
+static TYPE_ANNOT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r":\s*([A-Z][a-zA-Z0-9_]*)").unwrap());
+static RETURN_TYPE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"->\s*([A-Z][a-zA-Z0-9_]*)").unwrap());
+static GENERIC_PARAMS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<([A-Z][a-zA-Z0-9_]*(?:\s*,\s*[A-Z][a-zA-Z0-9_]*)*)>").unwrap());
+static TYPE_PARAM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Z][a-zA-Z0-9_]*").unwrap());
+static METHOD_CALL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\.([a-z_][a-zA-Z0-9_]*)\s*\(").unwrap());
+static FUNC_CALL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b([a-z_][a-zA-Z0-9_]*)\s*\(").unwrap());
+static ENUM_VARIANT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([A-Z][a-zA-Z0-9_]*)::([A-Z][a-zA-Z0-9_]*)").unwrap());
+
 fn extract_keywords_line(
     line: &str,
     line_num: u32,
@@ -1318,36 +1373,25 @@ fn extract_keywords_line(
     if trimmed.starts_with("//") {
         return;
     }
-    let keywords = [
-        "fn", "let", "var", "const", "struct", "class", "enum", "trait", "impl", "if", "else",
-        "match", "while", "for", "loop", "break", "continue", "return", "spawn", "select", "async",
-        "try", "catch", "finally", "import", "use", "as", "is", "in", "pub", "priv", "true",
-        "false", "null", "self", "Self", "super", "extends",
-    ];
 
-    for keyword in keywords {
-        let pattern = format!(r"\b{}\b", regex::escape(keyword));
-        if let Ok(re) = Regex::new(&pattern) {
-            for mat in re.find_iter(line) {
-                let token_type = if matches!(keyword, "pub" | "priv" | "async" | "const") {
-                    SemanticTokenType::MODIFIER
-                } else {
-                    SemanticTokenType::KEYWORD
-                };
+    for mat in KEYWORDS_RE.find_iter(line) {
+        let token_type = if matches!(mat.as_str(), "pub" | "priv" | "async" | "const") {
+            SemanticTokenType::MODIFIER
+        } else {
+            SemanticTokenType::KEYWORD
+        };
 
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: mat.start() as u32,
-                        length: mat.len() as u32,
-                        token_type: token_type_index(token_type),
-                        modifiers: 0,
-                    },
-                );
-            }
-        }
+        try_add_token(
+            tokens,
+            used,
+            Token {
+                line: line_num,
+                start: mat.start() as u32,
+                length: mat.len() as u32,
+                token_type: token_type_index(token_type),
+                modifiers: 0,
+            },
+        );
     }
 }
 
@@ -1357,36 +1401,32 @@ fn extract_strings(
     tokens: &mut Vec<Token>,
     used: &mut HashSet<(u32, u32)>,
 ) {
-    if let Ok(re) = Regex::new(r#""([^"\\]|\\.)*""#) {
-        for mat in re.find_iter(line) {
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: line_num,
-                    start: mat.start() as u32,
-                    length: mat.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::STRING),
-                    modifiers: 0,
-                },
-            );
-        }
+    for mat in STRING_RE.find_iter(line) {
+        try_add_token(
+            tokens,
+            used,
+            Token {
+                line: line_num,
+                start: mat.start() as u32,
+                length: mat.len() as u32,
+                token_type: token_type_index(SemanticTokenType::STRING),
+                modifiers: 0,
+            },
+        );
     }
 
-    if let Ok(re) = Regex::new(r"'([^'\\]|\\.)'") {
-        for mat in re.find_iter(line) {
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: line_num,
-                    start: mat.start() as u32,
-                    length: mat.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::STRING),
-                    modifiers: 0,
-                },
-            );
-        }
+    for mat in CHAR_RE.find_iter(line) {
+        try_add_token(
+            tokens,
+            used,
+            Token {
+                line: line_num,
+                start: mat.start() as u32,
+                length: mat.len() as u32,
+                token_type: token_type_index(SemanticTokenType::STRING),
+                modifiers: 0,
+            },
+        );
     }
 }
 
@@ -1396,20 +1436,18 @@ fn extract_numbers(
     tokens: &mut Vec<Token>,
     used: &mut HashSet<(u32, u32)>,
 ) {
-    if let Ok(re) = Regex::new(r"\b(0x[0-9a-fA-F]+|0b[01]+|\d+\.?\d*([eE][+-]?\d+)?)\b") {
-        for mat in re.find_iter(line) {
-            try_add_token(
-                tokens,
-                used,
-                Token {
-                    line: line_num,
-                    start: mat.start() as u32,
-                    length: mat.len() as u32,
-                    token_type: token_type_index(SemanticTokenType::NUMBER),
-                    modifiers: 0,
-                },
-            );
-        }
+    for mat in NUMBER_RE.find_iter(line) {
+        try_add_token(
+            tokens,
+            used,
+            Token {
+                line: line_num,
+                start: mat.start() as u32,
+                length: mat.len() as u32,
+                token_type: token_type_index(SemanticTokenType::NUMBER),
+                modifiers: 0,
+            },
+        );
     }
 }
 
@@ -1420,213 +1458,190 @@ fn extract_declarations(
     used: &mut HashSet<(u32, u32)>,
 ) {
     // Function declarations: fn name
-    if let Ok(re) = Regex::new(r"\bfn\s+([a-zA-Z_][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::FUNCTION),
-                        modifiers: modifier_bits(&[
-                            SemanticTokenModifier::DECLARATION,
-                            SemanticTokenModifier::DEFINITION,
-                        ]),
-                    },
-                );
-            }
+    for caps in FN_DECL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::FUNCTION),
+                    modifiers: modifier_bits(&[
+                        SemanticTokenModifier::DECLARATION,
+                        SemanticTokenModifier::DEFINITION,
+                    ]),
+                },
+            );
         }
     }
 
     // Variable declarations: let/var name
-    if let Ok(re) = Regex::new(r"\b(let|var)\s+([a-zA-Z_][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(2) {
-                let is_readonly = caps.get(1).map(|m| m.as_str() == "let").unwrap_or(false);
-                let modifiers = if is_readonly {
-                    modifier_bits(&[
-                        SemanticTokenModifier::DECLARATION,
-                        SemanticTokenModifier::READONLY,
-                    ])
-                } else {
-                    modifier_bits(&[SemanticTokenModifier::DECLARATION])
-                };
+    for caps in VAR_DECL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(2) {
+            let is_readonly = caps.get(1).map(|m| m.as_str() == "let").unwrap_or(false);
+            let modifiers = if is_readonly {
+                modifier_bits(&[
+                    SemanticTokenModifier::DECLARATION,
+                    SemanticTokenModifier::READONLY,
+                ])
+            } else {
+                modifier_bits(&[SemanticTokenModifier::DECLARATION])
+            };
 
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::VARIABLE),
-                        modifiers,
-                    },
-                );
-            }
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::VARIABLE),
+                    modifiers,
+                },
+            );
         }
     }
 
     // Constant declarations: const NAME
-    if let Ok(re) = Regex::new(r"\bconst\s+([A-Z][A-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::VARIABLE),
-                        modifiers: modifier_bits(&[
-                            SemanticTokenModifier::DECLARATION,
-                            SemanticTokenModifier::READONLY,
-                            SemanticTokenModifier::STATIC,
-                        ]),
-                    },
-                );
-            }
+    for caps in CONST_DECL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::VARIABLE),
+                    modifiers: modifier_bits(&[
+                        SemanticTokenModifier::DECLARATION,
+                        SemanticTokenModifier::READONLY,
+                        SemanticTokenModifier::STATIC,
+                    ]),
+                },
+            );
         }
     }
 
     // Struct declarations: struct Name
-    if let Ok(re) = Regex::new(r"\bstruct\s+([A-Z][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::STRUCT),
-                        modifiers: modifier_bits(&[
-                            SemanticTokenModifier::DECLARATION,
-                            SemanticTokenModifier::DEFINITION,
-                        ]),
-                    },
-                );
-            }
+    for caps in STRUCT_DECL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::STRUCT),
+                    modifiers: modifier_bits(&[
+                        SemanticTokenModifier::DECLARATION,
+                        SemanticTokenModifier::DEFINITION,
+                    ]),
+                },
+            );
         }
     }
 
     // Class declarations: class Name
-    if let Ok(re) = Regex::new(r"\bclass\s+([A-Z][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::CLASS),
-                        modifiers: modifier_bits(&[
-                            SemanticTokenModifier::DECLARATION,
-                            SemanticTokenModifier::DEFINITION,
-                        ]),
-                    },
-                );
-            }
+    for caps in CLASS_DECL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::CLASS),
+                    modifiers: modifier_bits(&[
+                        SemanticTokenModifier::DECLARATION,
+                        SemanticTokenModifier::DEFINITION,
+                    ]),
+                },
+            );
         }
     }
 
     // Enum declarations: enum Name
-    if let Ok(re) = Regex::new(r"\benum\s+([A-Z][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::ENUM),
-                        modifiers: modifier_bits(&[
-                            SemanticTokenModifier::DECLARATION,
-                            SemanticTokenModifier::DEFINITION,
-                        ]),
-                    },
-                );
-            }
+    for caps in ENUM_DECL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::ENUM),
+                    modifiers: modifier_bits(&[
+                        SemanticTokenModifier::DECLARATION,
+                        SemanticTokenModifier::DEFINITION,
+                    ]),
+                },
+            );
         }
     }
 
     // Trait declarations: trait Name
-    if let Ok(re) = Regex::new(r"\btrait\s+([A-Z][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::INTERFACE),
-                        modifiers: modifier_bits(&[
-                            SemanticTokenModifier::DECLARATION,
-                            SemanticTokenModifier::DEFINITION,
-                        ]),
-                    },
-                );
-            }
+    for caps in TRAIT_DECL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::INTERFACE),
+                    modifiers: modifier_bits(&[
+                        SemanticTokenModifier::DECLARATION,
+                        SemanticTokenModifier::DEFINITION,
+                    ]),
+                },
+            );
         }
     }
 
     // Impl blocks: impl Type or impl Trait for Type
-    if let Ok(re) = Regex::new(r"\bimpl\s+([A-Z][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::TYPE),
-                        modifiers: 0,
-                    },
-                );
-            }
+    for caps in IMPL_DECL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::TYPE),
+                    modifiers: 0,
+                },
+            );
         }
     }
 
     // Parameter declarations in function signatures: (name: Type)
-    if let Ok(re) = Regex::new(r"\(([^)]*)\)") {
-        let param_re = Regex::new(r"([a-z_][a-zA-Z0-9_]*)\s*:").ok();
-        for caps in re.captures_iter(line) {
-            if let Some(params) = caps.get(1) {
-                let params_str = params.as_str();
-                let params_start = params.start();
+    for caps in PARENS_RE.captures_iter(line) {
+        if let Some(params) = caps.get(1) {
+            let params_str = params.as_str();
+            let params_start = params.start();
 
-                if let Some(ref param_re) = param_re {
-                    for param_caps in param_re.captures_iter(params_str) {
-                        if let Some(param_name) = param_caps.get(1) {
-                            if param_name.as_str() != "self" {
-                                try_add_token(
-                                    tokens,
-                                    used,
-                                    Token {
-                                        line: line_num,
-                                        start: (params_start + param_name.start()) as u32,
-                                        length: param_name.len() as u32,
-                                        token_type: token_type_index(SemanticTokenType::PARAMETER),
-                                        modifiers: modifier_bits(&[
-                                            SemanticTokenModifier::DECLARATION,
-                                        ]),
-                                    },
-                                );
-                            }
-                        }
+            for param_caps in PARAM_RE.captures_iter(params_str) {
+                if let Some(param_name) = param_caps.get(1) {
+                    if param_name.as_str() != "self" {
+                        try_add_token(
+                            tokens,
+                            used,
+                            Token {
+                                line: line_num,
+                                start: (params_start + param_name.start()) as u32,
+                                length: param_name.len() as u32,
+                                token_type: token_type_index(SemanticTokenType::PARAMETER),
+                                modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                            },
+                        );
                     }
                 }
             }
@@ -1645,103 +1660,89 @@ fn extract_types(
         "bool", "string", "char", "void", "List", "Map", "Set", "Option", "Result", "Channel",
     ];
 
-    for type_name in builtin_types {
-        let pattern = format!(r"\b{}\b", regex::escape(type_name));
-        if let Ok(re) = Regex::new(&pattern) {
-            for mat in re.find_iter(line) {
-                let before = &line[..mat.start()];
-                if before.ends_with(": ")
-                    || before.ends_with(":")
-                    || before.ends_with("-> ")
-                    || before.ends_with("->")
-                    || before.ends_with("< ")
-                    || before.ends_with("<")
-                    || before.ends_with(", ")
-                    || before.ends_with(",")
-                {
-                    try_add_token(
-                        tokens,
-                        used,
-                        Token {
-                            line: line_num,
-                            start: mat.start() as u32,
-                            length: mat.len() as u32,
-                            token_type: token_type_index(SemanticTokenType::TYPE),
-                            modifiers: modifier_bits(&[SemanticTokenModifier::DEFAULT_LIBRARY]),
-                        },
-                    );
-                }
-            }
+    for mat in BUILTIN_TYPE_RE.find_iter(line) {
+        let before = &line[..mat.start()];
+        if before.ends_with(": ")
+            || before.ends_with(":")
+            || before.ends_with("-> ")
+            || before.ends_with("->")
+            || before.ends_with("< ")
+            || before.ends_with("<")
+            || before.ends_with(", ")
+            || before.ends_with(",")
+        {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: mat.start() as u32,
+                    length: mat.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::TYPE),
+                    modifiers: modifier_bits(&[SemanticTokenModifier::DEFAULT_LIBRARY]),
+                },
+            );
         }
     }
 
     // Type annotations with capital letters (user-defined types)
-    if let Ok(re) = Regex::new(r":\s*([A-Z][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(type_name) = caps.get(1) {
-                if !builtin_types.contains(&type_name.as_str()) {
-                    try_add_token(
-                        tokens,
-                        used,
-                        Token {
-                            line: line_num,
-                            start: type_name.start() as u32,
-                            length: type_name.len() as u32,
-                            token_type: token_type_index(SemanticTokenType::TYPE),
-                            modifiers: 0,
-                        },
-                    );
-                }
+    for caps in TYPE_ANNOT_RE.captures_iter(line) {
+        if let Some(type_name) = caps.get(1) {
+            if !builtin_types.contains(&type_name.as_str()) {
+                try_add_token(
+                    tokens,
+                    used,
+                    Token {
+                        line: line_num,
+                        start: type_name.start() as u32,
+                        length: type_name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::TYPE),
+                        modifiers: 0,
+                    },
+                );
             }
         }
     }
 
     // Return types: -> Type
-    if let Ok(re) = Regex::new(r"->\s*([A-Z][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(type_name) = caps.get(1) {
-                if !builtin_types.contains(&type_name.as_str()) {
-                    try_add_token(
-                        tokens,
-                        used,
-                        Token {
-                            line: line_num,
-                            start: type_name.start() as u32,
-                            length: type_name.len() as u32,
-                            token_type: token_type_index(SemanticTokenType::TYPE),
-                            modifiers: 0,
-                        },
-                    );
-                }
+    for caps in RETURN_TYPE_RE.captures_iter(line) {
+        if let Some(type_name) = caps.get(1) {
+            if !builtin_types.contains(&type_name.as_str()) {
+                try_add_token(
+                    tokens,
+                    used,
+                    Token {
+                        line: line_num,
+                        start: type_name.start() as u32,
+                        length: type_name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::TYPE),
+                        modifiers: 0,
+                    },
+                );
             }
         }
     }
 
     // Generic type parameters: <T, U>
-    if let Ok(re) = Regex::new(r"<([A-Z][a-zA-Z0-9_]*(?:\s*,\s*[A-Z][a-zA-Z0-9_]*)*)>") {
-        let type_param_re = Regex::new(r"[A-Z][a-zA-Z0-9_]*").ok();
-        for caps in re.captures_iter(line) {
-            if let Some(params) = caps.get(1) {
-                let params_str = params.as_str();
-                let base_start = params.start();
+    for caps in GENERIC_PARAMS_RE.captures_iter(line) {
+        if let Some(params) = caps.get(1) {
+            let params_str = params.as_str();
+            let base_start = params.start();
 
-                if let Some(ref param_re) = type_param_re {
-                    for param_mat in param_re.find_iter(params_str) {
-                        let param_name = param_mat.as_str();
-                        if param_name.len() == 1 {
-                            try_add_token(
-                                tokens,
-                                used,
-                                Token {
-                                    line: line_num,
-                                    start: (base_start + param_mat.start()) as u32,
-                                    length: param_mat.len() as u32,
-                                    token_type: token_type_index(SemanticTokenType::TYPE_PARAMETER),
-                                    modifiers: 0,
-                                },
-                            );
-                        }
-                    }
+            for param_mat in TYPE_PARAM_RE.find_iter(params_str) {
+                let param_name = param_mat.as_str();
+                if param_name.len() == 1 {
+                    try_add_token(
+                        tokens,
+                        used,
+                        Token {
+                            line: line_num,
+                            start: (base_start + param_mat.start()) as u32,
+                            length: param_mat.len() as u32,
+                            token_type: token_type_index(SemanticTokenType::TYPE_PARAMETER),
+                            modifiers: 0,
+                        },
+                    );
                 }
             }
         }
@@ -1755,104 +1756,98 @@ fn extract_function_calls(
     used: &mut HashSet<(u32, u32)>,
 ) {
     // Method calls: .name( — emit FIRST so they win dedup against function calls
-    if let Ok(re) = Regex::new(r"\.([a-z_][a-zA-Z0-9_]*)\s*\(") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: name.start() as u32,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::METHOD),
-                        modifiers: 0,
-                    },
-                );
-            }
+    for caps in METHOD_CALL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: name.start() as u32,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::METHOD),
+                    modifiers: 0,
+                },
+            );
         }
     }
 
     // Function calls: name( — skip those already captured as method calls
-    if let Ok(re) = Regex::new(r"\b([a-z_][a-zA-Z0-9_]*)\s*\(") {
-        for caps in re.captures_iter(line) {
-            if let Some(name) = caps.get(1) {
-                let func_name = name.as_str();
-                let start = name.start() as u32;
+    for caps in FUNC_CALL_RE.captures_iter(line) {
+        if let Some(name) = caps.get(1) {
+            let func_name = name.as_str();
+            let start = name.start() as u32;
 
-                // Skip if already emitted by method call regex
-                if used.contains(&(line_num, start)) {
-                    continue;
-                }
-
-                let keywords = ["if", "while", "for", "match", "spawn", "select"];
-                if keywords.contains(&func_name) {
-                    continue;
-                }
-
-                let builtins = [
-                    "print",
-                    "println",
-                    "debug",
-                    "assert",
-                    "len",
-                    "push",
-                    "pop",
-                    "append",
-                    "panic",
-                    "todo",
-                    "unreachable",
-                ];
-                let modifiers = if builtins.contains(&func_name) {
-                    modifier_bits(&[SemanticTokenModifier::DEFAULT_LIBRARY])
-                } else {
-                    0
-                };
-
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start,
-                        length: name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::FUNCTION),
-                        modifiers,
-                    },
-                );
+            // Skip if already emitted by method call regex
+            if used.contains(&(line_num, start)) {
+                continue;
             }
+
+            let keywords = ["if", "while", "for", "match", "spawn", "select"];
+            if keywords.contains(&func_name) {
+                continue;
+            }
+
+            let builtins = [
+                "print",
+                "println",
+                "debug",
+                "assert",
+                "len",
+                "push",
+                "pop",
+                "append",
+                "panic",
+                "todo",
+                "unreachable",
+            ];
+            let modifiers = if builtins.contains(&func_name) {
+                modifier_bits(&[SemanticTokenModifier::DEFAULT_LIBRARY])
+            } else {
+                0
+            };
+
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start,
+                    length: name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::FUNCTION),
+                    modifiers,
+                },
+            );
         }
     }
 
     // Enum variant access: Type::Variant
-    if let Ok(re) = Regex::new(r"([A-Z][a-zA-Z0-9_]*)::([A-Z][a-zA-Z0-9_]*)") {
-        for caps in re.captures_iter(line) {
-            if let Some(type_name) = caps.get(1) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: type_name.start() as u32,
-                        length: type_name.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::ENUM),
-                        modifiers: 0,
-                    },
-                );
-            }
-            if let Some(variant) = caps.get(2) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: variant.start() as u32,
-                        length: variant.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::ENUM_MEMBER),
-                        modifiers: 0,
-                    },
-                );
-            }
+    for caps in ENUM_VARIANT_RE.captures_iter(line) {
+        if let Some(type_name) = caps.get(1) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: type_name.start() as u32,
+                    length: type_name.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::ENUM),
+                    modifiers: 0,
+                },
+            );
+        }
+        if let Some(variant) = caps.get(2) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: variant.start() as u32,
+                    length: variant.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::ENUM_MEMBER),
+                    modifiers: 0,
+                },
+            );
         }
     }
 }
@@ -1879,21 +1874,18 @@ fn extract_operators(
     ];
 
     for op in operators {
-        let pattern = regex::escape(op);
-        if let Ok(re) = Regex::new(&pattern) {
-            for mat in re.find_iter(line) {
-                try_add_token(
-                    tokens,
-                    used,
-                    Token {
-                        line: line_num,
-                        start: mat.start() as u32,
-                        length: mat.len() as u32,
-                        token_type: token_type_index(SemanticTokenType::OPERATOR),
-                        modifiers: 0,
-                    },
-                );
-            }
+        for (start, matched) in line.match_indices(op) {
+            try_add_token(
+                tokens,
+                used,
+                Token {
+                    line: line_num,
+                    start: start as u32,
+                    length: matched.len() as u32,
+                    token_type: token_type_index(SemanticTokenType::OPERATOR),
+                    modifiers: 0,
+                },
+            );
         }
     }
 }

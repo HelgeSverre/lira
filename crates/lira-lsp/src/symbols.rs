@@ -3,7 +3,26 @@
 //! Provides outline view with all symbols in a document.
 
 use regex::Regex;
+use std::sync::LazyLock;
 use tower_lsp::lsp_types::*;
+
+static FN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:pub\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]").unwrap());
+static STRUCT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:pub\s+)?struct\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]?").unwrap());
+static CLASS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:pub\s+)?class\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]?").unwrap());
+static ENUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:pub\s+)?enum\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]?").unwrap());
+static TRAIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:pub\s+)?trait\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]?").unwrap());
+static TYPE_ALIAS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:pub\s+)?type\s+([A-Z][a-zA-Z0-9_]*)\s*[<=]").unwrap());
+static IMPL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^impl\s+(?:([A-Z][a-zA-Z0-9_]*)\s+for\s+)?([A-Z][a-zA-Z0-9_]*)\s*[<{]?").unwrap()
+});
+static CONST_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:pub\s+)?const\s+([A-Z][A-Z0-9_]*)\s*[=:]").unwrap());
 
 /// Get all symbols in a document
 pub fn get_document_symbols(content: &str) -> Vec<DocumentSymbol> {
@@ -71,8 +90,7 @@ fn parse_line_for_symbol(line: &str, line_num: u32) -> Option<DocumentSymbol> {
 }
 
 fn parse_function(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol> {
-    let re = Regex::new(r"^(?:pub\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]").ok()?;
-    let caps = re.captures(trimmed)?;
+    let caps = FN_RE.captures(trimmed)?;
     let name = caps.get(1)?.as_str();
 
     let start_col = line.find("fn ").unwrap_or(0) as u32;
@@ -110,8 +128,7 @@ fn parse_function(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSy
 }
 
 fn parse_struct(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol> {
-    let re = Regex::new(r"^(?:pub\s+)?struct\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]?").ok()?;
-    let caps = re.captures(trimmed)?;
+    let caps = STRUCT_RE.captures(trimmed)?;
     let name = caps.get(1)?.as_str();
 
     let start_col = line.find("struct ").unwrap_or(0) as u32;
@@ -149,8 +166,7 @@ fn parse_struct(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymb
 }
 
 fn parse_class(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol> {
-    let re = Regex::new(r"^(?:pub\s+)?class\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]?").ok()?;
-    let caps = re.captures(trimmed)?;
+    let caps = CLASS_RE.captures(trimmed)?;
     let name = caps.get(1)?.as_str();
 
     let start_col = line.find("class ").unwrap_or(0) as u32;
@@ -188,8 +204,7 @@ fn parse_class(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbo
 }
 
 fn parse_enum(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol> {
-    let re = Regex::new(r"^(?:pub\s+)?enum\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]?").ok()?;
-    let caps = re.captures(trimmed)?;
+    let caps = ENUM_RE.captures(trimmed)?;
     let name = caps.get(1)?.as_str();
 
     let start_col = line.find("enum ").unwrap_or(0) as u32;
@@ -227,8 +242,7 @@ fn parse_enum(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol
 }
 
 fn parse_trait(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol> {
-    let re = Regex::new(r"^(?:pub\s+)?trait\s+([A-Z][a-zA-Z0-9_]*)\s*[<{]?").ok()?;
-    let caps = re.captures(trimmed)?;
+    let caps = TRAIT_RE.captures(trimmed)?;
     let name = caps.get(1)?.as_str();
 
     let start_col = line.find("trait ").unwrap_or(0) as u32;
@@ -266,8 +280,7 @@ fn parse_trait(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbo
 }
 
 fn parse_type_alias(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol> {
-    let re = Regex::new(r"^(?:pub\s+)?type\s+([A-Z][a-zA-Z0-9_]*)\s*[<=]").ok()?;
-    let caps = re.captures(trimmed)?;
+    let caps = TYPE_ALIAS_RE.captures(trimmed)?;
     let name = caps.get(1)?.as_str();
 
     let start_col = line.find("type ").unwrap_or(0) as u32;
@@ -306,9 +319,7 @@ fn parse_type_alias(trimmed: &str, line_num: u32, line: &str) -> Option<Document
 
 fn parse_impl(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol> {
     // impl Trait for Type or impl Type
-    let re = Regex::new(r"^impl\s+(?:([A-Z][a-zA-Z0-9_]*)\s+for\s+)?([A-Z][a-zA-Z0-9_]*)\s*[<{]?")
-        .ok()?;
-    let caps = re.captures(trimmed)?;
+    let caps = IMPL_RE.captures(trimmed)?;
 
     let (name, detail) = if let Some(trait_name) = caps.get(1) {
         let type_name = caps.get(2)?.as_str();
@@ -355,8 +366,7 @@ fn parse_impl(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol
 }
 
 fn parse_const(trimmed: &str, line_num: u32, line: &str) -> Option<DocumentSymbol> {
-    let re = Regex::new(r"^(?:pub\s+)?const\s+([A-Z][A-Z0-9_]*)\s*[=:]").ok()?;
-    let caps = re.captures(trimmed)?;
+    let caps = CONST_RE.captures(trimmed)?;
     let name = caps.get(1)?.as_str();
 
     let start_col = line.find("const ").unwrap_or(0) as u32;

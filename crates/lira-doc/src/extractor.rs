@@ -31,6 +31,52 @@ struct CommentBlock {
     lines: Vec<String>,
 }
 
+/// Find the byte offset of a real `/*` block comment opener on `line`,
+/// ignoring `/*` inside `//` line comments, double-quoted string literals,
+/// and single-quoted character literals.
+fn find_block_comment_start(line: &str) -> Option<usize> {
+    let mut chars = line.char_indices().peekable();
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut escaped = false;
+
+    while let Some((idx, ch)) = chars.next() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_char = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '\'' => in_char = true,
+            '/' => match chars.peek().map(|&(_, next)| next) {
+                Some('/') => return None,
+                Some('*') => return Some(idx),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    None
+}
+
 /// Extract all comment blocks from source, indexed by their ending line
 fn extract_comments(source: &str) -> HashMap<usize, CommentBlock> {
     let mut comments: HashMap<usize, CommentBlock> = HashMap::new();
@@ -76,8 +122,8 @@ fn extract_comments(source: &str) -> HashMap<usize, CommentBlock> {
             continue;
         }
 
-        // Check for block comment start
-        if let Some(start_pos) = trimmed.find("/*") {
+        // Check for block comment start (ignoring `/*` inside `//` comments or string/char literals)
+        if let Some(start_pos) = find_block_comment_start(trimmed) {
             let after_start = &trimmed[start_pos + 2..];
             if let Some(end_pos) = after_start.find("*/") {
                 // Single-line block comment
@@ -838,5 +884,35 @@ pub fn make(label: string = \"none\", tags: list = []) {
         assert_eq!(label.default_value.as_deref(), Some("\"none\""));
         let tags = f.params.iter().find(|p| p.name == "tags").unwrap();
         assert_eq!(tags.default_value.as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn block_comment_opener_in_line_comment_or_string_does_not_swallow_docs() {
+        let source = "\
+// Glob pattern /* matches anything
+pub fn first() {
+    let glob = \"/* not a block comment\"
+}
+
+// Documentation for second function
+pub fn second() {
+}
+";
+        let module = extract_docs("test.li", source).expect("extraction failed");
+        let first = func_doc(&module, "first");
+        assert!(
+            first
+                .doc_comment
+                .as_deref()
+                .unwrap_or("")
+                .contains("Glob pattern /* matches anything"),
+            "first doc: {:?}",
+            first.doc_comment
+        );
+        let second = func_doc(&module, "second");
+        assert_eq!(
+            second.doc_comment.as_deref(),
+            Some("Documentation for second function")
+        );
     }
 }

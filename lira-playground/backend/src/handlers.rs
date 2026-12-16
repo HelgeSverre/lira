@@ -17,7 +17,21 @@ use crate::protocol::{ClientMessage, CompileError, ErrorSeverity, ServerMessage}
 use crate::vm_thread::VmThreadHandle;
 
 /// Maximum allowed source code size (512 KB)
-const MAX_SOURCE_LEN: usize = 512 * 1024;
+pub(crate) const MAX_SOURCE_LEN: usize = 512 * 1024;
+
+/// Build the standard `CompileError` for oversized source inputs.
+pub(crate) fn source_too_large_error() -> CompileError {
+    CompileError {
+        message: format!(
+            "Source code too large. Maximum allowed size is {} bytes ({} KB).",
+            MAX_SOURCE_LEN,
+            MAX_SOURCE_LEN / 1024
+        ),
+        line: None,
+        column: None,
+        severity: ErrorSeverity::Error,
+    }
+}
 
 /// Compilation timeout in seconds
 const COMPILATION_TIMEOUT_SECS: u64 = 30;
@@ -171,16 +185,7 @@ fn source_too_large_response() -> CompileResponse {
     CompileResponse {
         success: false,
         ast: None,
-        errors: vec![CompileError {
-            message: format!(
-                "Source code too large. Maximum allowed size is {} bytes ({} KB).",
-                MAX_SOURCE_LEN,
-                MAX_SOURCE_LEN / 1024
-            ),
-            line: None,
-            column: None,
-            severity: ErrorSeverity::Error,
-        }],
+        errors: vec![source_too_large_error()],
         bytecode_size: 0,
         compile_time_ms: 0,
     }
@@ -347,6 +352,43 @@ pub async fn run(Json(req): Json<RunRequest>) -> impl IntoResponse {
     }
 }
 
+/// Compute effective breakpoints for the HTTP `step` endpoint without
+/// integer overflow when `current_line` is near `u32::MAX`.
+fn effective_step_breakpoints(
+    current_line: u32,
+    step_type: &StepType,
+    breakpoints: &[u32],
+) -> Vec<u32> {
+    match step_type {
+        StepType::Into | StepType::Over => {
+            let mut bps: Vec<u32> = [1u32, 2, 3]
+                .into_iter()
+                .map(|offset| current_line.saturating_add(offset))
+                .filter(|&line| line > current_line)
+                .collect();
+            bps.dedup();
+            for &bp in breakpoints {
+                if bp > current_line && !bps.contains(&bp) {
+                    bps.push(bp);
+                }
+            }
+            bps
+        }
+        StepType::Out | StepType::Continue => {
+            // FIXME(H9): StepOut is broken in this HTTP endpoint.
+            // Since we re-run from scratch, we cannot track call stack depth
+            // to know when the current function has returned. This behaves
+            // the same as Continue: runs to the next user breakpoint after
+            // the current line.
+            breakpoints
+                .iter()
+                .filter(|&&l| l > current_line)
+                .copied()
+                .collect()
+        }
+    }
+}
+
 /// Parse breakpoint error message: "Breakpoint hit at line X, column Y (ip=Z)"
 fn parse_breakpoint_error(msg: &str) -> Option<BreakpointInfo> {
     let msg = msg.strip_prefix("Breakpoint hit at line ")?;
@@ -459,35 +501,8 @@ pub async fn step(Json(req): Json<StepRequest>) -> impl IntoResponse {
             // Calculate effective breakpoints based on step type
             // Key insight: since we re-run from scratch, we must only set breakpoints
             // at lines AFTER the current line to avoid stopping at the same place again.
-            let effective_breakpoints: Vec<u32> = match step_type {
-                StepType::Into | StepType::Over => {
-                    let mut bps: Vec<u32> =
-                        vec![current_line + 1, current_line + 2, current_line + 3];
-                    for &bp in &breakpoints {
-                        if bp > current_line && !bps.contains(&bp) {
-                            bps.push(bp);
-                        }
-                    }
-                    bps
-                }
-                StepType::Out => {
-                    // FIXME(H9): StepOut is broken in this HTTP endpoint.
-                    // Since we re-run from scratch, we cannot track call stack depth
-                    // to know when the current function has returned. This behaves
-                    // the same as Continue: runs to the next user breakpoint after
-                    // the current line.
-                    breakpoints
-                        .iter()
-                        .filter(|&&l| l > current_line)
-                        .copied()
-                        .collect()
-                }
-                StepType::Continue => breakpoints
-                    .iter()
-                    .filter(|&&l| l > current_line)
-                    .copied()
-                    .collect(),
-            };
+            let effective_breakpoints =
+                effective_step_breakpoints(current_line, &step_type, &breakpoints);
 
             run_with_breakpoints(&bytecode, effective_breakpoints, start)
         }),
@@ -541,6 +556,27 @@ async fn handle_websocket(socket: WebSocket) {
                 continue;
             }
         };
+
+        // Enforce MAX_SOURCE_LEN before dispatching to the VM thread
+        let source_too_large = match &client_msg {
+            ClientMessage::Run { source, .. }
+            | ClientMessage::Debug { source, .. }
+            | ClientMessage::Check { source }
+            | ClientMessage::GetAst { source } => source.len() > MAX_SOURCE_LEN,
+            _ => false,
+        };
+        if source_too_large {
+            let err_msg = ServerMessage::CompileError {
+                errors: vec![source_too_large_error()],
+            };
+            if let Ok(json) = serde_json::to_string(&err_msg) {
+                let mut sender_guard = sender.lock().await;
+                if sender_guard.send(Message::Text(json.into())).await.is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
 
         // Check if this is a long-running command that might timeout
         let is_long_running = matches!(
@@ -657,7 +693,7 @@ fn strip_location_prefix(message: &str, line: Option<u32>, column: Option<u32>) 
 }
 
 /// Parse error message into structured errors
-fn parse_error_message(error: &str) -> Vec<CompileError> {
+pub(crate) fn parse_error_message(error: &str) -> Vec<CompileError> {
     // Try to parse line:column from error message
     // Format: "Error at line X, column Y: message" or just plain message
     let mut errors = Vec::new();
@@ -866,6 +902,26 @@ mod tests {
         assert!(
             v.get("breakpoint").map(|b| !b.is_null()).unwrap_or(false),
             "step paused at a line: {v:?}"
+        );
+    }
+
+    #[test]
+    fn effective_step_breakpoints_does_not_overflow_at_u32_max() {
+        assert_eq!(
+            effective_step_breakpoints(u32::MAX, &StepType::Into, &[]),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            effective_step_breakpoints(u32::MAX - 1, &StepType::Over, &[]),
+            vec![u32::MAX]
+        );
+        assert_eq!(
+            effective_step_breakpoints(u32::MAX - 2, &StepType::Into, &[]),
+            vec![u32::MAX - 1, u32::MAX]
+        );
+        assert_eq!(
+            effective_step_breakpoints(10, &StepType::Into, &[5, 12, 20]),
+            vec![11, 12, 13, 20]
         );
     }
 }

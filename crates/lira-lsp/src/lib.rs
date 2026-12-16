@@ -74,20 +74,34 @@ impl LiraLanguageServer {
         }
     }
 
-    /// Return the cached error-tolerant analysis for a document, computing and
-    /// memoizing it on first use (or after an edit cleared the cache).
+    /// Return the document content and its cached error-tolerant analysis
+    /// atomically from the same document version, computing and memoizing the
+    /// analysis on first use (or after an edit cleared the cache).
     ///
-    /// Returns `None` only when the document is unknown or the source fails to
-    /// even parse (no AST/sema to work with).
-    fn analyzed(&self, uri: &Url) -> Option<Arc<lirac::Analysis>> {
-        let mut doc = self.documents.get_mut(uri)?;
-        if let Some(analysis) = &doc.analysis {
-            return Some(analysis.clone());
+    /// Does not hold a `DashMap` lock while running `lirac::analyze`.
+    /// Returns `None` only when the document is unknown; the inner `Option` is
+    /// `None` when the source fails to even parse.
+    fn analyzed(&self, uri: &Url) -> Option<(String, Option<Arc<lirac::Analysis>>)> {
+        let (content, version, cached) = {
+            let doc = self.documents.get(uri)?;
+            (doc.content.to_string(), doc.version, doc.analysis.clone())
+        };
+
+        if cached.is_some() {
+            return Some((content, cached));
         }
-        let content = doc.content.to_string();
-        let analysis = Arc::new(lirac::analyze(&content).ok()?);
-        doc.analysis = Some(analysis.clone());
-        Some(analysis)
+
+        let analysis = lirac::analyze(&content).ok().map(Arc::new);
+
+        if let Some(ref computed) = analysis {
+            if let Some(mut doc) = self.documents.get_mut(uri) {
+                if doc.version == version {
+                    doc.analysis = Some(computed.clone());
+                }
+            }
+        }
+
+        Some((content, analysis))
     }
 
     /// Validate a document and publish diagnostics
@@ -263,12 +277,10 @@ impl LanguageServer for LiraLanguageServer {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        let content = match self.documents.get(&uri) {
-            Some(doc) => doc.content.to_string(),
-            None => return Ok(None),
+        let Some((content, analysis)) = self.analyzed(&uri) else {
+            return Ok(None);
         };
 
-        let analysis = self.analyzed(&uri);
         Ok(hover::get_hover_with(
             &content,
             position,
@@ -331,12 +343,10 @@ impl LanguageServer for LiraLanguageServer {
     ) -> Result<Option<SemanticTokensResult>> {
         let uri = params.text_document.uri;
 
-        let content = match self.documents.get(&uri) {
-            Some(doc) => doc.content.to_string(),
-            None => return Ok(None),
+        let Some((content, analysis)) = self.analyzed(&uri) else {
+            return Ok(None);
         };
 
-        let analysis = self.analyzed(&uri);
         let tokens = semantic_tokens::get_semantic_tokens(&content, analysis.as_deref());
         Ok(Some(SemanticTokensResult::Tokens(tokens)))
     }

@@ -3,14 +3,49 @@
 //! WebSocket `ServerMessage` protocol. Split out of `vm_thread` (which keeps the
 //! dedicated-thread machinery) to keep each file focused and under ~1k lines.
 
-use liravm::{DebugEvent, DebugSession, DebugSnapshot, FiberEvent};
+use liravm::{DebugEvent, DebugSession, DebugSnapshot, FiberEvent, LocalInfo, ValueInfo};
 
-use crate::handlers::compile_source;
+use crate::handlers::{
+    compile_source, parse_error_message, source_too_large_error, MAX_SOURCE_LEN,
+};
 use crate::protocol::{
-    ChannelInfo, ClientMessage, CompileError, ErrorSeverity, FiberInfo, ServerMessage,
-    VariableInfo, VmState, VmStateJson,
+    ChannelInfo, ClientMessage, FiberInfo, ServerMessage, ValueJson, VariableInfo, VmState,
+    VmStateJson,
 };
 use crate::vm_thread::VmResponse;
+
+fn reject_if_source_too_large(source: &str) -> Option<VmResponse> {
+    if source.len() > MAX_SOURCE_LEN {
+        Some(VmResponse {
+            messages: vec![ServerMessage::CompileError {
+                errors: vec![source_too_large_error()],
+            }],
+            terminate: false,
+        })
+    } else {
+        None
+    }
+}
+
+fn value_info_to_json(v: &ValueInfo) -> ValueJson {
+    v.rich_value
+        .as_ref()
+        .map(ValueJson::from_rich_value)
+        .unwrap_or_else(|| ValueJson::String {
+            value: v.display.clone(),
+        })
+}
+
+fn local_info_to_variable(local: &LocalInfo) -> VariableInfo {
+    VariableInfo {
+        name: local
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("local_{}", local.slot)),
+        value: value_info_to_json(&local.value),
+        type_name: local.value.type_name.clone(),
+    }
+}
 
 pub(crate) fn handle_client_message(session: &mut DebugSession, msg: ClientMessage) -> VmResponse {
     match msg {
@@ -19,11 +54,24 @@ pub(crate) fn handle_client_message(session: &mut DebugSession, msg: ClientMessa
             terminate: false,
         },
 
-        ClientMessage::Check { source } => handle_check(&source),
+        ClientMessage::Check { source } => {
+            if let Some(resp) = reject_if_source_too_large(&source) {
+                return resp;
+            }
+            handle_check(&source)
+        }
 
-        ClientMessage::GetAst { source } => handle_get_ast(&source),
+        ClientMessage::GetAst { source } => {
+            if let Some(resp) = reject_if_source_too_large(&source) {
+                return resp;
+            }
+            handle_get_ast(&source)
+        }
 
         ClientMessage::Run { source, fiber_mode } => {
+            if let Some(resp) = reject_if_source_too_large(&source) {
+                return resp;
+            }
             handle_run(session, &source, false, &[], fiber_mode)
         }
 
@@ -31,7 +79,12 @@ pub(crate) fn handle_client_message(session: &mut DebugSession, msg: ClientMessa
             source,
             breakpoints,
             fiber_mode,
-        } => handle_run(session, &source, true, &breakpoints, fiber_mode),
+        } => {
+            if let Some(resp) = reject_if_source_too_large(&source) {
+                return resp;
+            }
+            handle_run(session, &source, true, &breakpoints, fiber_mode)
+        }
 
         ClientMessage::Stop => {
             session.stop();
@@ -113,7 +166,7 @@ fn handle_check(source: &str) -> VmResponse {
         },
         Err(e) => VmResponse {
             messages: vec![ServerMessage::CompileError {
-                errors: parse_error(&e),
+                errors: parse_error_message(&e),
             }],
             terminate: false,
         },
@@ -300,31 +353,8 @@ fn handle_inspect_variable(session: &DebugSession, name: &str) -> VmResponse {
 
 /// Handle locals inspection
 fn handle_inspect_locals(session: &DebugSession) -> VmResponse {
-    use crate::protocol::ValueJson;
-
     let locals = if let Some(snapshot) = session.get_snapshot() {
-        snapshot
-            .locals
-            .iter()
-            .map(|l| {
-                let value = l
-                    .value
-                    .rich_value
-                    .as_ref()
-                    .map(ValueJson::from_rich_value)
-                    .unwrap_or_else(|| ValueJson::String {
-                        value: l.value.display.clone(),
-                    });
-                VariableInfo {
-                    name: l
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("local_{}", l.slot)),
-                    value,
-                    type_name: l.value.type_name.clone(),
-                }
-            })
-            .collect()
+        snapshot.locals.iter().map(local_info_to_variable).collect()
     } else {
         vec![]
     };
@@ -484,49 +514,14 @@ fn push_current_vm_state(messages: &mut Vec<ServerMessage>, session: &DebugSessi
 
 /// Convert DebugSnapshot to VmState for protocol
 fn snapshot_to_vm_state(snapshot: &DebugSnapshot) -> VmState {
-    use crate::protocol::ValueJson;
-
     let (line, column) = snapshot.location.unzip();
     VmState {
         execution_state: format!("{:?}", snapshot.state),
         ip: snapshot.ip,
         line,
         column,
-        stack: snapshot
-            .stack
-            .iter()
-            .map(|v| {
-                // Use rich_value if available, otherwise create a simple string value
-                v.rich_value
-                    .as_ref()
-                    .map(ValueJson::from_rich_value)
-                    .unwrap_or_else(|| ValueJson::String {
-                        value: v.display.clone(),
-                    })
-            })
-            .collect(),
-        locals: snapshot
-            .locals
-            .iter()
-            .map(|l| {
-                let value = l
-                    .value
-                    .rich_value
-                    .as_ref()
-                    .map(ValueJson::from_rich_value)
-                    .unwrap_or_else(|| ValueJson::String {
-                        value: l.value.display.clone(),
-                    });
-                VariableInfo {
-                    name: l
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("local_{}", l.slot)),
-                    value,
-                    type_name: l.value.type_name.clone(),
-                }
-            })
-            .collect(),
+        stack: snapshot.stack.iter().map(value_info_to_json).collect(),
+        locals: snapshot.locals.iter().map(local_info_to_variable).collect(),
         call_stack: snapshot
             .call_stack
             .iter()
@@ -545,16 +540,6 @@ fn snapshot_to_vm_state(snapshot: &DebugSnapshot) -> VmState {
 /// Placeholder for output - actual output is sent separately
 fn session_output_placeholder() -> Vec<String> {
     vec![]
-}
-
-/// Parse error string into CompileError list
-fn parse_error(error: &str) -> Vec<CompileError> {
-    vec![CompileError {
-        message: error.to_string(),
-        line: None,
-        column: None,
-        severity: ErrorSeverity::Error,
-    }]
 }
 
 #[cfg(test)]
@@ -960,5 +945,40 @@ println(total)
             finished,
             "program with same-line breakpoints must still complete"
         );
+    }
+
+    #[test]
+    fn oversized_source_is_rejected_for_all_source_messages() {
+        let mut session = DebugSession::new();
+        let huge = "a".repeat(MAX_SOURCE_LEN + 1);
+
+        let messages = [
+            ClientMessage::Run {
+                source: huge.clone(),
+                fiber_mode: false,
+            },
+            ClientMessage::Debug {
+                source: huge.clone(),
+                breakpoints: vec![],
+                fiber_mode: false,
+            },
+            ClientMessage::Check {
+                source: huge.clone(),
+            },
+            ClientMessage::GetAst { source: huge },
+        ];
+
+        for msg in messages {
+            let resp = handle_client_message(&mut session, msg);
+            assert!(
+                matches!(
+                    resp.messages.as_slice(),
+                    [ServerMessage::CompileError { errors }]
+                        if errors.len() == 1 && errors[0].message.contains("too large")
+                ),
+                "expected source-too-large CompileError, got {:?}",
+                resp.messages
+            );
+        }
     }
 }

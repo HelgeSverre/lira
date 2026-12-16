@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tower_http::{
     cors::{Any, CorsLayer},
     services::{ServeDir, ServeFile},
@@ -59,13 +59,21 @@ async fn main() {
         // Serve frontend static files with SPA fallback
         .fallback_service(serve_dir);
 
-    // Get port from environment or use default
+    // Get host and port from environment or use safe localhost default
+    let host_str = std::env::var("LIRA_PLAYGROUND_HOST")
+        .or_else(|_| std::env::var("HOST"))
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let ip: IpAddr = host_str.parse().unwrap_or_else(|_| {
+        tracing::warn!("Invalid host '{}', falling back to 127.0.0.1", host_str);
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    });
+
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(3001);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::new(ip, port);
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
