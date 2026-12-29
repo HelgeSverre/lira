@@ -244,6 +244,22 @@ impl<'ast> AstVisitor<'ast> for SemanticTokenExtractor<'_> {
                     emit_type_param(tp.name.as_str(), self.sema, self.tokens, self.used);
                 }
             }
+            StatementKind::ExternFn { name, .. } => {
+                let start_col =
+                    find_extern_fn_name_column(self.content, span.line, span.column, name)
+                        .unwrap_or_else(|| span.column.saturating_sub(1) as u32);
+                try_add_token(
+                    self.tokens,
+                    self.used,
+                    Token {
+                        line: span.line.saturating_sub(1) as u32,
+                        start: start_col,
+                        length: name.len() as u32,
+                        token_type: token_type_index(SemanticTokenType::FUNCTION),
+                        modifiers: modifier_bits(&[SemanticTokenModifier::DECLARATION]),
+                    },
+                );
+            }
             StatementKind::ClassDecl { name, fields, .. } => {
                 try_add_token(
                     self.tokens,
@@ -1019,13 +1035,72 @@ fn extract_keywords_regex(content: &str, tokens: &mut Vec<Token>, used: &mut Has
 
 static KEYWORDS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\b(?:fn|let|var|const|struct|class|enum|trait|impl|if|else|",
+        r"\b(?:fn|extern|let|var|const|struct|class|enum|trait|impl|if|else|",
         r"match|while|for|loop|break|continue|return|spawn|select|async|",
         r"try|catch|finally|import|use|as|is|in|pub|priv|true|",
         r"false|null|self|Self|super|extends)\b"
     ))
     .unwrap()
 });
+
+fn find_extern_fn_name_column(
+    content: &str,
+    line_1based: usize,
+    col_1based: usize,
+    name: &str,
+) -> Option<u32> {
+    let line = content.lines().nth(line_1based.saturating_sub(1))?;
+    let chars: Vec<char> = line.chars().collect();
+    let target: Vec<char> = name.chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = col_1based.saturating_sub(1);
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut saw_fn = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if !saw_fn {
+            if i + 2 <= chars.len()
+                && chars[i] == 'f'
+                && chars[i + 1] == 'n'
+                && (i == 0 || !is_word(chars[i - 1]))
+                && (i + 2 == chars.len() || !is_word(chars[i + 2]))
+            {
+                saw_fn = true;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if i + target.len() <= chars.len()
+            && chars[i..i + target.len()] == target[..]
+            && (i == 0 || !is_word(chars[i - 1]))
+            && (i + target.len() == chars.len() || !is_word(chars[i + target.len()]))
+        {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
 static STRING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"\\]|\\.)*""#).unwrap());
 static CHAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"'([^'\\]|\\.)'").unwrap());
 static NUMBER_RE: LazyLock<Regex> =
@@ -2225,5 +2300,33 @@ fn main() {
         assert!(has_token_type(&tokens, SemanticTokenType::STRUCT));
         assert!(has_token_type(&tokens, SemanticTokenType::FUNCTION));
         assert!(has_token_type(&tokens, SemanticTokenType::KEYWORD));
+    }
+
+    #[test]
+    fn test_extern_fn_semantic_tokens_and_declaration_position() {
+        let content =
+            "extern \"gui.set_text\" fn set_text(id: int, text: string)\nset_text(1, \"hi\")";
+        let analysis = analyze_simple(content);
+        let tokens = get_semantic_tokens(content, Some(&analysis));
+
+        let func_type_idx = token_type_index(SemanticTokenType::FUNCTION);
+        let decl_bit = modifier_bits(&[SemanticTokenModifier::DECLARATION]);
+        let func_decls: Vec<_> = tokens
+            .data
+            .iter()
+            .filter(|t| t.token_type == func_type_idx && t.token_modifiers_bitset & decl_bit != 0)
+            .collect();
+        assert_eq!(
+            func_decls.len(),
+            1,
+            "Expected one extern FUNCTION declaration"
+        );
+
+        let func_uses: Vec<_> = tokens
+            .data
+            .iter()
+            .filter(|t| t.token_type == func_type_idx && t.token_modifiers_bitset & decl_bit == 0)
+            .collect();
+        assert_eq!(func_uses.len(), 1, "Expected one extern FUNCTION use");
     }
 }

@@ -393,30 +393,40 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
 
     // Parse constants
     output.push_str("=== CONSTANT POOL ===\n");
+    let mut string_constants: Vec<Option<String>> = Vec::with_capacity(constant_count as usize);
     for i in 0..constant_count {
         let tag_offset = reader.position();
         let tag = reader.u8("constant tag")?;
         let value_str = match tag {
-            0x00 => "null".to_string(),
+            0x00 => {
+                string_constants.push(None);
+                "null".to_string()
+            }
             0x01 => {
+                string_constants.push(None);
                 let b = reader.u8("boolean constant")?;
                 format!("bool: {}", b != 0)
             }
             0x02 => {
+                string_constants.push(None);
                 let n = reader.i64("integer constant")?;
                 format!("int: {}", n)
             }
             0x03 => {
+                string_constants.push(None);
                 let f = reader.f64("float constant")?;
                 format!("float: {}", f)
             }
             0x04 => {
                 let len = reader.u32("string constant length")? as usize;
                 let bytes = reader.take(len, "string constant bytes")?;
-                let s = String::from_utf8_lossy(bytes);
-                format!("string: {:?}", s)
+                let s = String::from_utf8_lossy(bytes).into_owned();
+                let formatted = format!("string: {:?}", s);
+                string_constants.push(Some(s));
+                formatted
             }
             0x05 => {
+                string_constants.push(None);
                 let offset = reader.i64("function constant")?;
                 format!("function: @{}", offset)
             }
@@ -463,6 +473,19 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
             Opcode::Call | Opcode::TailCall => {
                 let arg_count = reader.u8("call argument count")?;
                 format!(" ({})", arg_count)
+            }
+            Opcode::CallHost => {
+                let symbol_const = reader.u16("CallHost symbol name constant")?;
+                let arg_count = reader.u8("CallHost argument count")?;
+                match string_constants
+                    .get(symbol_const as usize)
+                    .and_then(|s| s.as_deref())
+                {
+                    Some(symbol) => {
+                        format!(" const:{} ({:?}) args:{}", symbol_const, symbol, arg_count)
+                    }
+                    None => format!(" const:{} args:{}", symbol_const, arg_count),
+                }
             }
             Opcode::Spawn => {
                 let code_offset = reader.u16("spawn code offset")?;
@@ -695,6 +718,28 @@ mod tests {
             error.contains("InterfaceCall method name constant"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn call_host_disassembly_shows_const_symbol_and_arg_count() {
+        let source = r#"
+extern "gui.set_text" fn set_text(id: int, text: string)
+set_text(7, "hello")
+"#;
+        let bytecode = lirac::compile(source).expect("compile extern fn source");
+        let disasm = disassemble(&bytecode).expect("disassemble CallHost bytecode");
+        assert!(
+            disasm.contains("CallHost const:") && disasm.contains("(\"gui.set_text\") args:2"),
+            "expected CallHost with symbol and arg count in disasm:\n{disasm}"
+        );
+    }
+
+    #[test]
+    fn call_host_truncation_identifies_operand() {
+        let code = [Opcode::CallHost as u8, 0];
+        let error = disassemble(&bytecode_with_code(&code)).expect_err("bytecode is truncated");
+        assert!(error.contains("Unexpected end of bytecode"), "{error}");
+        assert!(error.contains("CallHost symbol name constant"), "{error}");
     }
 
     #[test]

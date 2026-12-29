@@ -187,6 +187,56 @@ fn keyword_decl_range(lines: &[&str], span: Span, name: &str) -> Option<Range> {
     None
 }
 
+/// For `extern fn` declarations (which may contain an inline `"ns.symbol"`
+/// string before `fn`), skip past any string literal and the `fn` keyword on
+/// the declaration line before matching the declared identifier.
+fn extern_fn_decl_range(lines: &[&str], span: Span, name: &str) -> Option<Range> {
+    if span.line == 0 || span.line > lines.len() {
+        return None;
+    }
+    let chars: Vec<char> = lines[span.line - 1].chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = span.column.saturating_sub(1);
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if i + 2 <= chars.len()
+            && chars[i] == 'f'
+            && chars[i + 1] == 'n'
+            && (i == 0 || !is_word(chars[i - 1]))
+            && (i + 2 == chars.len() || !is_word(chars[i + 2]))
+        {
+            return keyword_decl_range(
+                lines,
+                Span {
+                    line: span.line,
+                    column: i + 3,
+                },
+                name,
+            );
+        }
+        i += 1;
+    }
+    keyword_decl_range(lines, span, name)
+}
+
 struct NodeRangeCollector<'a> {
     lines: &'a [&'a str],
     index: HashMap<NodeId, Range>,
@@ -197,6 +247,11 @@ impl<'ast> AstVisitor<'ast> for NodeRangeCollector<'_> {
         match &stmt.kind {
             StatementKind::ConstDecl { name, .. } | StatementKind::FnDecl { name, .. } => {
                 if let Some(range) = keyword_decl_range(self.lines, stmt.span.clone(), name) {
+                    self.index.insert(stmt.id, range);
+                }
+            }
+            StatementKind::ExternFn { name, .. } => {
+                if let Some(range) = extern_fn_decl_range(self.lines, stmt.span.clone(), name) {
                     self.index.insert(stmt.id, range);
                 }
             }

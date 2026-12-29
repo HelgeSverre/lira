@@ -1024,9 +1024,16 @@ impl CodeGenerator {
                     let mut total_args = ordered_slots.len();
                     if let ExpressionKind::Identifier(fn_name) = &callee.kind {
                         if let Some(defaults) = self.function_defaults.get(fn_name).cloned() {
-                            // Find the expected param count
-                            if let Some(func) = self.functions.iter().find(|f| &f.name == fn_name) {
-                                let expected_param_count = func.param_count as usize;
+                            // Find the expected param count (regular fn or extern fn)
+                            let expected_param_count = self
+                                .functions
+                                .iter()
+                                .find(|f| &f.name == fn_name)
+                                .map(|f| f.param_count as usize)
+                                .or_else(|| {
+                                    self.extern_fns.get(fn_name).map(|f| f.param_count as usize)
+                                });
+                            if let Some(expected_param_count) = expected_param_count {
                                 // Generate code for missing default values
                                 for (param_idx, default_expr) in defaults {
                                     if param_idx >= ordered_slots.len()
@@ -1045,9 +1052,43 @@ impl CodeGenerator {
                         }
                     }
 
-                    self.generate_expression(callee);
-                    self.emit_opcode(Opcode::Call);
-                    self.emit_u8(total_args as u8);
+                    // Direct calls to non-shadowed `extern fn` declarations lower
+                    // straight to `Opcode::CallHost` instead of pushing a function
+                    // constant and entering a bytecode call frame.
+                    let direct_extern_host_name = match &callee.kind {
+                        ExpressionKind::Identifier(fn_name)
+                            if self.lookup_local(fn_name).is_none()
+                                && self.lookup_capture(fn_name).is_none()
+                                && !self.global_mutables.contains(fn_name) =>
+                        {
+                            self.extern_fns
+                                .get(fn_name)
+                                .map(|info| info.host_name.clone())
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(host_name) = direct_extern_host_name {
+                        let Ok(arg_count) = u8::try_from(total_args) else {
+                            self.errors.push(CodegenError::GenericError {
+                                message: format!(
+                                    "Too many arguments to host function '{}': {} (maximum is {})",
+                                    host_name,
+                                    total_args,
+                                    u8::MAX
+                                ),
+                            });
+                            return;
+                        };
+                        let sym_idx = self.add_constant(Constant::String(host_name));
+                        self.emit_opcode(Opcode::CallHost);
+                        self.emit_u16(sym_idx);
+                        self.emit_u8(arg_count);
+                    } else {
+                        self.generate_expression(callee);
+                        self.emit_opcode(Opcode::Call);
+                        self.emit_u8(total_args as u8);
+                    }
                 }
             }
 

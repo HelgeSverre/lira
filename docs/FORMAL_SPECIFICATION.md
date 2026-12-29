@@ -112,7 +112,7 @@ keyword = declaration_keyword | control_keyword | type_keyword
         | expr_keyword | concurrency_keyword | modifier_keyword
         | literal_keyword ;
 
-declaration_keyword = "let" | "var" | "const" | "fn" | "class" | "struct"
+declaration_keyword = "let" | "var" | "const" | "fn" | "extern" | "class" | "struct"
                     | "enum" | "interface" | "impl" | "trait" | "import"
                     | "export" | "mod" | "type" | "pub" | "priv" | "static" | "use" ;
 
@@ -133,7 +133,7 @@ literal_keyword = "true" | "false" | "null" ;
 error_keyword = "try" | "catch" | "finally" | "throw" ;
 ```
 
-**Total keywords**: 52
+**Total keywords**: 53
 
 ### 2.6 Literals
 
@@ -307,6 +307,11 @@ const_decl = "const" , identifier , [ ":" , type_expr ] , "=" , expression ;
 function_decl = [ "pub" ] , [ "override" ] , "fn" , identifier , [ type_params ] ,
                 "(" , [ parameters ] , ")" , [ "->" , type_expr ] ,
                 ( block | "=>" , expression ) ;
+
+attribute = "@" , identifier , [ "(" , [ string_literal , { "," , string_literal } ] , ")" ] ;
+
+extern_fn_decl = { attribute } , [ "pub" ] , "extern" , [ string_literal ] , "fn" ,
+                 identifier , "(" , [ parameters ] , ")" , [ "->" , type_expr ] , [ ";" ] ;
 
 type_params = "<" , type_param , { "," , type_param } , ">" ;
 type_param = identifier , [ ":" , trait_bounds ] ;

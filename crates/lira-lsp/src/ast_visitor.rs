@@ -115,6 +115,20 @@ pub fn walk_statement<'ast, V: AstVisitor<'ast>>(visitor: &mut V, stmt: &'ast St
             }
             visitor.visit_block(body);
         }
+        StatementKind::ExternFn {
+            name: _,
+            host_name: _,
+            params,
+            return_type,
+            is_public: _,
+        } => {
+            for param in params {
+                visitor.visit_parameter(param);
+            }
+            if let Some(ret) = return_type {
+                visitor.visit_type_expr(ret);
+            }
+        }
         StatementKind::ClassDecl {
             name: _,
             parent: _,

@@ -234,6 +234,35 @@ impl GrammarValidator {
             ],
         );
 
+        // External host function declarations
+        cases.insert(
+            "extern_fn_decl".to_string(),
+            vec![
+                TestCase {
+                    input: "extern fn host_ping() -> int".to_string(),
+                    should_accept: true,
+                    description: "simple extern fn".to_string(),
+                },
+                TestCase {
+                    input: r#"pub extern "gui.set_text" fn set_text(id: int, text: string);"#
+                        .to_string(),
+                    should_accept: true,
+                    description: "namespaced extern fn with semicolon".to_string(),
+                },
+                TestCase {
+                    input: r#"@host("gui.create_window") pub extern fn create_window(title: string) -> int"#
+                        .to_string(),
+                    should_accept: true,
+                    description: "attribute-annotated extern fn".to_string(),
+                },
+                TestCase {
+                    input: "extern fn bad() { return 1 }".to_string(),
+                    should_accept: false,
+                    description: "extern fn with body rejected".to_string(),
+                },
+            ],
+        );
+
         // Struct declarations
         cases.insert(
             "struct_decl".to_string(),

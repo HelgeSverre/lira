@@ -30,7 +30,7 @@ integer values unless an inline operand type is shown.
 | `0x30`–`0x35` | Dynamic comparisons |
 | `0x40`–`0x49` | Logical and bitwise operations |
 | `0x50`–`0x52` | Control flow |
-| `0x60`–`0x62` | Calls and return |
+| `0x60`–`0x63` | Calls, host FFI, and return |
 | `0x70`–`0x75` | Objects, structs, and interfaces |
 | `0x80`–`0x87` | Arrays and tuples |
 | `0x90`–`0x92` | Fibers |
@@ -81,10 +81,15 @@ recursively copied, while reference-semantic values retain their handles.
 | `0x60` | `Call` | `arg_count: u8` | `( args... callee -- result )` |
 | `0x61` | `Return` | — | `( result -- )` |
 | `0x62` | `TailCall` | `arg_count: u8` | `( args... callee -- result )` |
+| `0x63` | `CallHost` | `symbol_name_constant: u16`, `arg_count: u8` | `( args... -- result )` |
 
 Jump offsets are relative to the instruction pointer after the `i16` operand.
 `TailCall` replaces the current call frame; its eventual `Return` resumes the
-current frame's caller.
+current frame's caller. `CallHost` resolves the string constant at
+`symbol_name_constant`, pops `arg_count` arguments in declaration order,
+invokes the matching host-registered function in the VM's `HostRegistry`, and
+pushes its return value (or `null` for void host functions). Invoking an
+unregistered host symbol is a runtime error.
 
 ### Objects, arrays, and tuples
 

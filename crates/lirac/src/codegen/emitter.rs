@@ -1,6 +1,6 @@
 //! Low-level bytecode emission, constant pool, scopes/locals/globals, and type helpers.
 
-use super::{CodeGenerator, ConstantKey, FrameState, InterfaceMethodSpec};
+use super::{CodeGenerator, ConstantKey, FrameState, FunctionInfo, InterfaceMethodSpec};
 use crate::ast::*;
 use crate::checker::Type;
 use crate::errors::CodegenError;
@@ -785,7 +785,59 @@ impl CodeGenerator {
         true
     }
 
+    /// Emit (or reuse) a tiny synthetic bytecode thunk wrapping `Opcode::CallHost`
+    /// so an `extern fn` can be used anywhere a first-class `Value::Function` is
+    /// expected (variables, higher-order functions, `spawn`, arrays, etc.).
+    pub(super) fn emit_extern_fn_thunk(&mut self, name: &str) -> Option<usize> {
+        let (host_name, param_count, existing_offset) = {
+            let info = self.extern_fns.get(name)?;
+            (info.host_name.clone(), info.param_count, info.thunk_offset)
+        };
+        if let Some(offset) = existing_offset {
+            return Some(offset);
+        }
+
+        // Skip over the inline thunk so linear execution never falls into it.
+        self.emit_opcode(Opcode::Jump);
+        let skip_jump = self.current_offset();
+        self.emit_i16(0);
+
+        let thunk_offset = self.current_offset();
+        if let Some(info) = self.extern_fns.get_mut(name) {
+            info.thunk_offset = Some(thunk_offset);
+        }
+
+        let thunk_name = format!("__extern_thunk_{}", name);
+        self.functions.push(FunctionInfo {
+            name: thunk_name,
+            code_offset: thunk_offset,
+            param_count,
+            local_count: u16::from(param_count),
+        });
+        self.debug_info
+            .add_function_symbol(thunk_offset as u32, name.to_string());
+
+        for slot in 0..param_count {
+            self.emit_opcode(Opcode::LoadLocal);
+            self.emit_u16(u16::from(slot));
+        }
+        let host_name_idx = self.add_constant(Constant::String(host_name));
+        self.emit_opcode(Opcode::CallHost);
+        self.emit_u16(host_name_idx);
+        self.emit_u8(param_count);
+        self.emit_opcode(Opcode::Return);
+
+        self.patch_jump(skip_jump, self.current_offset());
+        Some(thunk_offset)
+    }
+
     pub(super) fn emit_function_reference(&mut self, name: &str) {
+        if let Some(thunk_offset) = self.emit_extern_fn_thunk(name) {
+            let idx = self.add_constant(Constant::Function(thunk_offset));
+            self.emit_opcode(Opcode::LoadConst);
+            self.emit_u16(idx);
+            return;
+        }
         let Some(func) = self.functions.iter().find(|function| function.name == name) else {
             self.errors.push(CodegenError::UndefinedVariable {
                 name: name.to_string(),

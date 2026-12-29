@@ -769,7 +769,8 @@ impl CodeGenerator {
                 }
                 self.current_class_name = prev_class;
             }
-            StatementKind::EnumDecl { .. }
+            StatementKind::ExternFn { .. }
+            | StatementKind::EnumDecl { .. }
             | StatementKind::InterfaceDecl { .. }
             | StatementKind::TypeAlias { .. }
             | StatementKind::Import { .. }
@@ -844,6 +845,7 @@ impl CodeGenerator {
 
     pub(super) fn has_declared_function(&self, name: &str) -> bool {
         self.functions.iter().any(|function| function.name == name)
+            || self.extern_fns.contains_key(name)
     }
 
     /// Whether a statement has no fall-through path at the bytecode level.

@@ -413,6 +413,20 @@ impl<'a> Lowerer<'a> {
     // ---------------------------------------------------------------- //
 
     fn declare_functions(&mut self, program: &Program) -> CodegenResult<()> {
+        for stmt in &program.statements {
+            if let StatementKind::ExternFn {
+                name, host_name, ..
+            } = &stmt.kind
+            {
+                return Err(CodegenError::unsupported_at(
+                    format!(
+                        "`extern fn {}` (host symbol `{}`) uses VM host FFI, which is only supported by the bytecode VM",
+                        name, host_name
+                    ),
+                    &stmt.span,
+                ));
+            }
+        }
         for (owner, decl) in collect_function_decls(program) {
             let owner = owner.map(|name| self.layouts.canonical_impl_owner(&name));
             // A generic declaration has no single body to emit: it becomes a
