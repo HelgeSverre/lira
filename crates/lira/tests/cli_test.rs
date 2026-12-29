@@ -426,7 +426,7 @@ Window {
     let lic = dir.path().join("app.lic");
 
     let ui_out = Command::new(env!("CARGO_BIN_EXE_lira"))
-        .current_dir(&repo_root())
+        .current_dir(repo_root())
         .args(["ui", app.to_str().unwrap()])
         .output()
         .expect("run lira ui");
@@ -440,7 +440,7 @@ Window {
     assert!(lowered.contains("Ready"), "{lowered}");
 
     let check_out = Command::new(env!("CARGO_BIN_EXE_lira"))
-        .current_dir(&repo_root())
+        .current_dir(repo_root())
         .args(["check", app.to_str().unwrap()])
         .output()
         .expect("run lira check");
@@ -451,7 +451,7 @@ Window {
     );
 
     let compile_out = Command::new(env!("CARGO_BIN_EXE_lira"))
-        .current_dir(&repo_root())
+        .current_dir(repo_root())
         .args([
             "compile",
             app.to_str().unwrap(),
@@ -467,7 +467,7 @@ Window {
     );
 
     let disasm_out = Command::new(env!("CARGO_BIN_EXE_lira"))
-        .current_dir(&repo_root())
+        .current_dir(repo_root())
         .args(["disasm", lic.to_str().unwrap()])
         .output()
         .expect("run lira disasm");
