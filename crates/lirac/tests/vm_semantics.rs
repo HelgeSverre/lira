@@ -123,6 +123,86 @@ println(f())
 }
 
 #[test]
+fn lambda_helper_shares_the_live_root_cell() {
+    let output = run_source(
+        "lambda_helper_cell",
+        r#"
+var clicks = 0
+fn bump() {
+    clicks += 1
+}
+let handler = || {
+    bump()
+    null
+}
+clicks = 5
+handler()
+handler()
+println(clicks)
+"#,
+    );
+    assert_eq!(output, vec!["7"]);
+}
+
+#[test]
+fn nested_lambda_inherits_transitive_cells_for_a_function_value() {
+    let output = run_source(
+        "nested_lambda_helper_value",
+        r#"
+var n = 1
+fn read() -> int { return n }
+fn through() -> int { return read() }
+let outer = || {
+    let inner = || {
+        let get = through
+        get()
+    }
+    inner()
+}
+n = 9
+println(outer())
+"#,
+    );
+    assert_eq!(output, vec!["9"]);
+}
+
+#[test]
+fn lambda_helper_uses_the_root_cell_even_when_the_parameter_shadows_it() {
+    let output = run_source(
+        "lambda_helper_shadow",
+        r#"
+var n = 5
+fn read() -> int { return n }
+let add = |n: int| n + read()
+println(add(7))
+"#,
+    );
+    assert_eq!(output, vec!["12"]);
+}
+
+#[test]
+fn lambda_local_and_helper_capture_distinct_bindings() {
+    let output = run_source(
+        "lambda_helper_outer_shadow",
+        r#"
+var n = 5
+fn read() -> int { return n }
+{
+    let n = 8
+    let add = || n + read()
+    println(add())
+}
+fn example(n: int) -> int {
+    let add = || n + read()
+    return add()
+}
+println(example(9))
+"#,
+    );
+    assert_eq!(output, vec!["13", "14"]);
+}
+
+#[test]
 fn local_capture_remains_value_snapshot() {
     let output = run_source(
         "local_capture_snapshot",

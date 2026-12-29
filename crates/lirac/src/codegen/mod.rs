@@ -633,7 +633,6 @@ impl CodeGenerator {
                 self.generate_statement(stmt);
             }
         }
-        self.main_scope = false;
 
         // Auto-invoke main() as the entry point — but only if the top level
         // doesn't already call it. Writing `fn main() { ... }` followed by an
@@ -660,6 +659,8 @@ impl CodeGenerator {
                 }
             }
         }
+
+        self.main_scope = false;
 
         // Add halt at end
         self.emit_opcode(Opcode::Halt);

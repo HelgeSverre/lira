@@ -695,15 +695,16 @@ impl CodeGenerator {
         self.main_scope && self.locals.len() == 1 && self.global_mutables.contains(name)
     }
 
+    fn global_mutable_slot(&self, name: &str) -> Option<u16> {
+        if self.main_scope && self.global_mutables.contains(name) {
+            self.locals.first()?.get(name).copied()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn is_global_mutable_slot(&self, name: &str, slot: u16) -> bool {
-        self.main_scope
-            && self.global_mutables.contains(name)
-            && self
-                .locals
-                .first()
-                .and_then(|scope| scope.get(name))
-                .copied()
-                == Some(slot)
+        self.global_mutable_slot(name) == Some(slot)
     }
 
     pub(super) fn emit_zero_index(&mut self) {
@@ -819,7 +820,9 @@ impl CodeGenerator {
         }
 
         for capture in &captures {
-            if let Some(slot) = self.resolve_local(capture) {
+            // These names belong to the function declaration. A shadowing
+            // local at the reference site cannot supply the root cell.
+            if let Some(slot) = self.global_mutable_slot(capture) {
                 self.emit_opcode(Opcode::LoadLocal);
                 self.emit_u16(slot);
             } else if let Some(capture_idx) = self.lookup_capture(capture) {

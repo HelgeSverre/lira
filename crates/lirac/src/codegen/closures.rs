@@ -10,6 +10,12 @@ use lira_core::opcode::Opcode;
 use std::collections::{HashMap, HashSet};
 
 impl CodeGenerator {
+    fn function_needs_closure(&self, name: &str) -> bool {
+        self.function_global_captures
+            .get(name)
+            .is_some_and(|cells| !cells.is_empty())
+    }
+
     /// Find free variables in an expression that need to be captured
     pub(super) fn find_free_variables(&self, expr: &Expression, bound: &[String]) -> Vec<String> {
         let mut free = Vec::new();
@@ -31,6 +37,7 @@ impl CodeGenerator {
                     && (self.lookup_local(name).is_some()
                         || self.lookup_capture(name).is_some()
                         || self.global_mutables.contains(name)
+                        || self.function_needs_closure(name)
                         || (self.collecting_function_refs
                             && self.functions.iter().any(|function| function.name == *name)))
                 => {
@@ -335,6 +342,10 @@ impl CodeGenerator {
                 if copy_captures {
                     self.emit_copy_value();
                 }
+            } else if self.function_needs_closure(var_name) {
+                // Bind the helper while its root cells are still in scope.
+                // Nested lambdas then capture the same function value.
+                self.emit_function_reference(var_name);
             } else {
                 // Keep bytecode structurally valid while reporting the
                 // unresolved capture through the normal codegen error path.
@@ -351,17 +362,9 @@ impl CodeGenerator {
 
         let captured_global_mutables: HashSet<String> = free_vars
             .iter()
-            .filter(|name| {
-                self.resolve_local(name).is_some_and(|slot| {
-                    self.main_scope
-                        && self.global_mutables.contains(*name)
-                        && self
-                            .locals
-                            .first()
-                            .and_then(|scope| scope.get(*name))
-                            .copied()
-                            == Some(slot)
-                }) || self.capture_global_mutables.contains(*name)
+            .filter(|name| match self.resolve_local(name) {
+                Some(slot) => self.is_global_mutable_slot(name, slot),
+                None => self.capture_global_mutables.contains(*name),
             })
             .cloned()
             .collect();
