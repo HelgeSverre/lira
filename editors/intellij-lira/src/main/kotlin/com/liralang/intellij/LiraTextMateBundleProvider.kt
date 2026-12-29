@@ -15,7 +15,8 @@ class LiraTextMateBundleProvider : TextMateBundleProvider {
             val filesToCopy = listOf(
                 "package.json",
                 "language-configuration.json",
-                "syntaxes/lira.tmLanguage.json"
+                "syntaxes/lira.tmLanguage.json",
+                "syntaxes/liui.tmLanguage.json"
             )
 
             for (file in filesToCopy) {

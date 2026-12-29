@@ -30,7 +30,8 @@
     "fibers"
   ],
   "activationEvents": [
-    "onLanguage:lira"
+    "onLanguage:lira",
+    "onLanguage:liui"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -46,6 +47,17 @@
           ".lira"
         ],
         "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "liui",
+        "aliases": [
+          "Lira UI",
+          "liui"
+        ],
+        "extensions": [
+          ".liui"
+        ],
+        "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
@@ -53,6 +65,14 @@
         "language": "lira",
         "scopeName": "source.lira",
         "path": "./syntaxes/lira.tmLanguage.json"
+      },
+      {
+        "language": "liui",
+        "scopeName": "source.liui",
+        "path": "./syntaxes/liui.tmLanguage.json",
+        "embeddedLanguages": {
+          "source.lira": "lira"
+        }
       }
     ],
     "configuration": {

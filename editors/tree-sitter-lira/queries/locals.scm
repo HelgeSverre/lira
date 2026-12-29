@@ -39,6 +39,9 @@
 (function_declaration
   name: (identifier) @local.definition.function)
 
+(extern_function_declaration
+  name: (identifier) @local.definition.function)
+
 (method_declaration
   name: (identifier) @local.definition.method)
 

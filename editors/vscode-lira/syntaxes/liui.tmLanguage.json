@@ -1,0 +1,391 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Lira UI",
+  "scopeName": "source.liui",
+  "fileTypes": ["liui"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#script-block" },
+    { "include": "#component-declaration" },
+    { "include": "#component-sections" },
+    { "include": "#lifecycle-hooks" },
+    { "include": "#method-declaration" },
+    { "include": "#directives" },
+    { "include": "#one-way-binding" },
+    { "include": "#two-way-binding" },
+    { "include": "#pipe-lambda" },
+    { "include": "#strings" },
+    { "include": "#widget-element" },
+    { "include": "#event-property" },
+    { "include": "#property-key" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#types" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.liui",
+          "match": "///(?!/).*$"
+        },
+        {
+          "name": "comment.line.double-slash.liui",
+          "match": "//.*$"
+        },
+        {
+          "include": "#block-comment"
+        }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.liui",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block-comment" }
+      ]
+    },
+    "lira-braced-block": {
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.bracket.lira" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.bracket.lira" }
+      },
+      "patterns": [
+        { "include": "source.lira#comments" },
+        { "include": "source.lira#strings" },
+        { "include": "#lira-braced-block" },
+        { "include": "source.lira" }
+      ]
+    },
+    "script-block": {
+      "name": "meta.embedded.block.script.liui",
+      "begin": "\\b(script)\\s*(\\{)",
+      "beginCaptures": {
+        "1": { "name": "keyword.other.script.liui" },
+        "2": { "name": "punctuation.section.embedded.begin.liui" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.embedded.end.liui" }
+      },
+      "contentName": "source.lira",
+      "patterns": [
+        { "include": "source.lira#comments" },
+        { "include": "source.lira#strings" },
+        { "include": "#lira-braced-block" },
+        { "include": "source.lira" }
+      ]
+    },
+    "component-declaration": {
+      "name": "meta.component.declaration.liui",
+      "match": "\\b(component)\\s+([A-Z][a-zA-Z0-9_]*)\\b",
+      "captures": {
+        "1": { "name": "keyword.declaration.component.liui" },
+        "2": { "name": "entity.name.type.component.liui" }
+      }
+    },
+    "component-sections": {
+      "patterns": [
+        {
+          "name": "keyword.other.section.liui",
+          "match": "\\b(props|state|computed)\\b(?=\\s*\\{)"
+        }
+      ]
+    },
+    "lifecycle-hooks": {
+      "patterns": [
+        {
+          "name": "support.function.lifecycle.liui",
+          "match": "\\b(onMount|onUpdate|onUnmount)\\b(?=\\s*[({])"
+        }
+      ]
+    },
+    "method-declaration": {
+      "name": "meta.function.declaration.liui",
+      "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": { "name": "keyword.other.liui" },
+        "2": { "name": "entity.name.function.liui" }
+      }
+    },
+    "directives": {
+      "patterns": [
+        {
+          "name": "meta.directive.control.liui",
+          "match": "(@)(else)\\s+(if)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.liui" },
+            "2": { "name": "keyword.control.directive.liui" },
+            "3": { "name": "keyword.control.directive.liui" }
+          }
+        },
+        {
+          "name": "meta.directive.control.liui",
+          "match": "(@)(if|else|for|when)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.liui" },
+            "2": { "name": "keyword.control.directive.liui" }
+          }
+        },
+        {
+          "name": "meta.directive.structural.liui",
+          "match": "(@)(slot|fragment)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.liui" },
+            "2": { "name": "keyword.other.directive.liui" }
+          }
+        },
+        {
+          "name": "meta.directive.animation.liui",
+          "match": "(@)(enter|exit)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.liui" },
+            "2": { "name": "storage.type.annotation.liui" }
+          }
+        },
+        {
+          "name": "meta.directive.other.liui",
+          "match": "(@)([a-zA-Z_][a-zA-Z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.liui" },
+            "2": { "name": "entity.other.attribute-name.directive.liui" }
+          }
+        }
+      ]
+    },
+    "one-way-binding": {
+      "name": "meta.embedded.expression.liui",
+      "begin": "\\$\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.embedded.begin.liui" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.embedded.end.liui" }
+      },
+      "contentName": "source.lira",
+      "patterns": [
+        { "include": "source.lira#comments" },
+        { "include": "source.lira#strings" },
+        { "include": "#lira-braced-block" },
+        { "include": "source.lira" }
+      ]
+    },
+    "two-way-binding": {
+      "patterns": [
+        {
+          "name": "keyword.operator.binding.two-way.liui",
+          "match": "<=>"
+        }
+      ]
+    },
+    "pipe-lambda": {
+      "patterns": [
+        {
+          "name": "punctuation.definition.parameters.lambda.liui",
+          "match": "\\|\\|"
+        },
+        {
+          "name": "meta.lambda.parameters.liui",
+          "match": "(\\|)\\s*([a-zA-Z_][a-zA-Z0-9_]*(?:\\s*:\\s*[a-zA-Z0-9_<>\\[\\]?, ]+)?(?:\\s*,\\s*[a-zA-Z_][a-zA-Z0-9_]*(?:\\s*:\\s*[a-zA-Z0-9_<>\\[\\]?, ]+)?)*)\\s*(\\|)",
+          "captures": {
+            "1": { "name": "punctuation.definition.parameters.lambda.begin.liui" },
+            "2": {
+              "patterns": [
+                {
+                  "name": "variable.parameter.liui",
+                  "match": "\\b([a-z_][a-zA-Z0-9_]*)\\b(?=\\s*(?:[:,]|$))"
+                },
+                { "include": "#types" },
+                { "include": "#punctuation" }
+              ]
+            },
+            "3": { "name": "punctuation.definition.parameters.lambda.end.liui" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.liui",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.liui",
+              "match": "\\\\(?:[nrt\\\\\"'0$]|u\\{[0-9a-fA-F]{1,6}\\})"
+            },
+            { "include": "#one-way-binding" }
+          ]
+        },
+        {
+          "name": "string.quoted.double.liui",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.liui",
+              "match": "\\\\(?:[nrt\\\\\"'0$]|u\\{[0-9a-fA-F]{1,6}\\})"
+            },
+            { "include": "#one-way-binding" }
+          ]
+        }
+      ]
+    },
+    "widget-element": {
+      "patterns": [
+        {
+          "name": "entity.name.tag.widget.liui",
+          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b(?=\\s*\\{)"
+        }
+      ]
+    },
+    "event-property": {
+      "patterns": [
+        {
+          "name": "meta.property.event.liui",
+          "match": "\\b(on[A-Z][a-zA-Z0-9_]*)((?:\\.[a-zA-Z_][a-zA-Z0-9_]*)*)\\s*(:)(?!:)",
+          "captures": {
+            "1": { "name": "entity.other.attribute-name.event.liui" },
+            "2": {
+              "patterns": [
+                {
+                  "match": "(\\.)([a-zA-Z_][a-zA-Z0-9_]*)",
+                  "captures": {
+                    "1": { "name": "punctuation.accessor.modifier.liui" },
+                    "2": { "name": "entity.other.attribute-name.modifier.liui" }
+                  }
+                }
+              ]
+            },
+            "3": { "name": "punctuation.separator.key-value.liui" }
+          }
+        }
+      ]
+    },
+    "property-key": {
+      "patterns": [
+        {
+          "name": "meta.property.liui",
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(:)(?!:)",
+          "captures": {
+            "1": { "name": "variable.other.property.liui" },
+            "2": { "name": "punctuation.separator.key-value.liui" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.import.liui",
+          "match": "\\b(import|as|export)\\b"
+        },
+        {
+          "name": "keyword.control.liui",
+          "match": "\\b(in|if|else|return)\\b"
+        },
+        {
+          "name": "keyword.other.liui",
+          "match": "\\b(const|fn|component|script|props|state|computed|let|var)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.liui",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.null.liui",
+          "match": "\\bnull\\b"
+        },
+        {
+          "name": "constant.numeric.hex.liui",
+          "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*\\b"
+        },
+        {
+          "name": "constant.numeric.binary.liui",
+          "match": "\\b0[bB][01][01_]*\\b"
+        },
+        {
+          "name": "constant.numeric.octal.liui",
+          "match": "\\b0[oO][0-7][0-7_]*\\b"
+        },
+        {
+          "name": "constant.numeric.float.liui",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?\\b"
+        },
+        {
+          "name": "constant.numeric.float.liui",
+          "match": "\\b[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.liui",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.liui",
+          "match": "\\b(int|int8|int16|int32|int64|uint|uint8|uint16|uint32|uint64|float|float32|float64|bool|string|char|void)\\b"
+        },
+        {
+          "name": "storage.type.builtin.liui",
+          "match": "\\b(List|Map|Set|Option|Result|Channel|Element)\\b"
+        },
+        {
+          "name": "entity.name.type.liui",
+          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.spread.liui",
+          "match": "\\.\\.\\."
+        },
+        {
+          "name": "keyword.operator.arrow.liui",
+          "match": "(=>|->)"
+        },
+        {
+          "name": "keyword.operator.pipe.liui",
+          "match": "\\|"
+        },
+        {
+          "name": "keyword.operator.assignment.liui",
+          "match": "(\\+=|-=|\\*=|/=|%=|=)"
+        },
+        {
+          "name": "keyword.operator.other.liui",
+          "match": "(\\?|-)"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.liui",
+          "match": "[,;:.]"
+        },
+        {
+          "name": "punctuation.bracket.liui",
+          "match": "[()\\[\\]{}]"
+        }
+      ]
+    }
+  }
+}

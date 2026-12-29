@@ -6,6 +6,7 @@
   "fileExtensions": {
     "li": "lira-file",
     "lira": "lira-file",
+    "liui": "lira-file",
     "lic": "lira-bytecode"
   }
 }

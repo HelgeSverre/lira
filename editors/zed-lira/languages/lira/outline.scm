@@ -3,6 +3,9 @@
 (function_declaration
   name: (identifier) @name) @item
 
+(extern_function_declaration
+  name: (identifier) @name) @item
+
 (method_declaration
   name: (identifier) @name) @item
 

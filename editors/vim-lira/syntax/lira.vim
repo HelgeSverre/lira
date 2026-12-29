@@ -15,8 +15,11 @@ syn keyword liraTodo contained TODO FIXME XXX NOTE HACK BUG
 syn match liraDocComment "///.*$"
 syn match liraDocComment "//!.*$"
 
+" Attributes (@host, @reactive, @state, @identifier)
+syn match liraAttribute "@[a-zA-Z_][a-zA-Z0-9_]*"
+
 " Keywords - Declaration
-syn keyword liraKeyword fn let var const struct class enum trait interface impl type pub priv static
+syn keyword liraKeyword fn extern let var const struct class enum trait interface impl type pub priv static export mod
 
 " Keywords - Control flow
 syn keyword liraConditional if else match
@@ -24,10 +27,10 @@ syn keyword liraRepeat while for loop in
 syn keyword liraControl break continue return
 
 " Keywords - Concurrency
-syn keyword liraConcurrency spawn select async
+syn keyword liraConcurrency spawn select async await
 
 " Keywords - Error handling
-syn keyword liraException try catch finally
+syn keyword liraException try catch finally throw
 
 " Keywords - Module
 syn keyword liraInclude import use
@@ -42,8 +45,8 @@ syn keyword liraModifier mut where
 syn keyword liraOperatorKw as is
 
 " Built-in types
-syn keyword liraType int int8 int16 int32 int64 uint8 uint16 uint32 uint64
-syn keyword liraType float bool string char void
+syn keyword liraType int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64
+syn keyword liraType float float32 float64 bool string char void
 syn keyword liraType List Map Set Option Result Channel
 
 " Boolean literals
@@ -116,6 +119,7 @@ hi def link liraBlockComment Comment
 hi def link liraDocComment SpecialComment
 hi def link liraTodo Todo
 
+hi def link liraAttribute PreProc
 hi def link liraKeyword Keyword
 hi def link liraConditional Conditional
 hi def link liraRepeat Repeat

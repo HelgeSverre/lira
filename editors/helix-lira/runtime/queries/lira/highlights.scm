@@ -30,6 +30,7 @@
 ; Keywords
 [
   "fn"
+  "extern"
   "let"
   "var"
   "const"
@@ -115,6 +116,9 @@
 (function_declaration
   name: (identifier) @function)
 
+(extern_function_declaration
+  name: (identifier) @function)
+
 (method_declaration
   name: (identifier) @function.method)
 
@@ -175,8 +179,16 @@
   "=" "+=" "-=" "*=" "/=" "%="
   "++" "--"
   ".." "..="
-  "?" "??" "?." "->" "=>" "<-" "@" "::"
+  "?" "??" "?." "->" "=>" "<-" "::"
 ] @operator
+
+(binding_pattern
+  "@" @operator)
+
+; Attributes
+(attribute
+  "@" @attribute
+  name: (identifier) @attribute)
 
 ; Punctuation
 ["(" ")"] @punctuation.bracket

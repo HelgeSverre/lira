@@ -71,6 +71,7 @@ module.exports = grammar({
 
     _declaration: $ => choice(
       $.function_declaration,
+      $.extern_function_declaration,
       $.struct_declaration,
       $.class_declaration,
       $.enum_declaration,
@@ -82,8 +83,40 @@ module.exports = grammar({
       $.use_declaration,
     ),
 
+    // Attributes: @reactive, @state, @host("ns.symbol")
+    _attributes: $ => repeat1($.attribute),
+
+    attribute: $ => seq(
+      '@',
+      field('name', $.identifier),
+      optional(field('arguments', $.attribute_arguments)),
+    ),
+
+    attribute_arguments: $ => seq(
+      '(',
+      optional(seq(
+        commaSep1($._expression),
+        optional(','),
+      )),
+      ')',
+    ),
+
+    // Extern function declaration: [pub] extern ["ns.symbol"] fn name(params...) [-> Type] [;]
+    extern_function_declaration: $ => seq(
+      optional($._attributes),
+      optional($.visibility),
+      'extern',
+      optional(field('symbol', $.string_literal)),
+      'fn',
+      field('name', $.identifier),
+      field('parameters', $.parameters),
+      optional(seq('->', field('return_type', $._type))),
+      optional(';'),
+    ),
+
     // Function declaration
     function_declaration: $ => seq(
+      optional($._attributes),
       optional($.visibility),
       optional('async'),
       'fn',
@@ -123,6 +156,7 @@ module.exports = grammar({
 
     // Struct declaration
     struct_declaration: $ => seq(
+      optional($._attributes),
       optional($.visibility),
       'struct',
       field('name', $.type_identifier),
@@ -155,6 +189,7 @@ module.exports = grammar({
 
     // Class declaration
     class_declaration: $ => seq(
+      optional($._attributes),
       optional($.visibility),
       optional('abstract'),
       'class',
@@ -177,11 +212,12 @@ module.exports = grammar({
 
     class_field: $ => seq(
       optional($.visibility),
-      choice('let', 'var'),
+      optional(choice('let', 'var')),
       field('name', $.identifier),
       ':',
       field('type', $._type),
       optional(seq('=', field('value', $._expression))),
+      optional(','),
     ),
 
     method_declaration: $ => seq(
@@ -204,6 +240,7 @@ module.exports = grammar({
 
     // Enum declaration
     enum_declaration: $ => seq(
+      optional($._attributes),
       optional($.visibility),
       'enum',
       field('name', $.type_identifier),
@@ -229,6 +266,7 @@ module.exports = grammar({
 
     // Trait declaration
     trait_declaration: $ => seq(
+      optional($._attributes),
       optional($.visibility),
       'trait',
       field('name', $.type_identifier),
@@ -261,6 +299,7 @@ module.exports = grammar({
 
     // Interface declaration
     interface_declaration: $ => seq(
+      optional($._attributes),
       optional($.visibility),
       'interface',
       field('name', $.type_identifier),
@@ -291,6 +330,7 @@ module.exports = grammar({
 
     // Type alias
     type_alias: $ => seq(
+      optional($._attributes),
       optional($.visibility),
       'type',
       field('name', $.type_identifier),

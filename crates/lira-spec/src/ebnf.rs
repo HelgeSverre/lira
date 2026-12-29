@@ -85,55 +85,51 @@ impl EbnfGrammar {
         let mut operators = Vec::new();
         let mut current_section = String::new();
 
-        // Match EBNF code blocks
-        let code_block_re = Regex::new(r"```ebnf\n([\s\S]*?)```").unwrap();
-        // Match section headers
-        let section_re = Regex::new(r"^##+ (.+)$").unwrap();
-        // Match production rules
-        let production_re = Regex::new(r"^(\w+)\s*=\s*(.+?)\s*;?\s*$").unwrap();
+        let section_re =
+            Regex::new(r"^##+\s+(.+)$").map_err(|e| EbnfError::ParseError(e.to_string()))?;
+        let new_prod_re =
+            Regex::new(r"^\w+\s*=").map_err(|e| EbnfError::ParseError(e.to_string()))?;
+        let production_re = Regex::new(r"^(\w+)\s*=\s*(.+?)\s*;?\s*$")
+            .map_err(|e| EbnfError::ParseError(e.to_string()))?;
 
-        for line in content.lines() {
-            // Track current section
-            if let Some(caps) = section_re.captures(line) {
-                current_section = caps.get(1).unwrap().as_str().to_string();
+        let mut in_ebnf_block = false;
+        let mut block_saw_content = false;
+        let mut skip_block = false;
+        let mut pending = String::new();
+        let mut pending_line = 0usize;
+
+        let flush_pending = |pending: &mut String,
+                             pending_line: usize,
+                             current_section: &str,
+                             productions: &mut HashMap<String, Production>,
+                             order: &mut Vec<String>,
+                             keywords: &mut Vec<String>,
+                             operators: &mut Vec<String>|
+         -> Result<(), EbnfError> {
+            let stmt = pending.trim();
+            if stmt.is_empty() {
+                pending.clear();
+                return Ok(());
             }
-        }
 
-        // Extract from code blocks
-        for caps in code_block_re.captures_iter(content) {
-            let block = caps.get(1).unwrap().as_str();
-            let block_line = content[..caps.get(0).unwrap().start()].lines().count();
-
-            for (i, line) in block.lines().enumerate() {
-                let trimmed = line.trim();
-
-                // Skip comments and empty lines
-                if trimmed.is_empty() || trimmed.starts_with("(*") {
-                    continue;
-                }
-
-                // Parse production rule
-                if let Some(caps) = production_re.captures(trimmed) {
-                    let name = caps.get(1).unwrap().as_str().to_string();
-                    let definition_str = caps.get(2).unwrap().as_str();
-
+            if let Some(caps) = production_re.captures(stmt) {
+                if let (Some(name_m), Some(def_m)) = (caps.get(1), caps.get(2)) {
+                    let name = name_m.as_str().to_string();
+                    let definition_str = def_m.as_str();
                     let definition = Self::parse_definition(definition_str)?;
 
-                    // Extract keywords
                     if name.ends_with("_keyword") || name == "keyword" {
-                        Self::extract_terminals(&definition, &mut keywords);
+                        Self::extract_terminals(&definition, keywords);
                     }
-
-                    // Extract operators
                     if name.ends_with("_op") || name == "operator" {
-                        Self::extract_terminals(&definition, &mut operators);
+                        Self::extract_terminals(&definition, operators);
                     }
 
                     let production = Production {
                         name: name.clone(),
                         definition,
-                        line: block_line + i,
-                        section: current_section.clone(),
+                        line: pending_line,
+                        section: current_section.to_string(),
                     };
 
                     if !productions.contains_key(&name) {
@@ -141,6 +137,94 @@ impl EbnfGrammar {
                     }
                     productions.insert(name, production);
                 }
+            }
+
+            pending.clear();
+            Ok(())
+        };
+
+        for (line_idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+
+            if !in_ebnf_block {
+                if let Some(caps) = section_re.captures(trimmed) {
+                    if let Some(m) = caps.get(1) {
+                        current_section = m.as_str().trim().to_string();
+                    }
+                } else if trimmed == "```ebnf" {
+                    in_ebnf_block = true;
+                    block_saw_content = false;
+                    skip_block = false;
+                    pending.clear();
+                }
+                continue;
+            }
+
+            if trimmed.starts_with("```") {
+                if !skip_block {
+                    flush_pending(
+                        &mut pending,
+                        pending_line,
+                        &current_section,
+                        &mut productions,
+                        &mut order,
+                        &mut keywords,
+                        &mut operators,
+                    )?;
+                }
+                in_ebnf_block = false;
+                pending.clear();
+                continue;
+            }
+
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            // Skip the EBNF metalanguage definition block in Section 1 (Notation).
+            if !block_saw_content {
+                block_saw_content = true;
+                if trimmed == "(* EBNF Notation *)" {
+                    skip_block = true;
+                    continue;
+                }
+            }
+
+            if skip_block || trimmed.starts_with("(*") {
+                continue;
+            }
+
+            // If a new production starts while an unterminated one is buffered,
+            // flush the previous production first.
+            if !pending.is_empty() && new_prod_re.is_match(trimmed) {
+                flush_pending(
+                    &mut pending,
+                    pending_line,
+                    &current_section,
+                    &mut productions,
+                    &mut order,
+                    &mut keywords,
+                    &mut operators,
+                )?;
+            }
+
+            if pending.is_empty() {
+                pending_line = line_idx + 1;
+            } else {
+                pending.push(' ');
+            }
+            pending.push_str(trimmed);
+
+            if trimmed.ends_with(';') {
+                flush_pending(
+                    &mut pending,
+                    pending_line,
+                    &current_section,
+                    &mut productions,
+                    &mut order,
+                    &mut keywords,
+                    &mut operators,
+                )?;
             }
         }
 
@@ -156,16 +240,14 @@ impl EbnfGrammar {
     fn parse_definition(def: &str) -> Result<Symbol, EbnfError> {
         let def = def.trim();
 
-        // Handle choice (|)
-        if def.contains('|') && !Self::is_inside_quotes(def, '|') {
-            let alternatives: Vec<&str> = Self::split_at_top_level(def, '|');
-            if alternatives.len() > 1 {
-                let symbols: Result<Vec<Symbol>, _> = alternatives
-                    .into_iter()
-                    .map(|alt| Self::parse_definition(alt.trim()))
-                    .collect();
-                return Ok(Symbol::Choice(symbols?));
-            }
+        // Handle choice (|) at top level (respecting quotes and grouping)
+        let alternatives: Vec<&str> = Self::split_at_top_level(def, '|');
+        if alternatives.len() > 1 {
+            let symbols: Result<Vec<Symbol>, _> = alternatives
+                .into_iter()
+                .map(|alt| Self::parse_definition(alt.trim()))
+                .collect();
+            return Ok(Symbol::Choice(symbols?));
         }
 
         // Handle sequence (space-separated)
@@ -216,39 +298,32 @@ impl EbnfGrammar {
         Ok(Symbol::Terminal(def.to_string()))
     }
 
-    /// Check if a character is inside quotes
-    fn is_inside_quotes(s: &str, target: char) -> bool {
-        let mut in_single = false;
-        let mut in_double = false;
-
-        for c in s.chars() {
-            match c {
-                '\'' if !in_double => in_single = !in_single,
-                '"' if !in_single => in_double = !in_double,
-                c if c == target && (in_single || in_double) => return true,
-                _ => {}
-            }
-        }
-        false
-    }
-
     /// Split at top-level occurrences of a character
     fn split_at_top_level(s: &str, delim: char) -> Vec<&str> {
         let mut parts = Vec::new();
         let mut start = 0;
-        let mut depth = 0;
+        let mut depth = 0usize;
         let mut in_single = false;
         let mut in_double = false;
+        let mut escaped = false;
 
         for (i, c) in s.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' && (in_single || in_double) {
+                escaped = true;
+                continue;
+            }
             match c {
                 '\'' if !in_double => in_single = !in_single,
                 '"' if !in_single => in_double = !in_double,
                 '(' | '[' | '{' if !in_single && !in_double => depth += 1,
-                ')' | ']' | '}' if !in_single && !in_double => depth -= 1,
+                ')' | ']' | '}' if !in_single && !in_double => depth = depth.saturating_sub(1),
                 c if c == delim && depth == 0 && !in_single && !in_double => {
                     parts.push(&s[start..i]);
-                    start = i + 1;
+                    start = i + c.len_utf8();
                 }
                 _ => {}
             }
@@ -261,17 +336,28 @@ impl EbnfGrammar {
     fn split_sequence(s: &str) -> Vec<&str> {
         let mut parts = Vec::new();
         let mut start = 0;
-        let mut depth = 0;
+        let mut depth = 0usize;
         let mut in_single = false;
         let mut in_double = false;
+        let mut escaped = false;
         let mut last_was_space = true;
 
         for (i, c) in s.char_indices() {
+            if escaped {
+                escaped = false;
+                last_was_space = false;
+                continue;
+            }
+            if c == '\\' && (in_single || in_double) {
+                escaped = true;
+                last_was_space = false;
+                continue;
+            }
             match c {
                 '\'' if !in_double => in_single = !in_single,
                 '"' if !in_single => in_double = !in_double,
                 '(' | '[' | '{' if !in_single && !in_double => depth += 1,
-                ')' | ']' | '}' if !in_single && !in_double => depth -= 1,
+                ')' | ']' | '}' if !in_single && !in_double => depth = depth.saturating_sub(1),
                 ' ' | '\t' if depth == 0 && !in_single && !in_double => {
                     if !last_was_space && start < i {
                         parts.push(&s[start..i]);
@@ -385,5 +471,61 @@ mod tests {
     fn test_parse_sequence() {
         let def = EbnfGrammar::parse_definition("\"let\" identifier").unwrap();
         assert!(matches!(def, Symbol::Sequence(_)));
+    }
+
+    #[test]
+    fn test_parse_multiline_production_and_sections() {
+        let spec = r#"
+## 1. Notation
+
+```ebnf
+(* EBNF Notation *)
+definition = symbol , "=" , expression , ";" ;
+```
+
+## 2.5 Keywords
+
+```ebnf
+declaration_keyword = "let" | "extern"
+                    | "enum" | "pub" ;
+```
+
+## 2.7 Operators
+
+```ebnf
+bitwise_op = "&" | "|" | "^" ;
+assignment_op = "=" | "+="
+              | "|=" | "&=" ;
+```
+"#;
+        let grammar = EbnfGrammar::parse(spec).unwrap();
+
+        // Meta-notation block is skipped
+        assert!(!grammar.productions.contains_key("definition"));
+
+        // Multi-line keyword production preserves continuation lines
+        for kw in ["let", "extern", "enum", "pub"] {
+            assert!(
+                grammar.keywords.iter().any(|k| k == kw),
+                "missing keyword '{}'",
+                kw
+            );
+        }
+
+        // Quoted pipe operators and continuation lines are parsed properly
+        for op in ["&", "|", "^", "=", "+=", "|=", "&="] {
+            assert!(
+                grammar.operators.iter().any(|o| o == op),
+                "missing operator '{}'",
+                op
+            );
+        }
+
+        // Section headers are tracked accurately per production
+        assert_eq!(
+            grammar.get("declaration_keyword").unwrap().section,
+            "2.5 Keywords"
+        );
+        assert_eq!(grammar.get("bitwise_op").unwrap().section, "2.7 Operators");
     }
 }
