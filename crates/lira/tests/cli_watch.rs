@@ -326,3 +326,56 @@ fn watch_help_and_error_paths_behave_cleanly() {
     assert!(watch::watch_command(&args(&["--interval", "10", "test"])).is_err());
     assert!(watch::watch_command(&args(&["check", "/no/such/file.li"])).is_err());
 }
+
+#[test]
+fn cli_binary_dispatches_lira_watch_end_to_end() {
+    let lira_bin = env!("CARGO_BIN_EXE_lira");
+    let dir = TempDir::new("cli_binary_watch");
+    let ok_file = dir.write("ok.li", "let total: int = 21 + 21\nprintln(total)\n");
+    let bad_file = dir.write("bad.li", "let count = 1\nprintln(coutn)\n");
+
+    let run_out = std::process::Command::new(lira_bin)
+        .args([
+            "watch",
+            "run",
+            ok_file.to_str().unwrap(),
+            "--once",
+            "--no-clear",
+        ])
+        .output()
+        .expect("run lira watch run");
+    assert!(
+        run_out.status.success(),
+        "lira watch run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        stdout.contains("42"),
+        "expected program output 42, got: {stdout}"
+    );
+
+    let bad_out = std::process::Command::new(lira_bin)
+        .args([
+            "watch",
+            "check",
+            bad_file.to_str().unwrap(),
+            "--once",
+            "--no-clear",
+        ])
+        .output()
+        .expect("run lira watch check on bad file");
+    assert!(
+        !bad_out.status.success(),
+        "lira watch check on invalid file should exit non-zero"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_out.stdout),
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert!(
+        combined.contains("did you mean 'count'?"),
+        "expected did-you-mean diagnostic in CLI output, got:\n{combined}"
+    );
+}

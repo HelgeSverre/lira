@@ -16,7 +16,7 @@ build:
 # Build all packages (CLI, compiler, VM, UI, LSP, doc generator, spec, playground)
 [group('build')]
 build-all:
-    cargo build --package lira --package lirac --package liravm --package lira-ui --package lira-codegen --package lira-lsp --package lira-doc --package lira-spec --package lira-playground
+    cargo build --package lira --package lirac --package liravm --package lira-ui --package lira-fmt --package lira-codegen --package lira-lsp --package lira-doc --package lira-spec --package lira-playground
 
 # Build in release mode
 [group('build')]
@@ -26,7 +26,7 @@ release:
 # Build all in release mode
 [group('build')]
 release-all:
-    cargo build --package lira --package lirac --package liravm --package lira-ui --package lira-codegen --package lira-lsp --package lira-doc --package lira-spec --package lira-playground --release
+    cargo build --package lira --package lirac --package liravm --package lira-ui --package lira-fmt --package lira-codegen --package lira-lsp --package lira-doc --package lira-spec --package lira-playground --release
 
 # Clean build artifacts
 [group('build')]
@@ -63,7 +63,7 @@ jit file:
 # Run all tests (via nextest — faster parallel execution, all failures printed)
 [group('dev')]
 test:
-    cargo nextest run --package lirac --package liravm --package lira-core --package lira-ui --package lira-codegen --package lira-spec --package lira-playground --package lira --package lira-doc --package lira-lsp
+    cargo nextest run --package lirac --package liravm --package lira-core --package lira-ui --package lira-fmt --package lira-codegen --package lira-spec --package lira-playground --package lira --package lira-doc --package lira-lsp
 
 # Run all tests with verbose output (alias for test — nextest always prints failures)
 [group('dev')]
@@ -82,6 +82,7 @@ check-nostd:
     cargo check --package lirac --lib --no-default-features --features serde
     cargo check --package liravm --lib --no-default-features
     cargo check --package lira-ui --no-default-features
+    cargo check --package lira-fmt --no-default-features
 
 # Run no_std + alloc tests across core crates
 [group('dev')]
@@ -90,6 +91,7 @@ test-nostd:
     cargo nextest run --package lirac --lib --no-default-features
     cargo nextest run --package liravm --lib --no-default-features
     cargo nextest run --package lira-ui --no-default-features
+    cargo nextest run --package lira-fmt --no-default-features
 
 # Run clippy lints
 [group('dev')]

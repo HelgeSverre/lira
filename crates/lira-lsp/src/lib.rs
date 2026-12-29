@@ -23,6 +23,7 @@ mod diagnostics;
 mod document_highlight;
 mod document_links;
 mod folding;
+mod formatting;
 mod hover;
 mod inlay_hints;
 mod liui;
@@ -205,6 +206,8 @@ impl LanguageServer for LiraLanguageServer {
                 workspace_symbol_provider: Some(OneOf::Left(true)),
                 // Go to type definition
                 type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
+                // Whole-document formatting (.li and .liui via lira-fmt)
+                document_formatting_provider: Some(OneOf::Left(true)),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -614,6 +617,21 @@ impl LanguageServer for LiraLanguageServer {
             type_definition::find_type_definition(&uri, &content, position, analysis.as_deref());
         Ok(location.map(GotoDefinitionResponse::Scalar))
     }
+
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+        let uri = params.text_document.uri;
+
+        let content = match self.documents.get(&uri) {
+            Some(doc) => doc.content.to_string(),
+            None => return Ok(None),
+        };
+
+        Ok(formatting::format_document_with_options(
+            &uri,
+            &content,
+            &params.options,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -668,5 +686,100 @@ mod tests {
             !Arc::ptr_eq(&first_arc, &third_arc),
             "did_change must invalidate the cached Arc<Analysis>"
         );
+    }
+
+    #[tokio::test]
+    async fn formatting_rpc_formats_lira_and_liui_and_skips_invalid_syntax() {
+        let (service, _socket) = LspService::new(LiraLanguageServer::new);
+        let server = service.inner();
+
+        let init = server
+            .initialize(InitializeParams::default())
+            .await
+            .expect("initialize");
+        assert_eq!(
+            init.capabilities.document_formatting_provider,
+            Some(OneOf::Left(true))
+        );
+
+        let li_uri = Url::parse("file:///fmt_test.li").unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: li_uri.clone(),
+                    language_id: "lira".to_string(),
+                    version: 1,
+                    text: "fn main(){\nlet x=1+2\n}\n".to_string(),
+                },
+            })
+            .await;
+
+        let edits = server
+            .formatting(DocumentFormattingParams {
+                text_document: TextDocumentIdentifier {
+                    uri: li_uri.clone(),
+                },
+                options: FormattingOptions {
+                    tab_size: 4,
+                    insert_spaces: true,
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .expect("formatting rpc ok")
+            .expect("valid lira produces edits");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, "fn main() {\n    let x = 1 + 2\n}\n");
+
+        let liui_uri = Url::parse("file:///fmt_test.liui").unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: liui_uri.clone(),
+                    language_id: "liui".to_string(),
+                    version: 1,
+                    text: "Window {\ntitle:\"App\"\n}".to_string(),
+                },
+            })
+            .await;
+
+        let liui_edits = server
+            .formatting(DocumentFormattingParams {
+                text_document: TextDocumentIdentifier { uri: liui_uri },
+                options: FormattingOptions {
+                    tab_size: 2,
+                    insert_spaces: true,
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .expect("liui formatting rpc ok")
+            .expect("valid liui produces edits");
+        assert_eq!(liui_edits.len(), 1);
+        assert_eq!(liui_edits[0].new_text, "Window {\n  title: \"App\"\n}\n");
+
+        let bad_uri = Url::parse("file:///fmt_broken.li").unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: bad_uri.clone(),
+                    language_id: "lira".to_string(),
+                    version: 1,
+                    text: "fn broken( {".to_string(),
+                },
+            })
+            .await;
+
+        let bad_edits = server
+            .formatting(DocumentFormattingParams {
+                text_document: TextDocumentIdentifier { uri: bad_uri },
+                options: FormattingOptions::default(),
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .expect("invalid syntax returns Ok(None)");
+        assert!(bad_edits.is_none());
     }
 }

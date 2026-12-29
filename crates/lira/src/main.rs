@@ -4,6 +4,7 @@
 //!   lira run <file.li>                 Compile and execute Lira source
 //!   lira test [paths...] [--filter]    Discover and run Lira tests
 //!   lira fmt [paths...] [OPTS]         Format .li and .liui source files
+//!   lira watch <mode> [paths...]       Watch files and re-run check/run/test
 //!   lira build <file.li> [-o <out>]    Compile to a native executable
 //!   lira jit <file.li>                 Compile to native code in an isolated worker
 //!   lira compile <file.li|.liui> [-o]  Compile source or .liui to bytecode
@@ -16,6 +17,7 @@
 
 mod fmt_cmd;
 mod test_runner;
+mod watch;
 
 use lira_core::opcode::Opcode;
 use std::env;
@@ -51,6 +53,7 @@ fn main() {
         }
         "test" => test_runner::run_command(&args[2..]),
         "fmt" => fmt_cmd::run_command(&args[2..]),
+        "watch" => watch::watch_command(&args[2..]),
         "build" => {
             if args.len() < 3 {
                 eprintln!("Error: Missing input file");
@@ -735,6 +738,7 @@ COMMANDS:
     run <file.li>                  Compile and execute a Lira program on the bytecode VM
     test [paths...] [--filter <p>] Discover and run Lira tests
     fmt [paths...] [OPTS]          Format .li and .liui source files
+    watch <mode> [paths...] [OPTS] Watch .li/.liui files and re-run check, run, or test
     build <file.li> [OPTS]         Compile to a standalone native executable
     jit <file.li>                  Compile to native code in an isolated worker
     compile <file.li|.liui> [OPTS] Compile source or .liui to bytecode
@@ -757,6 +761,11 @@ FMT OPTIONS:
     --check                        Check formatting without writing files (exit 1 if diffs)
     --stdout                       Print formatted output to stdout (single file or '-')
 
+WATCH OPTIONS:
+    --interval <ms>                Polling interval in ms (default: 300, min: 50)
+    --once                         Run one cycle and exit with its status
+    --no-clear                     Do not clear the terminal between runs
+
 EXAMPLES:
     lira run examples/hello.li
     lira test
@@ -764,6 +773,9 @@ EXAMPLES:
     lira fmt
     lira fmt --check examples/
     lira fmt examples/hello.li --stdout
+    lira watch check src/
+    lira watch run examples/hello.li
+    lira watch test tests/ --filter math
     lira build examples/hello.li -o hello && ./hello
     lira jit examples/hello.li
     lira compile main.li -o app.lic

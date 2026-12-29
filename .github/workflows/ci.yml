@@ -45,6 +45,7 @@ jobs:
           cargo check --package lirac --lib --no-default-features --features serde
           cargo check --package liravm --lib --no-default-features
           cargo check --package lira-ui --no-default-features
+          cargo check --package lira-fmt --no-default-features
 
       - name: Check no_std (wasm32-unknown-unknown)
         run: |
@@ -53,6 +54,7 @@ jobs:
           cargo check --target wasm32-unknown-unknown --package lirac --lib --no-default-features --features serde
           cargo check --target wasm32-unknown-unknown --package liravm --lib --no-default-features
           cargo check --target wasm32-unknown-unknown --package lira-ui --no-default-features
+          cargo check --target wasm32-unknown-unknown --package lira-fmt --no-default-features
 
       - name: Run no_std tests
         run: |
@@ -60,6 +62,7 @@ jobs:
           cargo nextest run --package lirac --lib --no-default-features
           cargo nextest run --package liravm --lib --no-default-features
           cargo nextest run --package lira-ui --no-default-features
+          cargo nextest run --package lira-fmt --no-default-features
 
   test:
     name: Test (${{ matrix.os }})

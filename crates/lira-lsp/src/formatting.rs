@@ -17,21 +17,26 @@ use tower_lsp::lsp_types::{FormattingOptions, Position, Range, TextEdit, Url};
 /// - `None` if the document has a syntax/parse error (no edits applied).
 /// - `Some(vec![])` if the document is already canonically formatted.
 /// - `Some(vec![edit])` with a single full-document replacement edit otherwise.
+#[allow(dead_code)]
 pub fn format_document(uri: &Url, content: &str) -> Option<Vec<TextEdit>> {
     format_document_with_config(uri, content, &FormatConfig::default())
 }
 
 /// Format an entire document honoring LSP [`FormattingOptions`] (`tab_size`).
-// Optional entry point when the LSP handler forwards `FormattingOptions::tab_size`.
-#[allow(dead_code)]
 pub fn format_document_with_options(
     uri: &Url,
     content: &str,
     options: &FormattingOptions,
 ) -> Option<Vec<TextEdit>> {
+    let default = FormatConfig::default();
+    let indent_width = if options.tab_size == 0 {
+        default.indent_width
+    } else {
+        (options.tab_size as usize).clamp(1, 16)
+    };
     let config = FormatConfig {
-        indent_width: (options.tab_size as usize).clamp(1, 16),
-        ..FormatConfig::default()
+        indent_width,
+        ..default
     };
     format_document_with_config(uri, content, &config)
 }
