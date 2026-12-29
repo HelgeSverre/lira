@@ -742,12 +742,16 @@ fn script_uses_reactive(source: &str) -> bool {
         || source.contains("untrack(")
 }
 
+pub(crate) fn is_builtin_widget(name: &str) -> bool {
+    WidgetKind::from_name(name).is_some()
+}
+
 fn is_gui_core_import(imp: &ImportDecl) -> bool {
     let p: Vec<&str> = imp.path.iter().map(String::as_str).collect();
     matches!(p.as_slice(), ["gui", "core"] | ["std", "gui", "core"])
 }
 
-fn is_gui_widgets_import(imp: &ImportDecl) -> bool {
+pub(crate) fn is_gui_widgets_import(imp: &ImportDecl) -> bool {
     let p: Vec<&str> = imp.path.iter().map(String::as_str).collect();
     matches!(p.as_slice(), ["gui", "widgets"] | ["std", "gui", "widgets"])
 }
@@ -3141,7 +3145,7 @@ fn format_lira_float(v: f64, span: Span) -> UiResult<String> {
     Ok(s)
 }
 
-fn is_valid_lira_ident(s: &str) -> bool {
+pub(crate) fn is_valid_lira_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -3152,7 +3156,7 @@ fn is_valid_lira_ident(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_lira_keyword(s: &str) -> bool {
+pub(crate) fn is_lira_keyword(s: &str) -> bool {
     matches!(
         s,
         "let"
@@ -3532,7 +3536,7 @@ fn promote_top_level_script_lets(src: &str) -> String {
     out
 }
 
-fn split_lambda_header_and_body(src: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_lambda_header_and_body(src: &str) -> Option<(&str, &str)> {
     if let Some(rest) = src.strip_prefix("||") {
         return Some(("", rest));
     }
@@ -3554,7 +3558,7 @@ fn split_lambda_header_and_body(src: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn split_top_level_commas(src: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_commas(src: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let bytes = src.as_bytes();
     let mut depth = 0usize;
@@ -3710,7 +3714,7 @@ fn rewrite_computed_refs(src: &str, fields: &BTreeSet<String>) -> String {
     out
 }
 
-fn scan_string_segment(
+pub(crate) fn scan_string_segment(
     src: &str,
     mut i: usize,
     out: &mut String,
@@ -3740,11 +3744,11 @@ fn scan_string_segment(
     i
 }
 
-const fn is_ident_start(b: u8) -> bool {
+pub(crate) const fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
-const fn is_ident_continue(b: u8) -> bool {
+pub(crate) const fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
