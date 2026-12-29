@@ -180,6 +180,25 @@ export async function check(source: string): Promise<CheckResponse> {
 }
 
 /**
+ * Lower and type check declarative `.liui` source code without executing
+ */
+export async function checkUi(source: string): Promise<CheckResponse> {
+  const response = await fetch(`${API_BASE}/api/check-ui`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ source }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`UI check request failed: ${response.statusText}`);
+  }
+
+  return response.json();
+}
+
+/**
  * Step through code (for debugging)
  * Re-runs the code with a temporary breakpoint at the next line
  */

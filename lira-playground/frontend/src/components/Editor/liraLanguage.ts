@@ -44,7 +44,7 @@ export function registerLiraLanguage(monaco: Monaco): void {
       '<<=', '>>=', '->', '=>', '<-', '??', '?.', '::'
     ],
 
-    symbols: /[=><!~?:&|+\-*\/\^%]+/,
+    symbols: /[=><!~?:&|+\-*/^%]+/,
 
     escapes: /\\(?:[abfnrtv\\"'0]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})/,
 
@@ -71,7 +71,7 @@ export function registerLiraLanguage(monaco: Monaco): void {
         { include: '@whitespace' },
 
         // Delimiters
-        [/[{}()\[\]]/, '@brackets'],
+        [/[{}()[\]]/, '@brackets'],
         [/[<>](?!@symbols)/, '@brackets'],
         [/@symbols/, {
           cases: {
@@ -84,7 +84,7 @@ export function registerLiraLanguage(monaco: Monaco): void {
         [/[,;]/, 'delimiter'],
 
         // Numbers
-        [/\d*\.\d+([eE][\-+]?\d+)?/, 'number.float'],
+        [/\d*\.\d+([eE][-+]?\d+)?/, 'number.float'],
         [/0[xX][0-9a-fA-F]+/, 'number.hex'],
         [/0[bB][01]+/, 'number.binary'],
         [/0[oO][0-7]+/, 'number.octal'],
@@ -107,9 +107,9 @@ export function registerLiraLanguage(monaco: Monaco): void {
       ],
 
       comment: [
-        [/[^\/*]+/, 'comment'],
+        [/[^/*]+/, 'comment'],
         [/\*\//, 'comment', '@pop'],
-        [/[\/*]/, 'comment'],
+        [/[/*]/, 'comment'],
       ],
 
       string: [
@@ -175,6 +175,209 @@ export function registerLiraLanguage(monaco: Monaco): void {
 }
 
 /**
+ * Register Lira UI (.liui) language definition for Monaco Editor
+ */
+export function registerLiuiLanguage(monaco: Monaco): void {
+  monaco.languages.register({
+    id: 'liui',
+    extensions: ['.liui'],
+    aliases: ['Lira UI', 'liui'],
+  });
+
+  monaco.languages.setMonarchTokensProvider('liui', {
+    keywords: [
+      'component', 'props', 'state', 'computed', 'script', 'const',
+      'import', 'from', 'as', 'onMount', 'onUnmount', 'onUpdate',
+      'fn', 'extern', 'let', 'var', 'struct', 'class', 'enum', 'trait',
+      'interface', 'impl', 'type', 'pub', 'priv', 'static', 'mut', 'where',
+      'if', 'else', 'match', 'while', 'for', 'loop', 'in', 'break',
+      'continue', 'return', 'spawn', 'select', 'async', 'await', 'new', 'extends'
+    ],
+
+    widgets: [
+      'Window', 'VBox', 'HBox', 'Grid', 'ScrollView', 'Panel', 'Card',
+      'Spacer', 'Divider', 'Overlay', 'Modal', 'Fragment', 'Label', 'Image',
+      'ProgressBar', 'Button', 'TextField', 'Checkbox', 'Slider'
+    ],
+
+    typeKeywords: [
+      'int', 'int8', 'int16', 'int32', 'int64',
+      'uint', 'uint8', 'uint16', 'uint32', 'uint64',
+      'float', 'float32', 'float64', 'bool', 'string', 'char', 'void',
+      'List', 'Map', 'Set', 'Option', 'Result', 'Channel'
+    ],
+
+    constants: ['true', 'false', 'null'],
+
+    builtins: [
+      'print', 'println', 'debug', 'assert', 'len', 'push', 'pop',
+      'trim', 'clamp', 'lower', 'upper', 'Ok', 'Err', 'Some', 'None'
+    ],
+
+    operators: [
+      '<=>', '==', '!=', '<=', '>=', '&&', '||', '=>', '->', '<-', '??', '?.', '::',
+      '+=', '-=', '*=', '/=', '%=', '=', '>', '<', '!', '~', '?', ':', '+', '-', '*', '/', '|', '&', '^', '%'
+    ],
+
+    symbols: /[=><!~?:&|+\-*/^%]+/,
+    escapes: /\\(?:[abfnrtv\\"'0$]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})/,
+
+    tokenizer: {
+      root: [
+        // Directives (@if, @else, @for, @when, @slot, @fragment, @animate, etc.) and attributes (@reactive)
+        [/@(?:if|else|for|when|slot|fragment|animate|transition|enter|exit)\b/, 'directive'],
+        [/@[a-zA-Z_][\w]*/, 'annotation'],
+
+        // Reactive expression interpolation ${ ... }
+        [/\$\{/, { token: 'delimiter.interpolation', next: '@reactiveExpr' }],
+
+        // Two-way binding operator
+        [/<=>/, 'operator.binding'],
+
+        // Property keys before colon (e.g. text:, onClick:, fontSize:)
+        [/[a-zA-Z_][\w]*(?=\s*:(?!:))/, {
+          cases: {
+            '@keywords': 'keyword',
+            '@default': 'attribute.name',
+          },
+        }],
+
+        // Built-in widgets & capitalized component/type names
+        [/[A-Z][\w$]*/, {
+          cases: {
+            '@widgets': 'widget',
+            '@default': 'type.identifier',
+          },
+        }],
+
+        // Identifiers & keywords
+        [/[a-z_$][\w$]*/, {
+          cases: {
+            '@keywords': 'keyword',
+            '@typeKeywords': 'type',
+            '@constants': 'constant',
+            '@builtins': 'support.function',
+            '@default': 'identifier',
+          },
+        }],
+
+        { include: '@whitespace' },
+
+        [/[{}()[\]]/, '@brackets'],
+        [/[<>](?!@symbols)/, '@brackets'],
+        [/@symbols/, {
+          cases: {
+            '@operators': 'operator',
+            '@default': '',
+          },
+        }],
+
+        [/[,;]/, 'delimiter'],
+
+        // Numbers
+        [/\d*\.\d+([eE][-+]?\d+)?/, 'number.float'],
+        [/0[xX][0-9a-fA-F]+/, 'number.hex'],
+        [/\d+/, 'number'],
+
+        // Strings
+        [/"([^"\\]|\\.)*$/, 'string.invalid'],
+        [/"/, 'string', '@string'],
+        [/'[^\\']'/, 'string.char'],
+      ],
+
+      reactiveExpr: [
+        [/\{/, { token: '@brackets', next: '@reactiveExprNested' }],
+        [/\}/, { token: 'delimiter.interpolation', next: '@pop' }],
+        { include: '@exprTokens' },
+      ],
+
+      reactiveExprNested: [
+        [/\{/, { token: '@brackets', next: '@reactiveExprNested' }],
+        [/\}/, { token: '@brackets', next: '@pop' }],
+        { include: '@exprTokens' },
+      ],
+
+      exprTokens: [
+        { include: '@whitespace' },
+        [/[a-z_$][\w$]*/, {
+          cases: {
+            '@keywords': 'keyword',
+            '@typeKeywords': 'type',
+            '@constants': 'constant',
+            '@builtins': 'support.function',
+            '@default': 'identifier',
+          },
+        }],
+        [/[A-Z][\w$]*/, 'type.identifier'],
+        [/[()[\]]/, '@brackets'],
+        [/@symbols/, {
+          cases: {
+            '@operators': 'operator',
+            '@default': '',
+          },
+        }],
+        [/[,;]/, 'delimiter'],
+        [/\d*\.\d+([eE][-+]?\d+)?/, 'number.float'],
+        [/\d+/, 'number'],
+        [/"/, 'string', '@string'],
+      ],
+
+      whitespace: [
+        [/[ \t\r\n]+/, ''],
+        [/\/\/\/.*$/, 'comment.doc'],
+        [/\/\/.*$/, 'comment'],
+        [/\/\*/, 'comment', '@comment'],
+      ],
+
+      comment: [
+        [/[^/*]+/, 'comment'],
+        [/\*\//, 'comment', '@pop'],
+        [/[/*]/, 'comment'],
+      ],
+
+      string: [
+        [/[^\\"$]+/, 'string'],
+        [/@escapes/, 'string.escape'],
+        [/\\./, 'string.escape.invalid'],
+        [/\$\{/, { token: 'delimiter.interpolation', next: '@reactiveExpr' }],
+        [/\$/, 'string'],
+        [/"/, 'string', '@pop'],
+      ],
+    },
+  });
+
+  monaco.languages.setLanguageConfiguration('liui', {
+    comments: {
+      lineComment: '//',
+      blockComment: ['/*', '*/'],
+    },
+    brackets: [
+      ['{', '}'],
+      ['[', ']'],
+      ['(', ')'],
+    ],
+    autoClosingPairs: [
+      { open: '{', close: '}' },
+      { open: '[', close: ']' },
+      { open: '(', close: ')' },
+      { open: '"', close: '"', notIn: ['string'] },
+      { open: "'", close: "'", notIn: ['string', 'comment'] },
+    ],
+    surroundingPairs: [
+      { open: '{', close: '}' },
+      { open: '[', close: ']' },
+      { open: '(', close: ')' },
+      { open: '"', close: '"' },
+      { open: "'", close: "'" },
+    ],
+    indentationRules: {
+      increaseIndentPattern: /^.*\{[^}"']*$/,
+      decreaseIndentPattern: /^\s*\}/,
+    },
+  });
+}
+
+/**
  * Define Lira Night theme colors for Monaco
  * Based on docs/branding.md color specifications
  */
@@ -196,7 +399,12 @@ export function defineLiraTheme(monaco: Monaco): void {
     rules: [
       { token: '', foreground: snow, background: night },
       { token: 'keyword', foreground: liraGold, fontStyle: 'bold' },
+      { token: 'directive', foreground: liraGold, fontStyle: 'bold' },
       { token: 'annotation', foreground: starlight, fontStyle: 'italic' },
+      { token: 'widget', foreground: types, fontStyle: 'bold' },
+      { token: 'attribute.name', foreground: starlight },
+      { token: 'operator.binding', foreground: liraGold, fontStyle: 'bold' },
+      { token: 'delimiter.interpolation', foreground: operators, fontStyle: 'bold' },
       { token: 'type', foreground: types },
       { token: 'type.identifier', foreground: types },
       { token: 'constant', foreground: liraGold },

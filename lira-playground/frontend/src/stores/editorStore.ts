@@ -1,9 +1,14 @@
 import { create } from 'zustand';
-import { getSampleSource, getDefaultSampleId } from '../samples';
+import { getSample, getSampleSource, getDefaultSampleId } from '../samples';
+import type { SampleLanguage } from '../samples/types';
+
+export type EditorLanguage = SampleLanguage;
 
 export interface EditorState {
   /** Current source code */
   sourceCode: string;
+  /** Active editor language mode (.li vs .liui) */
+  language: EditorLanguage;
   /** Set of breakpoint line numbers (1-indexed) */
   breakpoints: Set<number>;
   /** Current cursor position */
@@ -15,6 +20,7 @@ export interface EditorState {
 
   // Actions
   setSourceCode: (code: string) => void;
+  setLanguage: (language: EditorLanguage) => void;
   toggleBreakpoint: (line: number) => void;
   setBreakpoints: (lines: number[]) => void;
   clearBreakpoints: () => void;
@@ -24,8 +30,11 @@ export interface EditorState {
   loadSample: (id: string) => void;
 }
 
+const defaultSampleId = getDefaultSampleId();
+
 export const useEditorStore = create<EditorState>((set) => ({
-  sourceCode: getSampleSource(getDefaultSampleId()),
+  sourceCode: getSampleSource(defaultSampleId),
+  language: getSample(defaultSampleId)?.metadata.language ?? 'lira',
   breakpoints: new Set(),
   cursorPosition: { line: 1, column: 1 },
   highlightedLine: null,
@@ -34,6 +43,8 @@ export const useEditorStore = create<EditorState>((set) => ({
   // Note: Store is exposed on window for E2E testing (see bottom of file)
 
   setSourceCode: (code) => set({ sourceCode: code, isDirty: true }),
+
+  setLanguage: (language) => set({ language }),
 
   toggleBreakpoint: (line) => set((state) => {
     const newBreakpoints = new Set(state.breakpoints);
@@ -57,6 +68,7 @@ export const useEditorStore = create<EditorState>((set) => ({
 
   loadSample: (id) => set({
     sourceCode: getSampleSource(id),
+    language: getSample(id)?.metadata.language ?? 'lira',
     isDirty: false,
     breakpoints: new Set(),
     highlightedLine: null,

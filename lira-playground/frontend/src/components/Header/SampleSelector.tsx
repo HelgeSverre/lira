@@ -1,11 +1,11 @@
 import { useEditorStore } from '../../stores/editorStore';
 import { useUiStore } from '../../stores/uiStore';
-import { getSamplesByCategory } from '../../samples';
+import { getSample, getSamplesByCategory } from '../../samples';
 import './SampleSelector.css';
 
 export function SampleSelector() {
   const { loadSample } = useEditorStore();
-  const { selectedSample, setSelectedSample } = useUiStore();
+  const { selectedSample, setSelectedSample, activeOutputTab, setActiveOutputTab } = useUiStore();
 
   const samplesByCategory = getSamplesByCategory();
 
@@ -13,6 +13,12 @@ export function SampleSelector() {
     const id = e.target.value;
     setSelectedSample(id);
     loadSample(id);
+    const sample = getSample(id);
+    if (sample?.metadata.language === 'liui') {
+      setActiveOutputTab('ui');
+    } else if (activeOutputTab === 'ui') {
+      setActiveOutputTab('output');
+    }
   };
 
   return (

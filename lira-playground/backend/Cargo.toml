@@ -11,8 +11,9 @@ name = "lira-playground"
 path = "src/main.rs"
 
 [dependencies]
-# Lira compiler and VM
+# Lira compiler, UI frontend, and VM
 lirac = { path = "../../crates/lirac", features = ["serde"] }
+lira-ui = { path = "../../crates/lira-ui" }
 liravm = { path = "../../crates/liravm" }
 
 # Web framework

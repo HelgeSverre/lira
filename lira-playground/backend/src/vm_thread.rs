@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::session_handlers::handle_client_message;
+use crate::ui_session::UiSession;
 
 /// Channel buffer size for commands
 const CHANNEL_BUFFER_SIZE: usize = 32;
@@ -162,8 +163,9 @@ fn vm_thread_main(mut command_rx: mpsc::Receiver<VmCommand>) {
         .build()
         .expect("Failed to create tokio runtime in VM thread");
 
-    // Create the debug session (owns the non-Send VM)
+    // Create the debug session and optional live UI session (both own non-Send VMs)
     let mut session = new_sandboxed_session();
+    let mut ui_session: Option<UiSession> = None;
 
     rt.block_on(async {
         // Process commands until shutdown or channel close
@@ -175,7 +177,7 @@ fn vm_thread_main(mut command_rx: mpsc::Receiver<VmCommand>) {
                 } => {
                     // Handle the message with panic recovery
                     let response = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        handle_client_message(&mut session, message)
+                        handle_client_message(&mut session, &mut ui_session, message)
                     })) {
                         Ok(response) => response,
                         Err(panic_info) => {
@@ -190,8 +192,9 @@ fn vm_thread_main(mut command_rx: mpsc::Receiver<VmCommand>) {
 
                             tracing::error!("VM panic: {}", panic_msg);
 
-                            // Reset session after panic
+                            // Reset sessions after panic
                             session = new_sandboxed_session();
+                            ui_session = None;
 
                             VmResponse {
                                 messages: vec![ServerMessage::RuntimeError {
@@ -278,6 +281,88 @@ mod tests {
             "expected sandbox RuntimeError, got: {:?}",
             resp.messages
         );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn vm_thread_runs_live_liui_session_and_handles_stop_gracefully() {
+        let mut handle = VmThreadHandle::spawn();
+        let source = r#"
+script {
+    @reactive
+    class State { pub var n: int }
+    let state = State { n: 0 }
+}
+Window {
+    title: "Thread Test"
+    VBox {
+        Label { id: "lbl", text: ${"N=" + state.n} }
+        Button { id: "btn", text: "+", onClick: || state.n += 1 }
+    }
+}
+"#;
+        let run_resp = handle
+            .send_command(ClientMessage::RunUi {
+                source: source.to_string(),
+            })
+            .await
+            .expect("runUi completes");
+
+        let btn_id = run_resp
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::UiTree { snapshot } => snapshot
+                    .widgets
+                    .values()
+                    .find(|w| w.str_props.get("id").is_some_and(|v| v == "btn"))
+                    .map(|w| w.id),
+                _ => None,
+            })
+            .expect("UiTree with btn widget");
+
+        let click_resp = handle
+            .send_command(ClientMessage::UiEvent {
+                widget_id: btn_id,
+                event: "click".to_string(),
+                payload: None,
+            })
+            .await
+            .expect("uiEvent completes");
+
+        let label_text = click_resp.messages.iter().find_map(|m| match m {
+            ServerMessage::UiTree { snapshot } => snapshot
+                .widgets
+                .values()
+                .find(|w| w.str_props.get("id").is_some_and(|v| v == "lbl"))
+                .and_then(|w| w.str_props.get("text"))
+                .cloned(),
+            _ => None,
+        });
+        assert_eq!(label_text.as_deref(), Some("N=1"));
+
+        let stop_resp = handle
+            .send_command(ClientMessage::StopUi)
+            .await
+            .expect("stopUi completes");
+        assert!(matches!(
+            stop_resp.messages.as_slice(),
+            [ServerMessage::UiClosed]
+        ));
+
+        let after_stop = handle
+            .send_command(ClientMessage::UiEvent {
+                widget_id: btn_id,
+                event: "click".to_string(),
+                payload: None,
+            })
+            .await
+            .expect("uiEvent after stopUi returns error gracefully");
+        assert!(matches!(
+            after_stop.messages.as_slice(),
+            [ServerMessage::RuntimeError { message, .. }] if message.contains("No active UI session")
+        ));
 
         handle.shutdown().await;
     }

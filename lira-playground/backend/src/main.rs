@@ -5,6 +5,7 @@
 mod handlers;
 mod protocol;
 mod session_handlers;
+mod ui_session;
 mod vm_thread;
 
 use axum::{
@@ -21,6 +22,25 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() {
+    // Utility CLI mode for verifying `.liui` files without booting the HTTP server.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--check-ui") {
+        let Some(path) = args.get(2) else {
+            eprintln!("Usage: lira-playground --check-ui <file.liui>");
+            std::process::exit(1);
+        };
+        match ui_session::check_ui_file(path) {
+            Ok(()) => {
+                println!("No errors found in {path}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Initialize tracing
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
@@ -52,6 +72,7 @@ async fn main() {
         .route("/api/compile", post(handlers::compile))
         .route("/api/run", post(handlers::run))
         .route("/api/check", post(handlers::check))
+        .route("/api/check-ui", post(handlers::check_ui))
         .route("/api/step", post(handlers::step))
         .route("/ws", get(handlers::websocket))
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024)) // 5 MB

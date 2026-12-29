@@ -12,12 +12,28 @@ use liravm::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::ui_session::{UiEventPayload, UiSnapshot};
+
 /// Messages sent from client to server
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ClientMessage {
     /// Type check source code
     Check { source: String },
+    /// Type check declarative `.liui` source code
+    CheckUi { source: String },
+    /// Compile and run declarative `.liui` source code interactively
+    RunUi { source: String },
+    /// Dispatch an interactive UI event to the active `.liui` session
+    UiEvent {
+        #[serde(rename = "widgetId")]
+        widget_id: i64,
+        event: String,
+        #[serde(default)]
+        payload: Option<UiEventPayload>,
+    },
+    /// Stop and tear down the active `.liui` session
+    StopUi,
     /// Compile and run source code
     Run {
         source: String,
@@ -151,6 +167,10 @@ pub enum ServerMessage {
     },
     /// Step completed (for stepping operations)
     StepCompleted { line: u32, column: u32, ip: usize },
+    /// Live `.liui` UI tree snapshot
+    UiTree { snapshot: UiSnapshot },
+    /// Live `.liui` session closed
+    UiClosed,
     /// Variable value response
     VariableValue {
         name: String,

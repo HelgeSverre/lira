@@ -1,9 +1,9 @@
 import { useEditorStore } from '../../stores/editorStore';
 import { useCompilerStore } from '../../stores/compilerStore';
-import { compile } from '../../api/client';
+import { checkUi, compile } from '../../api/client';
 
 export function CompileButton() {
-  const { sourceCode, markClean } = useEditorStore();
+  const { sourceCode, language, markClean } = useEditorStore();
   const { status, startCompilation, setCompilationSuccess, setCompilationError } = useCompilerStore();
 
   const isCompiling = status === 'compiling';
@@ -12,6 +12,17 @@ export function CompileButton() {
     startCompilation();
 
     try {
+      if (language === 'liui') {
+        const result = await checkUi(sourceCode);
+        if (result.success && result.errors.length === 0) {
+          setCompilationSuccess(null);
+          markClean();
+        } else {
+          setCompilationError(result.errors);
+        }
+        return;
+      }
+
       const result = await compile(sourceCode);
 
       if (result.success && result.ast) {

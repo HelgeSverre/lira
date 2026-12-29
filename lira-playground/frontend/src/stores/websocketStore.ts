@@ -1,18 +1,31 @@
 /**
  * WebSocket Store
  *
- * Manages WebSocket connection for real-time debugging.
- * Handles sending client messages and dispatching server messages to other stores.
+ * Manages WebSocket connection for real-time debugging and interactive `.liui`
+ * live previews. Handles sending client messages and dispatching server
+ * messages to other stores.
  */
 
 import { create } from 'zustand';
 import { createWebSocket } from '../api/client';
-import type { ClientMessage, ServerMessage, DebugVmState, VariableInfo, ValueJson } from '../types/protocol';
+import type {
+  ClientMessage,
+  ServerMessage,
+  DebugVmState,
+  VariableInfo,
+  ValueJson,
+  UiEventPayload,
+  UiSnapshot,
+} from '../types/protocol';
 import { useVmStore } from './vmStore';
 import { useEditorStore } from './editorStore';
 import { useCompilerStore } from './compilerStore';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+export type UiSessionStatus = 'idle' | 'running' | 'closed' | 'error';
+
+/** Outbound messages queued while waiting for the WebSocket handshake. */
+const pendingMessages: ClientMessage[] = [];
 
 export interface WebSocketStoreState {
   /** WebSocket connection status */
@@ -27,6 +40,12 @@ export interface WebSocketStoreState {
   stack: ValueJson[];
   /** Error message if connection failed */
   connectionError: string | null;
+  /** Latest live declarative UI snapshot */
+  uiSnapshot: UiSnapshot | null;
+  /** Live UI session lifecycle state */
+  uiStatus: UiSessionStatus;
+  /** Last runtime error reported while a live UI session is active */
+  uiError: string | null;
 
   // Actions
   connect: () => void;
@@ -34,6 +53,16 @@ export interface WebSocketStoreState {
   send: (message: ClientMessage) => void;
   /** Start a debug session with source code */
   startDebug: (source: string, breakpoints: number[], fiberMode?: boolean) => void;
+  /** Launch a live interactive `.liui` preview session */
+  runUi: (source: string) => void;
+  /** Type check a `.liui` buffer over WebSocket */
+  checkUi: (source: string) => void;
+  /** Dispatch a widget or window event to the active `.liui` session */
+  sendUiEvent: (widgetId: number, event: string, payload?: UiEventPayload) => void;
+  /** Stop the active `.liui` session */
+  stopUi: () => void;
+  /** Clear the displayed UI runtime error banner */
+  clearUiError: () => void;
   /** Continue execution */
   continueExecution: () => void;
   /** Step operations */
@@ -50,150 +79,204 @@ export interface WebSocketStoreState {
   setBreakpoints: (breakpoints: number[]) => void;
 }
 
-export const useWebSocketStore = create<WebSocketStoreState>((set, get) => ({
-  connectionStatus: 'disconnected',
-  socket: null,
-  debugState: null,
-  locals: [],
-  stack: [],
-  connectionError: null,
-
-  connect: () => {
-    const { socket, connectionStatus } = get();
-
-    // Don't reconnect if already connected/connecting
-    if (socket && (connectionStatus === 'connected' || connectionStatus === 'connecting')) {
-      return;
-    }
-
-    set({ connectionStatus: 'connecting', connectionError: null });
-
-    try {
-      const ws = createWebSocket();
-
-      ws.onopen = () => {
-        set({ connectionStatus: 'connected', socket: ws });
-        console.log('WebSocket connected');
-      };
-
-      ws.onclose = () => {
-        set({ connectionStatus: 'disconnected', socket: null });
-        console.log('WebSocket disconnected');
-      };
-
-      ws.onerror = (event) => {
-        console.error('WebSocket error:', event);
-        set({
-          connectionStatus: 'error',
-          connectionError: 'Failed to connect to server',
-        });
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const message: ServerMessage = JSON.parse(event.data);
-          handleServerMessage(message, set);
-        } catch (error) {
-          console.error('Failed to parse WebSocket message:', error);
-        }
-      };
-
-      set({ socket: ws });
-    } catch (error) {
-      console.error('Failed to create WebSocket:', error);
-      set({
-        connectionStatus: 'error',
-        connectionError: 'Failed to create WebSocket connection',
-      });
-    }
-  },
-
-  disconnect: () => {
-    const { socket } = get();
-    if (socket) {
-      socket.close();
-      set({ socket: null, connectionStatus: 'disconnected' });
-    }
-  },
-
-  send: (message: ClientMessage) => {
-    const { socket, connectionStatus } = get();
+export const useWebSocketStore = create<WebSocketStoreState>((set, get) => {
+  const sendWhenConnected = (message: ClientMessage) => {
+    const { socket, connectionStatus, connect } = get();
     if (socket && connectionStatus === 'connected') {
       socket.send(JSON.stringify(message));
-    } else {
-      console.warn('Cannot send message: WebSocket not connected');
+      return;
     }
-  },
+    pendingMessages.push(message);
+    connect();
+  };
 
-  startDebug: (source: string, breakpoints: number[], fiberMode = false) => {
-    const { send, connect, connectionStatus } = get();
+  return {
+    connectionStatus: 'disconnected',
+    socket: null,
+    debugState: null,
+    locals: [],
+    stack: [],
+    connectionError: null,
+    uiSnapshot: null,
+    uiStatus: 'idle',
+    uiError: null,
 
-    // Ensure we're connected
-    if (connectionStatus !== 'connected') {
-      connect();
-      // Wait for connection, then send
-      const checkAndSend = () => {
-        const { connectionStatus: status, send: sendFn } = get();
-        if (status === 'connected') {
-          // Send debug message with breakpoints included (no race condition)
-          sendFn({ type: 'debug', source, breakpoints, fiberMode });
-        } else if (status === 'connecting') {
-          setTimeout(checkAndSend, 100);
-        }
-      };
-      setTimeout(checkAndSend, 100);
-    } else {
-      // Already connected - send debug message with breakpoints included
-      send({ type: 'debug', source, breakpoints, fiberMode });
-    }
-  },
+    connect: () => {
+      const { socket, connectionStatus } = get();
 
-  continueExecution: () => {
-    get().send({ type: 'continue' });
-  },
+      // Don't reconnect if already connected/connecting
+      if (socket && (connectionStatus === 'connected' || connectionStatus === 'connecting')) {
+        return;
+      }
 
-  stepLine: () => {
-    get().send({ type: 'stepLine' });
-  },
+      set({ connectionStatus: 'connecting', connectionError: null });
 
-  stepInto: () => {
-    get().send({ type: 'stepInto' });
-  },
+      try {
+        const ws = createWebSocket();
 
-  stepOver: () => {
-    get().send({ type: 'stepOver' });
-  },
+        ws.onopen = () => {
+          set({ connectionStatus: 'connected', socket: ws });
+          while (pendingMessages.length > 0) {
+            const next = pendingMessages.shift();
+            if (next && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify(next));
+            }
+          }
+        };
 
-  stepOut: () => {
-    get().send({ type: 'stepOut' });
-  },
+        ws.onclose = () => {
+          pendingMessages.length = 0;
+          set((state) => ({
+            connectionStatus: 'disconnected',
+            socket: null,
+            uiStatus: state.uiStatus === 'running' ? 'closed' : state.uiStatus,
+            uiSnapshot: state.uiSnapshot
+              ? { ...state.uiSnapshot, running: false }
+              : null,
+          }));
+        };
 
-  stepInstruction: () => {
-    get().send({ type: 'stepInstruction' });
-  },
+        ws.onerror = (event) => {
+          console.error('WebSocket error:', event);
+          pendingMessages.length = 0;
+          set({
+            connectionStatus: 'error',
+            connectionError: 'Failed to connect to server',
+            uiStatus: 'error',
+            uiError: 'Failed to connect to playground server',
+          });
+          useVmStore.getState().setError('Failed to connect to playground server');
+        };
 
-  pause: () => {
-    get().send({ type: 'pause' });
-  },
+        ws.onmessage = (event) => {
+          try {
+            const message: ServerMessage = JSON.parse(event.data);
+            handleServerMessage(message, set, get);
+          } catch (error) {
+            console.error('Failed to parse WebSocket message:', error);
+          }
+        };
 
-  stop: () => {
-    get().send({ type: 'stop' });
-    // Reset VM store
-    useVmStore.getState().reset();
-    useEditorStore.getState().setHighlightedLine(null);
-  },
+        set({ socket: ws });
+      } catch (error) {
+        console.error('Failed to create WebSocket:', error);
+        pendingMessages.length = 0;
+        set({
+          connectionStatus: 'error',
+          connectionError: 'Failed to create WebSocket connection',
+        });
+      }
+    },
 
-  setBreakpoints: (breakpoints: number[]) => {
-    get().send({ type: 'setBreakpoints', breakpoints });
-  },
-}));
+    disconnect: () => {
+      const { socket } = get();
+      pendingMessages.length = 0;
+      if (socket) {
+        socket.close();
+        set({ socket: null, connectionStatus: 'disconnected' });
+      }
+    },
+
+    send: (message: ClientMessage) => {
+      const { socket, connectionStatus } = get();
+      if (socket && connectionStatus === 'connected') {
+        socket.send(JSON.stringify(message));
+      } else {
+        console.warn('Cannot send message: WebSocket not connected');
+      }
+    },
+
+    startDebug: (source: string, breakpoints: number[], fiberMode = false) => {
+      sendWhenConnected({ type: 'debug', source, breakpoints, fiberMode });
+    },
+
+    runUi: (source: string) => {
+      set({ uiSnapshot: null, uiStatus: 'running', uiError: null });
+      sendWhenConnected({ type: 'runUi', source });
+    },
+
+    checkUi: (source: string) => {
+      sendWhenConnected({ type: 'checkUi', source });
+    },
+
+    sendUiEvent: (widgetId: number, event: string, payload?: UiEventPayload) => {
+      const message: ClientMessage =
+        payload !== undefined
+          ? { type: 'uiEvent', widgetId, event, payload }
+          : { type: 'uiEvent', widgetId, event };
+      get().send(message);
+    },
+
+    stopUi: () => {
+      const { socket, connectionStatus } = get();
+      if (socket && connectionStatus === 'connected') {
+        socket.send(JSON.stringify({ type: 'stopUi' } satisfies ClientMessage));
+      }
+      set((state) => ({
+        uiStatus: 'closed',
+        uiError: null,
+        uiSnapshot: state.uiSnapshot
+          ? { ...state.uiSnapshot, running: false }
+          : null,
+      }));
+      useVmStore.getState().reset();
+      useEditorStore.getState().setHighlightedLine(null);
+    },
+
+    clearUiError: () => set({ uiError: null }),
+
+    continueExecution: () => {
+      get().send({ type: 'continue' });
+    },
+
+    stepLine: () => {
+      get().send({ type: 'stepLine' });
+    },
+
+    stepInto: () => {
+      get().send({ type: 'stepInto' });
+    },
+
+    stepOver: () => {
+      get().send({ type: 'stepOver' });
+    },
+
+    stepOut: () => {
+      get().send({ type: 'stepOut' });
+    },
+
+    stepInstruction: () => {
+      get().send({ type: 'stepInstruction' });
+    },
+
+    pause: () => {
+      get().send({ type: 'pause' });
+    },
+
+    stop: () => {
+      get().send({ type: 'stop' });
+      // Reset VM store
+      useVmStore.getState().reset();
+      useEditorStore.getState().setHighlightedLine(null);
+    },
+
+    setBreakpoints: (breakpoints: number[]) => {
+      get().send({ type: 'setBreakpoints', breakpoints });
+    },
+  };
+});
 
 /**
  * Handle incoming server messages
  */
 function handleServerMessage(
   message: ServerMessage,
-  set: (state: Partial<WebSocketStoreState>) => void
+  set: (
+    partial:
+      | Partial<WebSocketStoreState>
+      | ((state: WebSocketStoreState) => Partial<WebSocketStoreState>)
+  ) => void,
+  get: () => WebSocketStoreState
 ) {
   const vmStore = useVmStore.getState();
   const editorStore = useEditorStore.getState();
@@ -202,14 +285,15 @@ function handleServerMessage(
   switch (message.type) {
     case 'compileSuccess':
       vmStore.setRunning();
-      if (message.ast) {
-        compilerStore.setCompilationSuccess(message.ast);
-      }
+      compilerStore.setCompilationSuccess(message.ast);
       break;
 
     case 'compileError':
       compilerStore.setCompilationError(message.errors);
       vmStore.setError(message.errors[0]?.message || 'Compilation failed');
+      if (get().uiStatus === 'running') {
+        set({ uiStatus: 'error', uiSnapshot: null });
+      }
       break;
 
     case 'output':
@@ -228,6 +312,36 @@ function handleServerMessage(
       if (message.location) {
         editorStore.setHighlightedLine(message.location.line);
       }
+      set((state) => ({
+        uiError: message.message,
+        uiStatus: state.uiSnapshot?.running ? 'running' : 'error',
+      }));
+      break;
+
+    case 'uiTree':
+      editorStore.markClean();
+      set({
+        uiSnapshot: message.snapshot,
+        uiStatus: message.snapshot.running ? 'running' : 'closed',
+        uiError: null,
+      });
+      if (message.snapshot.running) {
+        vmStore.setRunning();
+      } else {
+        vmStore.setFinished(0, 0);
+      }
+      break;
+
+    case 'uiClosed':
+      set((state) => ({
+        uiStatus: 'closed',
+        uiError: null,
+        uiSnapshot: state.uiSnapshot
+          ? { ...state.uiSnapshot, running: false }
+          : null,
+      }));
+      vmStore.reset();
+      editorStore.setHighlightedLine(null);
       break;
 
     case 'breakpointHit':
@@ -331,3 +445,5 @@ export const selectDebugState = (state: WebSocketStoreState) => state.debugState
 export const selectLocals = (state: WebSocketStoreState) => state.locals;
 
 export const selectStack = (state: WebSocketStoreState) => state.stack;
+
+export const selectUiSnapshot = (state: WebSocketStoreState) => state.uiSnapshot;

@@ -4,7 +4,7 @@ import { useVmStore, selectFibers } from '../../stores/vmStore';
 import './StatusBar.css';
 
 export function StatusBar() {
-  const { cursorPosition } = useEditorStore();
+  const { cursorPosition, language } = useEditorStore();
   const { status: compileStatus, errors } = useCompilerStore();
   const vmStore = useVmStore();
   const { executionStatus, exitCode, executionTime } = vmStore;
@@ -59,7 +59,9 @@ export function StatusBar() {
         <span className="cursor-position" data-testid="cursor-position">
           Ln {cursorPosition.line}, Col {cursorPosition.column}
         </span>
-        <span className="language" data-testid="language-indicator">Lira</span>
+        <span className="language" data-testid="language-indicator">
+          {language === 'liui' ? 'Lira UI' : 'Lira'}
+        </span>
       </div>
     </footer>
   );

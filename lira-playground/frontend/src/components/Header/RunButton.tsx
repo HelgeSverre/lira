@@ -7,7 +7,7 @@ import { compile as compileCode, run as runCode } from '../../api/client';
 import { useRef } from 'react';
 
 export function RunButton() {
-  const { sourceCode, markClean, breakpoints, setHighlightedLine } = useEditorStore();
+  const { sourceCode, language, markClean, breakpoints, setHighlightedLine } = useEditorStore();
   const { startCompilation, setCompilationSuccess, setCompilationError } = useCompilerStore();
   const {
     executionStatus,
@@ -18,7 +18,14 @@ export function RunButton() {
     appendOutput,
     reset,
   } = useVmStore();
-  const { startDebug, stop: wsStop, connectionStatus } = useWebSocketStore();
+  const {
+    startDebug,
+    runUi,
+    stopUi,
+    stop: wsStop,
+    connectionStatus,
+    uiStatus,
+  } = useWebSocketStore();
   const { fiberMode, setActiveOutputTab } = useUiStore();
 
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -33,6 +40,13 @@ export function RunButton() {
     reset();
     startExecution();
     startCompilation();
+
+    // Declarative .liui files run as live interactive WebSocket UI sessions
+    if (language === 'liui') {
+      setActiveOutputTab('ui');
+      runUi(sourceCode);
+      return;
+    }
 
     const breakpointLines = Array.from(breakpoints);
 
@@ -99,8 +113,10 @@ export function RunButton() {
   };
 
   const handleStop = () => {
-    // Stop WebSocket execution if connected
-    if (connectionStatus === 'connected') {
+    // Stop live UI session or WebSocket debug execution
+    if (language === 'liui' || uiStatus === 'running') {
+      stopUi();
+    } else if (connectionStatus === 'connected') {
       wsStop();
     }
     // Also abort any HTTP request
