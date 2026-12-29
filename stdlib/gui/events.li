@@ -1,0 +1,72 @@
+// Lira Standard Library - GUI Events Module
+// Backend-agnostic input event types for GUI applications.
+//
+// Usage:
+//   import gui.events
+//   import std.gui.events
+
+/// Mouse button identifier for pointer events.
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle
+}
+
+/// Keyboard modifier state active during an input event.
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool
+
+    /// Create a `Modifiers` value with no modifier keys pressed.
+    pub fn none() -> Modifiers {
+        return modifiers_none()
+    }
+
+    /// Return `true` if no modifier keys are held.
+    pub fn is_empty(self) -> bool {
+        return !self.shift && !self.ctrl && !self.alt && !self.meta
+    }
+}
+
+/// Create a `Modifiers` value with all modifier flags set to `false`.
+pub fn modifiers_none() -> Modifiers {
+    return Modifiers {
+        shift: false,
+        ctrl: false,
+        alt: false,
+        meta: false
+    }
+}
+
+/// Pointer/mouse input event payload.
+pub struct MouseEvent {
+    pub x: int,
+    pub y: int,
+    pub button: MouseButton,
+    pub modifiers: Modifiers
+}
+
+/// Keyboard input event payload.
+pub struct KeyEvent {
+    pub key: string,
+    pub modifiers: Modifiers,
+    pub repeat: bool
+}
+
+/// Lifecycle phase of a touch contact point.
+pub enum TouchPhase {
+    Began,
+    Moved,
+    Ended,
+    Cancelled
+}
+
+/// Touch input event payload.
+pub struct TouchEvent {
+    pub id: int,
+    pub x: int,
+    pub y: int,
+    pub phase: TouchPhase
+}
