@@ -1105,6 +1105,144 @@ fn test_lambda_with_capture_emits_makeclosure() {
     assert!(find_opcode(&bytecode, Opcode::MakeClosure));
 }
 
+#[test]
+fn test_lambda_calling_fn_with_global_mutable_emits_makeclosure_and_loadcapture() {
+    let bytecode = compile_source(
+        r#"
+            var clicks = 0
+            fn bump() {
+                clicks += 1
+            }
+            let handler = || {
+                bump()
+                null
+            }
+            handler()
+            println(clicks)
+        "#,
+    )
+    .expect("top-level lambda calling global-capturing fn should compile");
+
+    // Both the lambda and the call to `bump()` inside it emit MakeClosure.
+    assert!(count_opcode(&bytecode, Opcode::MakeClosure) >= 2);
+    assert!(find_opcode(&bytecode, Opcode::LoadCapture));
+
+    let program = liravm::bytecode::load(&bytecode).expect("bytecode should load");
+    assert!(!program.code.is_empty());
+    let (status, lines) = liravm::run_with_capture(&bytecode).expect("VM execution");
+    assert_eq!(status, 0);
+    assert_eq!(lines, vec!["1"]);
+}
+
+#[test]
+fn test_shadowed_function_name_in_lambda_does_not_capture_global_mutable() {
+    let bytecode = compile_source(
+        r#"
+            var clicks = 0
+            fn bump() {
+                clicks += 1
+            }
+            let f = |bump: int| bump + 1
+            println(f(41))
+        "#,
+    )
+    .expect("shadowed fn parameter should compile");
+
+    // Neither `bump()` nor `clicks` is referenced, so no MakeClosure should be emitted.
+    assert!(
+        !find_opcode(&bytecode, Opcode::MakeClosure),
+        "shadowed function name must not pull in function_global_captures"
+    );
+    let (status, lines) = liravm::run_with_capture(&bytecode).expect("VM execution");
+    assert_eq!(status, 0);
+    assert_eq!(lines, vec!["42"]);
+}
+
+#[test]
+fn test_lambda_reading_global_and_calling_fn_deduplicates_capture_slot() {
+    // When a lambda both reads `clicks` directly (unshadowed) and calls `bump()`,
+    // it must capture the `clicks` cell in a single slot rather than duplicating it.
+    let bytecode = compile_source(
+        r#"
+            var clicks = 0
+            fn bump() {
+                clicks += 1
+            }
+            let handler = || {
+                bump()
+                clicks
+            }
+            println(handler())
+        "#,
+    )
+    .expect("should compile");
+
+    let program = liravm::bytecode::load(&bytecode).expect("bytecode should load");
+    // Find every MakeClosure instruction in the bytecode and confirm none
+    // captures more than 1 slot for this single-global program.
+    let mut i = 0;
+    let mut closure_counts = Vec::new();
+    while i < program.code.len() {
+        let Some(op) = Opcode::from_byte(program.code[i]) else {
+            panic!("invalid opcode at offset {i}");
+        };
+        i += 1;
+        match op {
+            Opcode::MakeClosure => {
+                i += 2; // u16 offset
+                let count = program.code[i];
+                i += 1;
+                closure_counts.push(count);
+            }
+            Opcode::LoadConst
+            | Opcode::LoadLocal
+            | Opcode::StoreLocal
+            | Opcode::GetField
+            | Opcode::SetField
+            | Opcode::Jump
+            | Opcode::JumpIfFalse
+            | Opcode::JumpIfTrue => i += 2,
+            Opcode::LoadCapture
+            | Opcode::Call
+            | Opcode::TailCall
+            | Opcode::Syscall
+            | Opcode::TypeIs
+            | Opcode::Cast => i += 1,
+            Opcode::Spawn => i += 3,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        closure_counts,
+        vec![1, 1],
+        "both `bump` and `handler` should capture exactly 1 slot (no duplicate cell)"
+    );
+    let (status, lines) = liravm::run_with_capture(&bytecode).expect("VM execution");
+    assert_eq!(status, 0);
+    assert_eq!(lines, vec!["1"]);
+}
+
+#[test]
+fn test_lambda_calling_fn_still_rejects_genuinely_undefined_variable() {
+    let err = compile_source(
+        r#"
+            var clicks = 0
+            fn bump() {
+                clicks += 1
+            }
+            let handler = || {
+                bump()
+                does_not_exist
+            }
+        "#,
+    )
+    .expect_err("genuinely undefined variable inside lambda must fail compilation");
+    assert!(
+        err.contains("does_not_exist"),
+        "expected error mentioning does_not_exist, got: {err}"
+    );
+}
+
 // ==========================================================================
 // 9. BUILT-IN FUNCTION TESTS
 // ==========================================================================

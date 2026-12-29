@@ -151,13 +151,27 @@ const SYSCALL_BUILTINS: &[(&str, u8, usize)] = &[
     ("uuid_nil", 193, 0),
 ];
 
+/// A single slot in a closure or top-level function's capture environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CaptureBinding {
+    /// A lexical variable captured from an enclosing scope. When
+    /// `is_global_cell` is true, the capture slot holds a root mutable
+    /// one-element array cell rather than a plain value.
+    Lexical { name: String, is_global_cell: bool },
+    /// A root mutable cell forwarded purely to satisfy
+    /// `function_global_captures` for unshadowed top-level function references
+    /// inside this frame. Kept distinct from `Lexical` so a local, parameter,
+    /// or lexical capture shadowing the same name never collides with the
+    /// global cell needed by called functions.
+    GlobalCell(String),
+}
+
 /// Saved per-function/method codegen frame state.
 struct FrameState {
     locals: Vec<HashMap<String, u16>>,
     local_types: Vec<HashMap<String, String>>,
     next_local: u16,
-    captures: Vec<String>,
-    capture_global_mutables: HashSet<String>,
+    captures: Vec<CaptureBinding>,
     main_scope: bool,
     current_return_type: Option<Type>,
 }
@@ -203,8 +217,9 @@ pub struct CodeGenerator {
     /// resolve the full method set (own + inherited, child overrides win) when a
     /// class instance is constructed. Only classes appear here.
     class_parents: HashMap<String, Option<String>>,
-    /// Captured variables for current closure (name -> capture index)
-    captures: Vec<String>,
+    /// Captured variables and forwarded global cells for the current closure
+    /// or top-level function (slot index = capture index).
+    captures: Vec<CaptureBinding>,
     /// Mutable variables declared in the root program scope. They are lowered
     /// to one-element arrays so closures can retain a live reference while the
     /// root code continues to assign the variable.
@@ -213,18 +228,10 @@ pub struct CodeGenerator {
     /// Lambda bodies temporarily clear this so a local shadowing a global name
     /// is not mistaken for the global cell.
     main_scope: bool,
-    /// Names captured by reference by the currently generated lambda. This is
-    /// tracked separately from all root mutable names so a local shadow with
-    /// the same spelling still keeps value-capture semantics.
-    capture_global_mutables: HashSet<String>,
     /// Root mutable cells captured by free-function/method bodies. Functions
     /// are emitted as closures at call sites when this list is non-empty so
     /// their code can access the shared root cell through `LoadCapture`.
     function_global_captures: HashMap<String, Vec<String>>,
-    /// During the initial function scan, include function identifiers in the
-    /// free-name walk so root-cell captures can be propagated through helper
-    /// functions without treating those identifiers as lambda captures.
-    collecting_function_refs: bool,
     /// Function default parameter values: fn_name -> [(param_index, default_expr)]
     function_defaults: FunctionDefaults,
     /// Function parameter names (in declaration order): fn_name -> [param_name, ...].
@@ -315,9 +322,7 @@ impl CodeGenerator {
             captures: Vec::new(),
             global_mutables: HashSet::new(),
             main_scope: false,
-            capture_global_mutables: HashSet::new(),
             function_global_captures: HashMap::new(),
-            collecting_function_refs: false,
             function_defaults: HashMap::new(),
             function_param_names: HashMap::new(),
             method_params: HashMap::new(),
@@ -492,7 +497,6 @@ impl CodeGenerator {
 
         self.function_global_captures.clear();
         let mut direct_function_refs: HashMap<String, Vec<String>> = HashMap::new();
-        self.collecting_function_refs = true;
         for stmt in &program.program.statements {
             let StatementKind::FnDecl {
                 name, params, body, ..
@@ -500,25 +504,10 @@ impl CodeGenerator {
             else {
                 continue;
             };
-            let mut bound: Vec<_> = params.iter().map(|param| param.name.clone()).collect();
-            let mut captures = Vec::new();
-            for body_stmt in &body.statements {
-                self.collect_free_vars_stmt(body_stmt, &mut bound, &mut captures);
-            }
-            let function_refs = captures
-                .iter()
-                .filter(|name| {
-                    self.functions
-                        .iter()
-                        .any(|function| function.name == **name)
-                })
-                .cloned()
-                .collect();
-            captures.retain(|name| self.global_mutables.contains(name));
+            let (captures, function_refs) = self.collect_function_body_refs(params, body);
             self.function_global_captures.insert(name.clone(), captures);
             direct_function_refs.insert(name.clone(), function_refs);
         }
-        self.collecting_function_refs = false;
 
         // A function may call a helper whose body reads a root mutable. The
         // caller must capture that cell too, so construct the transitive
@@ -633,13 +622,14 @@ impl CodeGenerator {
                 self.generate_statement(stmt);
             }
         }
-        self.main_scope = false;
 
         // Auto-invoke main() as the entry point — but only if the top level
         // doesn't already call it. Writing `fn main() { ... }` followed by an
         // explicit `main()` is a common Rust/C habit; without this guard the
         // explicit call (emitted in the third pass above) plus the auto-invoke
         // would run main twice and silently double all output.
+        // Keep `main_scope` active so `emit_function_reference("main")` can
+        // bind root global mutable cells captured transitively by `main()`.
         let top_level_calls_main = program.program.statements.iter().any(|stmt| {
             let StatementKind::Expression(expr) = &stmt.kind else {
                 return false;
@@ -660,6 +650,7 @@ impl CodeGenerator {
                 }
             }
         }
+        self.main_scope = false;
 
         // Add halt at end
         self.emit_opcode(Opcode::Halt);

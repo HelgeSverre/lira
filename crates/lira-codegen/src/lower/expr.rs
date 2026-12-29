@@ -159,6 +159,15 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         let Some(value) = self.lower_expr(expr)? else {
             return Ok(None);
         };
+        // Effect-only expressions whose checker type is `void` (such as
+        // `clicks += 1` at the end of an unannotated `fn bump()`) produce an
+        // unused intermediate value in `lower_expr`. Discard it so `coerce`
+        // does not attempt to box `void` as `any`, allowing the enclosing
+        // unannotated function to fall through to its implicit `null` return
+        // just like the bytecode VM.
+        if matches!(actual, Type::Void) {
+            return Ok(None);
+        }
         self.check_value_type(value, &actual, &expr.span)?;
         Ok(Some(self.coerce(value, &actual, expected, &expr.span)?))
     }

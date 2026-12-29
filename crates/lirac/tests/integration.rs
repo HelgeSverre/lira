@@ -578,6 +578,7 @@ example_test!(test_match_binding, "match_binding.li");
 
 // Functions and closures
 example_test!(test_lambda, "lambda.li");
+example_test!(test_lambda_global_captures, "lambda_global_captures.li");
 example_test!(test_mutual_recursion, "mutual_recursion.li");
 example_test!(test_recursion_stress, "recursion_stress.li");
 example_test!(test_tail_call_regressions, "tail_call_regressions.li");

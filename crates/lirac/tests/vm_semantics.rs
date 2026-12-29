@@ -158,6 +158,412 @@ println(n)
 }
 
 #[test]
+fn top_level_lambda_calling_fn_with_global_mutable_roundtrips_and_runs() {
+    // Exact reproduction from GitHub Issue #8 plus bytecode load round-trip.
+    let source = r#"
+var clicks = 0
+
+fn bump() {
+    clicks += 1
+}
+
+let handler = || {
+    bump()
+    null
+}
+
+println(handler())
+println(clicks)
+handler()
+println(clicks)
+"#;
+    let bytecode = lirac::compile(source).expect("Issue #8 reproduction should compile");
+    let loaded = liravm::bytecode::load(&bytecode).expect("bytecode should load cleanly");
+    assert!(!loaded.code.is_empty());
+    let (code, output) = liravm::run_with_capture(&bytecode).expect("VM execution should succeed");
+    assert_eq!(code, 0);
+    assert_eq!(output, vec!["null", "1", "2"]);
+}
+
+#[test]
+fn lambda_propagates_chained_and_mutually_recursive_global_captures() {
+    let output = run_source(
+        "lambda_chained_global_captures",
+        r#"
+var x = 0
+var total = 0
+
+fn a() {
+    x += 1
+}
+
+fn b() {
+    a()
+    a()
+}
+
+fn even_step(n: int) {
+    if n > 0 {
+        total += 1
+        odd_step(n - 1)
+    }
+}
+
+fn odd_step(n: int) {
+    if n > 0 {
+        even_step(n - 1)
+    }
+}
+
+let h = || {
+    b()
+    odd_step(5)
+}
+h()
+println(x)
+println(total)
+"#,
+    );
+    assert_eq!(output, vec!["2", "2"]);
+}
+
+#[test]
+fn nested_lambdas_propagate_global_captures_arbitrarily_deep() {
+    let output = run_source(
+        "nested_lambdas_global_captures",
+        r#"
+var clicks = 0
+
+fn bump() {
+    clicks += 1
+}
+
+let outer = || {
+    let mid = || {
+        let inner = || bump()
+        inner()
+    }
+    mid()
+}
+
+outer()
+outer()
+println(clicks)
+"#,
+    );
+    assert_eq!(output, vec!["2"]);
+}
+
+#[test]
+fn lambda_referencing_global_capturing_fn_as_value_works() {
+    let output = run_source(
+        "lambda_fn_as_value_global_captures",
+        r#"
+var clicks = 0
+
+fn bump() {
+    clicks += 1
+}
+
+fn run_twice(f: fn() -> void) {
+    f()
+    f()
+}
+
+let get_bump = || bump
+let f = get_bump()
+f()
+println(clicks)
+
+let invoke = || run_twice(bump)
+invoke()
+println(clicks)
+"#,
+    );
+    assert_eq!(output, vec!["1", "3"]);
+}
+
+#[test]
+fn lambda_inside_top_level_fn_propagates_global_captures() {
+    let output = run_source(
+        "lambda_inside_fn_global_captures",
+        r#"
+var clicks = 0
+
+fn bump() {
+    clicks += 1
+}
+
+fn make_only_call() -> fn() -> void {
+    return || bump()
+}
+
+fn make_call_and_read() -> fn() -> int {
+    return || {
+        bump()
+        clicks
+    }
+}
+
+let h1 = make_only_call()
+h1()
+println(clicks)
+
+let h2 = make_call_and_read()
+println(h2())
+println(h2())
+println(clicks)
+"#,
+    );
+    assert_eq!(output, vec!["1", "2", "3", "3"]);
+}
+
+#[test]
+fn spawn_forms_calling_global_capturing_fn_work_at_top_level_and_in_lambdas() {
+    let output = run_source(
+        "spawn_global_captures",
+        r#"
+var clicks = 0
+
+fn bump_and_signal(done: Channel<int>) {
+    clicks += 1
+    send(done, clicks)
+}
+
+fn bump() {
+    clicks += 1
+}
+
+let done = chan(4)
+
+// Direct spawn call
+spawn bump_and_signal(done)
+println(recv(done))
+
+// Spawn block expression
+spawn { bump_and_signal(done) }
+println(recv(done))
+
+// Spawn inside a top-level lambda
+let launcher = || {
+    spawn bump_and_signal(done)
+    spawn { bump_and_signal(done) }
+}
+launcher()
+println(recv(done))
+println(recv(done))
+
+// Spawn with lambda operand compiles and executes cleanly
+spawn || bump()
+fiber_yield()
+println(clicks)
+"#,
+    );
+    assert_eq!(output, vec!["1", "2", "3", "4", "4"]);
+}
+
+#[test]
+fn shadowing_global_mutable_name_keeps_bump_bound_to_real_global_cell() {
+    let output = run_source(
+        "shadow_global_mutable_name",
+        r#"
+var clicks = 0
+
+fn bump() {
+    clicks += 1
+}
+
+// 1. Lambda parameter shadows global mutable
+let f_param = |clicks: int| {
+    bump()
+    clicks
+}
+println(f_param(10))
+println(clicks)
+
+// 2. Inner local inside lambda shadows global mutable
+let f_local = || {
+    let clicks = 20
+    bump()
+    clicks
+}
+println(f_local())
+println(clicks)
+
+// 3. Enclosing block in main_scope shadows global mutable while lambda reads local + calls bump
+{
+    let clicks = 30
+    let f_block = || {
+        bump()
+        clicks
+    }
+    println(f_block())
+}
+println(clicks)
+
+// 4. Top-level fn parameter shadows global mutable, both direct call and returned lambda
+fn call_direct(clicks: int) -> int {
+    bump()
+    return clicks
+}
+println(call_direct(40))
+println(clicks)
+
+fn make_shadowing(clicks: int) -> fn() -> int {
+    return || {
+        bump()
+        clicks
+    }
+}
+let f_from_fn = make_shadowing(50)
+println(f_from_fn())
+println(clicks)
+
+// 5. Outer lambda parameter shadows global mutable, inner lambda reads param + calls bump
+let f_outer = |clicks: int| {
+    let inner = || {
+        bump()
+        clicks
+    }
+    inner()
+}
+println(f_outer(60))
+println(clicks)
+
+// 6. Read real global before shadowing it in the same lambda, then call bump
+let f_before_shadow = || {
+    let before = clicks
+    let clicks = 100
+    bump()
+    before + clicks
+}
+println(f_before_shadow())
+println(clicks)
+"#,
+    );
+    assert_eq!(
+        output,
+        vec!["10", "1", "20", "2", "30", "3", "40", "4", "50", "5", "60", "6", "106", "7"]
+    );
+}
+
+#[test]
+fn shadowing_function_name_does_not_capture_or_call_global_fn() {
+    let output = run_source(
+        "shadow_fn_name_in_lambda",
+        r#"
+var clicks = 0
+
+fn bump() {
+    clicks += 1
+}
+
+let f_param = |bump: int| bump + 1
+println(f_param(41))
+
+let f_local = || {
+    let bump = 99
+    bump
+}
+println(f_local())
+
+fn run_callback(bump: fn() -> void) {
+    let h = || bump()
+    h()
+}
+
+run_callback(|| {
+    println("other")
+})
+println(clicks)
+
+run_callback(bump)
+println(clicks)
+
+let outer = |bump: int| {
+    let mid = || {
+        let inner = || bump + 2
+        inner()
+    }
+    mid()
+}
+println(outer(5))
+println(clicks)
+"#,
+    );
+    assert_eq!(output, vec!["42", "99", "other", "0", "1", "7", "1"]);
+}
+
+#[test]
+fn lambda_calling_fn_with_default_arg_referencing_global_capturing_fn() {
+    let output = run_source(
+        "lambda_default_arg_global_capture",
+        r#"
+var clicks = 0
+
+fn next_click() -> int {
+    clicks += 1
+    return clicks
+}
+
+fn take(v: int = next_click()) -> int {
+    return v
+}
+
+let handler = || take()
+println(handler())
+println(handler())
+println(clicks)
+"#,
+    );
+    assert_eq!(output, vec!["1", "2", "2"]);
+}
+
+#[test]
+fn auto_invoked_main_calling_lambda_that_calls_global_capturing_fn() {
+    let output = run_source(
+        "auto_main_lambda_global_capture",
+        r#"
+var clicks = 0
+
+fn bump() {
+    clicks += 1
+}
+
+fn main() {
+    let handler = || {
+        bump()
+        null
+    }
+    handler()
+    handler()
+    println(clicks)
+}
+"#,
+    );
+    assert_eq!(output, vec!["2"]);
+}
+
+#[test]
+fn lambda_with_global_capture_still_rejects_undefined_variable() {
+    let source = r#"
+var clicks = 0
+fn bump() {
+    clicks += 1
+}
+let handler = || {
+    bump()
+    missing_var
+}
+"#;
+    let error = lirac::compile(source).expect_err("undefined variable must still fail");
+    assert!(
+        error.contains("missing_var"),
+        "expected diagnostic mentioning missing_var, got: {error}"
+    );
+}
+
+#[test]
 fn direct_child_runtime_error_propagates_with_child_context() {
     let source = r#"
 fn worker() {

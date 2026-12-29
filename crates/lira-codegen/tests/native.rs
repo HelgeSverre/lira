@@ -3404,6 +3404,66 @@ fn a_captured_name_shadowed_inside_the_body_is_not_captured() {
     );
 }
 
+#[test]
+fn top_level_lambdas_calling_fns_with_global_mutables_work_natively() {
+    assert_lines(
+        r#"
+        var clicks = 0
+
+        fn bump() {
+            clicks += 1
+        }
+
+        fn bump_twice() {
+            bump()
+            bump()
+        }
+
+        let handler = || {
+            bump()
+            null
+        }
+        handler()
+        println(clicks)
+
+        let chained = || bump_twice()
+        chained()
+        println(clicks)
+
+        let nested = || {
+            let inner = || bump()
+            inner()
+        }
+        nested()
+        println(clicks)
+
+        let get_bump = || bump
+        let fn_val = get_bump()
+        fn_val()
+        println(clicks)
+
+        let shadow_param = |clicks: int| {
+            bump()
+            clicks
+        }
+        println(shadow_param(100))
+        println(clicks)
+
+        let shadow_fn = |bump: int| bump + 1
+        println(shadow_fn(41))
+        println(clicks)
+        "#,
+        &["1", "3", "4", "5", "100", "6", "42", "6"],
+    );
+}
+
+#[test]
+fn lambda_global_captures_example_runs_natively() {
+    let output =
+        run_native_file(&example_path("lambda_global_captures.li")).expect("native example");
+    assert_eq!(output, "1\n3\n4\n5\n6\n6\n100\n7\n200\n8\n42\n8\n");
+}
+
 // ---------------------------------------------------------------------- //
 // Optionals and Result                                                    //
 // ---------------------------------------------------------------------- //
