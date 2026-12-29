@@ -1,0 +1,22 @@
+[package]
+name = "lira-fmt"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "First-class code formatter for Lira (.li) and Lira UI (.liui) source files"
+license = "MIT"
+
+[features]
+default = ["std"]
+std = ["lirac/std", "lira-ui/std"]
+
+[dependencies]
+lirac = { path = "../lirac", default-features = false }
+lira-ui = { path = "../lira-ui", default-features = false }
+
+[dev-dependencies]
+liravm = { path = "../liravm" }
+
+[[test]]
+name = "corpus"
+required-features = ["std"]

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lira", "crates/lira-core", "crates/lira-ui", "crates/lirac", "crates/lira-codegen", "crates/liravm", "crates/lira-lsp", "crates/lira-doc", "crates/lira-spec", "crates/lira-native-runtime", "lira-playground/backend"]
+members = ["crates/lira", "crates/lira-core", "crates/lira-fmt", "crates/lira-ui", "crates/lirac", "crates/lira-codegen", "crates/liravm", "crates/lira-lsp", "crates/lira-doc", "crates/lira-spec", "crates/lira-native-runtime", "lira-playground/backend"]
 resolver = "2"
 
 [workspace.package]

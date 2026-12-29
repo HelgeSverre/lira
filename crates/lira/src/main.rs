@@ -3,6 +3,7 @@
 //! Commands:
 //!   lira run <file.li>                 Compile and execute Lira source
 //!   lira test [paths...] [--filter]    Discover and run Lira tests
+//!   lira fmt [paths...] [OPTS]         Format .li and .liui source files
 //!   lira build <file.li> [-o <out>]    Compile to a native executable
 //!   lira jit <file.li>                 Compile to native code in an isolated worker
 //!   lira compile <file.li|.liui> [-o]  Compile source or .liui to bytecode
@@ -13,6 +14,7 @@
 //!   lira --help                        Show help
 //!   lira --version                     Show version
 
+mod fmt_cmd;
 mod test_runner;
 
 use lira_core::opcode::Opcode;
@@ -48,6 +50,7 @@ fn main() {
             run_command(&args[2])
         }
         "test" => test_runner::run_command(&args[2..]),
+        "fmt" => fmt_cmd::run_command(&args[2..]),
         "build" => {
             if args.len() < 3 {
                 eprintln!("Error: Missing input file");
@@ -731,6 +734,7 @@ USAGE:
 COMMANDS:
     run <file.li>                  Compile and execute a Lira program on the bytecode VM
     test [paths...] [--filter <p>] Discover and run Lira tests
+    fmt [paths...] [OPTS]          Format .li and .liui source files
     build <file.li> [OPTS]         Compile to a standalone native executable
     jit <file.li>                  Compile to native code in an isolated worker
     compile <file.li|.liui> [OPTS] Compile source or .liui to bytecode
@@ -749,10 +753,17 @@ COMPILE OPTIONS:
 TEST OPTIONS:
     --filter <pat>                 Run only tests whose name contains <pat>
 
+FMT OPTIONS:
+    --check                        Check formatting without writing files (exit 1 if diffs)
+    --stdout                       Print formatted output to stdout (single file or '-')
+
 EXAMPLES:
     lira run examples/hello.li
     lira test
     lira test tests/ --filter math
+    lira fmt
+    lira fmt --check examples/
+    lira fmt examples/hello.li --stdout
     lira build examples/hello.li -o hello && ./hello
     lira jit examples/hello.li
     lira compile main.li -o app.lic
