@@ -77,8 +77,15 @@ impl ModuleLoader {
             return self.resolve_stdlib_path(&module_path[1..]);
         }
 
-        // Otherwise, resolve relative to source directory
-        self.resolve_relative_path(module_path)
+        // Resolve relative to source directory first, then fall back to built-in
+        // `stdlib/gui/` for `gui.*` imports (matching docs/30-standard-library.md).
+        if let Some(relative) = self.resolve_relative_path(module_path) {
+            return Some(relative);
+        }
+        if module_path[0] == "gui" {
+            return self.resolve_stdlib_path(module_path);
+        }
+        None
     }
 
     /// Resolve a stdlib module path (without the "std" prefix)
