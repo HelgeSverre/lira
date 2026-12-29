@@ -1,0 +1,88 @@
+// Lambda capture propagation for top-level functions referencing global mutables (Issue #8)
+
+var clicks = 0
+
+fn bump() {
+    clicks += 1
+}
+
+fn bump_twice() {
+    bump()
+    bump()
+}
+
+fn make_bumper() -> fn() -> int {
+    return || {
+        bump()
+        clicks
+    }
+}
+
+// 1. Direct call from top-level lambda (Issue #8 reproduction)
+let handler = || {
+    bump()
+    null
+}
+handler()
+println(clicks)
+
+// 2. Chained helper call from top-level lambda
+let chained = || bump_twice()
+chained()
+println(clicks)
+
+// 3. Nested lambdas calling a global-capturing function
+let nested = || {
+    let inner = || bump()
+    inner()
+}
+nested()
+println(clicks)
+
+// 4. Function referenced as a value inside a lambda
+let get_bump = || bump
+let fn_val = get_bump()
+fn_val()
+println(clicks)
+
+// 5. Lambda returned from a top-level function
+let from_fn = make_bumper()
+println(from_fn())
+println(clicks)
+
+// 6. Shadowing the global mutable name in a lambda parameter still mutates the real global
+let shadow_param = |clicks: int| {
+    bump()
+    clicks
+}
+println(shadow_param(100))
+println(clicks)
+
+// 7. Shadowing the global mutable name in an enclosing block while lambda reads local + calls bump
+{
+    let clicks = 200
+    let shadow_block = || {
+        bump()
+        clicks
+    }
+    println(shadow_block())
+}
+println(clicks)
+
+// 8. Shadowing the function name itself does not capture or invoke the top-level function
+let shadow_fn = |bump: int| bump + 1
+println(shadow_fn(41))
+println(clicks)
+
+// @expect: 1
+// @expect: 3
+// @expect: 4
+// @expect: 5
+// @expect: 6
+// @expect: 6
+// @expect: 100
+// @expect: 7
+// @expect: 200
+// @expect: 8
+// @expect: 42
+// @expect: 8

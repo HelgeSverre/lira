@@ -69,10 +69,12 @@ impl CodeGenerator {
                         self.emit_opcode(Opcode::LoadLocal);
                         self.emit_u16(slot);
                     }
-                } else if let Some(capture_idx) = self.lookup_capture(name) {
+                } else if let Some((capture_idx, is_global_cell)) =
+                    self.lookup_lexical_capture(name)
+                {
                     // Load from closure captures
-                    if self.capture_global_mutables.contains(name) {
-                        let _ = self.emit_capture_cell_load(name);
+                    if is_global_cell {
+                        self.emit_capture_cell_load_at(capture_idx);
                     } else {
                         self.emit_opcode(Opcode::LoadCapture);
                         self.emit_u8(capture_idx);
@@ -1138,11 +1140,8 @@ impl CodeGenerator {
                             self.emit_opcode(Opcode::StoreLocal);
                             self.emit_u16(slot);
                         }
-                    } else if self.capture_global_mutables.contains(name) {
-                        if !self.emit_capture_cell_store(name) {
-                            self.errors
-                                .push(CodegenError::UndefinedVariable { name: name.clone() });
-                        }
+                    } else if let Some((capture_idx, true)) = self.lookup_lexical_capture(name) {
+                        self.emit_capture_cell_store_at(capture_idx);
                     } else {
                         self.errors
                             .push(CodegenError::UndefinedVariable { name: name.clone() });
@@ -1276,11 +1275,9 @@ impl CodeGenerator {
                                 self.emit_opcode(Opcode::StoreLocal);
                                 self.emit_u16(slot);
                             }
-                        } else if self.capture_global_mutables.contains(name) {
-                            if !self.emit_capture_cell_store(name) {
-                                self.errors
-                                    .push(CodegenError::UndefinedVariable { name: name.clone() });
-                            }
+                        } else if let Some((capture_idx, true)) = self.lookup_lexical_capture(name)
+                        {
+                            self.emit_capture_cell_store_at(capture_idx);
                         } else {
                             self.errors
                                 .push(CodegenError::UndefinedVariable { name: name.clone() });

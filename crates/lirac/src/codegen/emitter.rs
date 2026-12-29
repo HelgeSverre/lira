@@ -1,6 +1,6 @@
 //! Low-level bytecode emission, constant pool, scopes/locals/globals, and type helpers.
 
-use super::{CodeGenerator, ConstantKey, FrameState, InterfaceMethodSpec};
+use super::{CaptureBinding, CodeGenerator, ConstantKey, FrameState, InterfaceMethodSpec};
 use crate::ast::*;
 use crate::checker::Type;
 use crate::errors::CodegenError;
@@ -586,13 +586,18 @@ impl CodeGenerator {
         captures: Vec<String>,
         return_type: Option<Type>,
     ) -> FrameState {
-        let capture_global_mutables = captures.iter().cloned().collect();
+        let captures = captures
+            .into_iter()
+            .map(|name| CaptureBinding::Lexical {
+                name,
+                is_global_cell: true,
+            })
+            .collect();
         let prev = FrameState {
             locals: std::mem::take(&mut self.locals),
             local_types: std::mem::take(&mut self.local_types),
             next_local: self.next_local,
             captures: std::mem::take(&mut self.captures),
-            capture_global_mutables: std::mem::take(&mut self.capture_global_mutables),
             main_scope: self.main_scope,
             current_return_type: self.current_return_type.take(),
         };
@@ -600,7 +605,6 @@ impl CodeGenerator {
         self.local_types = vec![HashMap::new()];
         self.next_local = 0;
         self.captures = captures;
-        self.capture_global_mutables = capture_global_mutables;
         self.main_scope = false;
         self.current_return_type = return_type;
         prev
@@ -611,7 +615,6 @@ impl CodeGenerator {
         self.local_types = prev.local_types;
         self.next_local = prev.next_local;
         self.captures = prev.captures;
-        self.capture_global_mutables = prev.capture_global_mutables;
         self.main_scope = prev.main_scope;
         self.current_return_type = prev.current_return_type;
     }
@@ -759,21 +762,14 @@ impl CodeGenerator {
         self.emit_opcode(Opcode::ArraySet);
     }
 
-    pub(super) fn emit_capture_cell_load(&mut self, name: &str) -> bool {
-        let Some(capture_idx) = self.lookup_capture(name) else {
-            return false;
-        };
+    pub(super) fn emit_capture_cell_load_at(&mut self, capture_idx: u8) {
         self.emit_opcode(Opcode::LoadCapture);
         self.emit_u8(capture_idx);
         self.emit_zero_index();
         self.emit_opcode(Opcode::ArrayGet);
-        true
     }
 
-    pub(super) fn emit_capture_cell_store(&mut self, name: &str) -> bool {
-        let Some(capture_idx) = self.lookup_capture(name) else {
-            return false;
-        };
+    pub(super) fn emit_capture_cell_store_at(&mut self, capture_idx: u8) {
         let value_slot = self.alloc_temp();
         self.store_temp(value_slot);
         self.emit_opcode(Opcode::LoadCapture);
@@ -782,7 +778,22 @@ impl CodeGenerator {
         self.load_temp(value_slot);
         self.emit_opcode(Opcode::ArraySet);
         self.load_temp(value_slot);
-        true
+    }
+
+    /// Push the root mutable cell for `name` onto the stack without letting an
+    /// inner local, parameter, or lexical shadow of the same name hijack it.
+    pub(super) fn emit_load_global_cell(&mut self, name: &str) -> bool {
+        if let Some(slot) = self.lookup_root_global_cell_slot(name) {
+            self.emit_opcode(Opcode::LoadLocal);
+            self.emit_u16(slot);
+            true
+        } else if let Some(capture_idx) = self.lookup_global_cell_capture(name) {
+            self.emit_opcode(Opcode::LoadCapture);
+            self.emit_u8(capture_idx);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn emit_function_reference(&mut self, name: &str) {
@@ -819,13 +830,7 @@ impl CodeGenerator {
         }
 
         for capture in &captures {
-            if let Some(slot) = self.resolve_local(capture) {
-                self.emit_opcode(Opcode::LoadLocal);
-                self.emit_u16(slot);
-            } else if let Some(capture_idx) = self.lookup_capture(capture) {
-                self.emit_opcode(Opcode::LoadCapture);
-                self.emit_u8(capture_idx);
-            } else {
+            if !self.emit_load_global_cell(capture) {
                 self.errors.push(CodegenError::UndefinedVariable {
                     name: capture.clone(),
                 });
@@ -954,12 +959,53 @@ impl CodeGenerator {
         self.struct_methods.get(&owner)
     }
 
-    /// Find captured variable index (for closures)
-    pub(super) fn lookup_capture(&self, name: &str) -> Option<u8> {
+    /// Find the root-scope local slot holding the global mutable cell for
+    /// `name`, bypassing any inner block local that shadows `name`.
+    pub(super) fn lookup_root_global_cell_slot(&self, name: &str) -> Option<u16> {
+        if !self.main_scope || !self.global_mutables.contains(name) {
+            return None;
+        }
+        self.locals
+            .first()
+            .and_then(|root_scope| root_scope.get(name))
+            .copied()
+    }
+
+    /// Find a lexically captured variable's `(capture_index, is_global_cell)`.
+    /// Ignores `CaptureBinding::GlobalCell` entries so cells forwarded for
+    /// top-level function references never masquerade as lexical bindings.
+    pub(super) fn lookup_lexical_capture(&self, name: &str) -> Option<(u8, bool)> {
         self.captures
             .iter()
-            .position(|n| n == name)
-            .map(|i| i as u8)
+            .enumerate()
+            .find_map(|(i, binding)| match binding {
+                CaptureBinding::Lexical {
+                    name: bound_name,
+                    is_global_cell,
+                } if bound_name == name => Some((i as u8, *is_global_cell)),
+                _ => None,
+            })
+    }
+
+    /// Find the capture slot holding the root mutable cell for `name`.
+    /// Matches both an unshadowed `Lexical { is_global_cell: true }` capture
+    /// and a dedicated `GlobalCell` capture.
+    pub(super) fn lookup_global_cell_capture(&self, name: &str) -> Option<u8> {
+        self.captures
+            .iter()
+            .enumerate()
+            .find_map(|(i, binding)| match binding {
+                CaptureBinding::Lexical {
+                    name: bound_name,
+                    is_global_cell: true,
+                }
+                | CaptureBinding::GlobalCell(bound_name)
+                    if bound_name == name =>
+                {
+                    Some(i as u8)
+                }
+                _ => None,
+            })
     }
 
     /// Evaluate a constant expression and add to constant pool
@@ -991,11 +1037,6 @@ impl CodeGenerator {
             }
             _ => None, // Complex expressions not supported as module-level consts
         }
-    }
-
-    /// Resolve a local variable, also checking captures for closures
-    pub(super) fn resolve_local(&self, name: &str) -> Option<u16> {
-        self.lookup_local(name)
     }
 
     pub(super) fn emit_checked_u16(&mut self, value: usize, description: &str) {
