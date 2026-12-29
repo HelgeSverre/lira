@@ -14,6 +14,7 @@ mod tests;
 use crate::bytecode::Program;
 use crate::debug::{ExecutionState, PauseFlag, StepContext, StepOutcome};
 use crate::fiber::{FiberEvent, Scheduler};
+use crate::host::HostRegistry;
 use crate::runtime::{Runtime, SandboxPolicy};
 use crate::value::{ClosureData, FiberId, TupleData, Value};
 use gc::{Gc, GcCell};
@@ -220,6 +221,8 @@ pub struct VM {
     fiber_mode: bool,
     /// Runtime context for host primitives (file I/O, etc.)
     runtime: Runtime,
+    /// Dynamic registry of host-provided functions invoked by `Opcode::CallHost`.
+    host_registry: HostRegistry,
     /// Captured output (for testing)
     output: Vec<String>,
     /// Exact captured byte stream, including newline boundaries.
@@ -319,6 +322,7 @@ impl VM {
             fiber_runtime_started: false,
             io_pool: None,
             runtime: Runtime::new(),
+            host_registry: HostRegistry::new(),
             output: Vec::new(),
             output_raw: String::new(),
             output_line_open: false,
@@ -366,6 +370,47 @@ impl VM {
     /// Get the active sandbox capability policy for this VM's runtime.
     pub fn sandbox_policy(&self) -> SandboxPolicy {
         self.runtime.sandbox_policy()
+    }
+
+    /// Register a stateful (`FnMut`) host function callable via `extern fn`.
+    pub fn register_host_fn<F>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: FnMut(&mut VM, &[Value]) -> Result<Value, String> + 'static,
+    {
+        self.host_registry.register(name, f);
+    }
+
+    /// Register a re-entrant (`Fn`) host function callable via `extern fn`.
+    pub fn register_host_fn_shared<F>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: Fn(&mut VM, &[Value]) -> Result<Value, String> + 'static,
+    {
+        self.host_registry.register_shared(name, f);
+    }
+
+    /// Unregister a previously registered host function by symbol name.
+    pub fn unregister_host_fn(&mut self, name: &str) -> bool {
+        self.host_registry.unregister(name)
+    }
+
+    /// Return `true` if a host function is registered under `name`.
+    pub fn has_host_fn(&self, name: &str) -> bool {
+        self.host_registry.contains(name)
+    }
+
+    /// Access this VM's host function registry.
+    pub fn host_registry(&self) -> &HostRegistry {
+        &self.host_registry
+    }
+
+    /// Mutably access this VM's host function registry.
+    pub fn host_registry_mut(&mut self) -> &mut HostRegistry {
+        &mut self.host_registry
+    }
+
+    /// Replace this VM's host function registry.
+    pub fn set_host_registry(&mut self, registry: HostRegistry) {
+        self.host_registry = registry;
     }
 
     /// Enable output capture mode (for testing)

@@ -26,6 +26,15 @@ impl From<&Token> for Span {
     }
 }
 
+/// Declaration attribute, e.g. `@host("gui.set_text")` or `@reactive`.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Attribute {
+    pub name: String,
+    pub args: Vec<String>,
+    pub span: Span,
+}
+
 /// Generic type parameter (e.g., T in fn identity<T>)
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -77,6 +86,15 @@ pub enum StatementKind {
         body: Block,
         is_public: bool,
         is_override: bool,
+    },
+    /// External host function declaration
+    ExternFn {
+        name: String,
+        /// Namespaced host symbol name (e.g. `"gui.set_text"`). Defaults to `name`.
+        host_name: String,
+        params: Vec<Parameter>,
+        return_type: Option<TypeExpr>,
+        is_public: bool,
     },
     /// Class declaration
     ClassDecl {

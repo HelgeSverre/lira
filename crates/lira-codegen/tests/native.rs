@@ -4631,3 +4631,17 @@ fn generic_channel_substitution_and_normalized_composite_types_run() {
         &["99", "blue"],
     );
 }
+
+#[test]
+fn extern_fn_reports_clear_unsupported_error_in_native_backend() {
+    let source = r#"
+extern "gui.set_text" fn set_text(id: int, text: string)
+set_text(1, "hello")
+"#;
+    let err = lira_codegen::jit_run_in_process("extern_test.li", source)
+        .expect_err("native backend must reject VM-only extern fn cleanly");
+    assert!(
+        err.contains("extern fn set_text") && err.contains("bytecode VM"),
+        "expected clear VM-only diagnostic, got: {err}"
+    );
+}

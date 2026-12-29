@@ -310,6 +310,7 @@ impl<'a> FreeVarCollector<'a> {
             | StatementKind::Break(None)
             | StatementKind::Continue
             | StatementKind::FnDecl { .. }
+            | StatementKind::ExternFn { .. }
             | StatementKind::ClassDecl { .. }
             | StatementKind::StructDecl { .. }
             | StatementKind::EnumDecl { .. }
@@ -704,6 +705,11 @@ impl CodeGenerator {
                 .iter()
                 .find(|function| function.name == *function_name)
                 .map(|function| function.param_count as usize)
+                .or_else(|| {
+                    self.extern_fns
+                        .get(function_name)
+                        .map(|function| function.param_count as usize)
+                })
         });
         if let (Some(defaults), Some(expected_param_count)) =
             (defaults.clone(), expected_param_count)

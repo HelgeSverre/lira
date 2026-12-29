@@ -63,6 +63,10 @@ pub enum Opcode {
     /// Follows the same encoding as Call (u8 arg_count) but the callee's
     /// Return will return to the *current* frame's caller.
     TailCall = 0x62,
+    /// Invoke a host-registered function by its namespaced string symbol.
+    /// Operands: `symbol_name_const_idx: u16` (LE), `arg_count: u8`.
+    /// Stack effect: `( args... -- result )`.
+    CallHost = 0x63,
 
     // Object operations
     GetField = 0x70,
@@ -271,6 +275,7 @@ const OPCODE_TABLE: [Option<Opcode>; 256] = [
     Some(Opcode::Call),     // 0x60
     Some(Opcode::Return),   // 0x61
     Some(Opcode::TailCall), // 0x62
+    Some(Opcode::CallHost), // 0x63
     N,
     N,
     N,
@@ -282,8 +287,7 @@ const OPCODE_TABLE: [Option<Opcode>; 256] = [
     N,
     N,
     N,
-    N,
-    N, // 0x63-0x6F
+    N, // 0x64-0x6F
     // 0x70-0x7F: Objects
     Some(Opcode::GetField),      // 0x70
     Some(Opcode::SetField),      // 0x71
@@ -455,7 +459,7 @@ mod tests {
             0x30..=0x35,
             0x40..=0x49,
             0x50..=0x52,
-            0x60..=0x62,
+            0x60..=0x63,
             0x70..=0x75,
             0x80..=0x87,
             0x90..=0x92,

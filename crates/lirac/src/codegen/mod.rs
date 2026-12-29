@@ -190,6 +190,8 @@ pub struct CodeGenerator {
     pending_closure_patches: Vec<(usize, String)>,
     /// Function table
     functions: Vec<FunctionInfo>,
+    /// External host function declarations: Lira name -> host symbol metadata.
+    extern_fns: HashMap<String, ExternFnInfo>,
     /// Current function being compiled
     #[allow(dead_code)]
     current_function: Option<usize>,
@@ -280,6 +282,15 @@ struct FunctionInfo {
     local_count: u16,
 }
 
+/// External host function information for `Opcode::CallHost` lowering
+struct ExternFnInfo {
+    host_name: String,
+    param_count: u8,
+    /// Code offset of the lazily-emitted synthetic thunk when referenced as a
+    /// first-class function value.
+    thunk_offset: Option<usize>,
+}
+
 #[derive(Clone)]
 struct InterfaceMethodSpec {
     name: String,
@@ -308,6 +319,7 @@ impl CodeGenerator {
             pending_func_patches: Vec::new(),
             pending_closure_patches: Vec::new(),
             functions: Vec::new(),
+            extern_fns: HashMap::new(),
             current_function: None,
             locals: vec![HashMap::new()],
             local_types: vec![HashMap::new()],
@@ -417,6 +429,44 @@ impl CodeGenerator {
                     }
                     // Record parameter names so named arguments can be reordered
                     // into positional order at call sites.
+                    self.function_param_names.insert(
+                        name.clone(),
+                        params.iter().map(|p| p.name.clone()).collect(),
+                    );
+                }
+                StatementKind::ExternFn {
+                    name,
+                    host_name,
+                    params,
+                    ..
+                } => {
+                    let Ok(param_count) = u8::try_from(params.len()) else {
+                        self.errors.push(CodegenError::GenericError {
+                            message: format!(
+                                "Extern function '{}' has too many parameters: {} (maximum is {})",
+                                name,
+                                params.len(),
+                                u8::MAX
+                            ),
+                        });
+                        continue;
+                    };
+                    self.extern_fns.insert(
+                        name.clone(),
+                        ExternFnInfo {
+                            host_name: host_name.clone(),
+                            param_count,
+                            thunk_offset: None,
+                        },
+                    );
+                    let defaults: Vec<(usize, Expression)> = params
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| p.default.clone().map(|d| (i, d)))
+                        .collect();
+                    if !defaults.is_empty() {
+                        self.function_defaults.insert(name.clone(), defaults);
+                    }
                     self.function_param_names.insert(
                         name.clone(),
                         params.iter().map(|p| p.name.clone()).collect(),
@@ -615,6 +665,7 @@ impl CodeGenerator {
             if !matches!(
                 &stmt.kind,
                 StatementKind::FnDecl { .. }
+                    | StatementKind::ExternFn { .. }
                     | StatementKind::StructDecl { .. }
                     | StatementKind::ImplDecl { .. }
                     | StatementKind::ClassDecl { .. }

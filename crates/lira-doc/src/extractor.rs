@@ -262,6 +262,24 @@ fn build_module_doc(
                     doc,
                 ));
             }
+            StatementKind::ExternFn {
+                name,
+                host_name,
+                params,
+                return_type,
+                is_public,
+            } => {
+                let doc = find_doc_comment(comments, stmt.span.line);
+                functions.push(build_extern_function_doc(
+                    name,
+                    host_name,
+                    params,
+                    return_type.as_ref(),
+                    *is_public,
+                    stmt.span.line,
+                    doc,
+                ));
+            }
             StatementKind::StructDecl {
                 name,
                 type_params,
@@ -435,6 +453,43 @@ fn build_function_doc(
         params: param_docs,
         return_type: return_type.map(format_type),
         type_params: type_params.iter().map(format_type_param).collect(),
+        is_public,
+        line,
+    }
+}
+
+/// Build external host function documentation
+fn build_extern_function_doc(
+    name: &str,
+    host_name: &str,
+    params: &[Parameter],
+    return_type: Option<&TypeExpr>,
+    is_public: bool,
+    line: usize,
+    doc: Option<String>,
+) -> FunctionDoc {
+    let base_sig = format_function_signature(name, &[], params, return_type);
+    let signature = if host_name == name {
+        format!("extern {}", base_sig)
+    } else {
+        format!("extern \"{}\" {}", host_name, base_sig)
+    };
+    let param_docs: Vec<ParamDoc> = params
+        .iter()
+        .map(|p| ParamDoc {
+            name: p.name.clone(),
+            type_name: format_type(&p.type_ann),
+            default_value: p.default.as_ref().map(format_default_expr),
+        })
+        .collect();
+
+    FunctionDoc {
+        name: name.to_string(),
+        signature,
+        doc_comment: doc,
+        params: param_docs,
+        return_type: return_type.map(format_type),
+        type_params: Vec::new(),
         is_public,
         line,
     }
@@ -914,5 +969,33 @@ pub fn second() {
             second.doc_comment.as_deref(),
             Some("Documentation for second function")
         );
+    }
+
+    #[test]
+    fn extracts_extern_fn_docs_and_signatures() {
+        let source = "\
+// Set the text of a widget.
+@host(\"gui.set_text\")
+pub extern fn set_text(id: int, text: string = \"\")
+
+// Ping host runtime.
+extern fn ping() -> int
+";
+        let module = extract_docs("gui.li", source).expect("extraction failed");
+        let set_text = func_doc(&module, "set_text");
+        assert!(set_text.is_public);
+        assert_eq!(
+            set_text.signature,
+            "extern \"gui.set_text\" fn set_text(id: int, text: string = \"\")"
+        );
+        assert_eq!(
+            set_text.doc_comment.as_deref(),
+            Some("Set the text of a widget.")
+        );
+
+        let ping = func_doc(&module, "ping");
+        assert!(!ping.is_public);
+        assert_eq!(ping.signature, "extern fn ping() -> int");
+        assert_eq!(ping.doc_comment.as_deref(), Some("Ping host runtime."));
     }
 }

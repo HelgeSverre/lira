@@ -93,6 +93,7 @@ impl Parser {
             match &self.peek().kind {
                 TokenKind::Class
                 | TokenKind::Fn
+                | TokenKind::Extern
                 | TokenKind::Let
                 | TokenKind::Var
                 | TokenKind::For
@@ -377,11 +378,122 @@ impl Parser {
         self.errors.len()
     }
 
+    fn parse_attributes(&mut self) -> Result<Vec<Attribute>, String> {
+        let mut attrs = Vec::new();
+        while self.check(&TokenKind::At) {
+            let attr_span = self.span();
+            self.advance(); // consume '@'
+            let name = self.expect_identifier("Expected attribute name after '@'")?;
+            let mut args = Vec::new();
+            if self.match_token(&TokenKind::LParen) {
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        let arg_span = self.span();
+                        match &self.peek().kind {
+                            TokenKind::StringLiteral(s) => {
+                                args.push(s.clone());
+                                self.advance();
+                            }
+                            TokenKind::TemplateString { .. } => {
+                                return Err(format!(
+                                    "{}:{}: '@{}' attribute argument must be a plain string literal without interpolation",
+                                    arg_span.line, arg_span.column, name
+                                ));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "{}:{}: Expected string literal argument in '@{}' attribute (found {:?})",
+                                    arg_span.line, arg_span.column, name, other
+                                ));
+                            }
+                        }
+                        if !self.match_token(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.check(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                }
+                self.consume(&TokenKind::RParen, "Expected ')' after attribute arguments")?;
+            }
+            attrs.push(Attribute {
+                name,
+                args,
+                span: attr_span,
+            });
+        }
+        Ok(attrs)
+    }
+
     fn declaration(&mut self) -> Result<Statement, String> {
+        let attributes = if self.check(&TokenKind::At) {
+            self.parse_attributes()?
+        } else {
+            Vec::new()
+        };
+
+        // Validate declaration attributes. Currently only `@host("ns.symbol")` is
+        // supported; the general `Attribute` representation stays ready for future
+        // attributes (e.g. `@reactive` / `@state`).
+        let mut host_attr: Option<Attribute> = None;
+        for attr in attributes {
+            match attr.name.as_str() {
+                "host" => {
+                    if host_attr.is_some() {
+                        return Err(format!(
+                            "{}:{}: Duplicate '@host' attribute on declaration",
+                            attr.span.line, attr.span.column
+                        ));
+                    }
+                    if attr.args.len() != 1 {
+                        return Err(format!(
+                            "{}:{}: '@host' attribute expects exactly 1 string literal argument, found {}",
+                            attr.span.line,
+                            attr.span.column,
+                            attr.args.len()
+                        ));
+                    }
+                    if attr.args[0].trim().is_empty() {
+                        return Err(format!(
+                            "{}:{}: '@host' attribute symbol name cannot be empty",
+                            attr.span.line, attr.span.column
+                        ));
+                    }
+                    host_attr = Some(attr);
+                }
+                other => {
+                    return Err(format!(
+                        "{}:{}: Unknown attribute '@{}'",
+                        attr.span.line, attr.span.column, other
+                    ));
+                }
+            }
+        }
+
         let span = self.span();
 
         // Check for visibility modifier
         let is_public = self.match_token(&TokenKind::Pub);
+
+        if self.check(&TokenKind::At) {
+            let at_span = self.span();
+            return Err(format!(
+                "{}:{}: Attributes must appear before 'pub'",
+                at_span.line, at_span.column
+            ));
+        }
+
+        if self.match_token(&TokenKind::Extern) {
+            return self.extern_fn_declaration(is_public, host_attr, span);
+        }
+
+        if let Some(attr) = host_attr {
+            return Err(format!(
+                "{}:{}: '@host' attribute can only be applied to 'extern fn' declarations",
+                attr.span.line, attr.span.column
+            ));
+        }
 
         if self.match_token(&TokenKind::Let) {
             self.var_declaration(false, span)
@@ -410,6 +522,95 @@ impl Parser {
         } else {
             self.statement()
         }
+    }
+
+    fn extern_fn_declaration(
+        &mut self,
+        is_public: bool,
+        host_attr: Option<Attribute>,
+        span: Span,
+    ) -> Result<Statement, String> {
+        // Optional inline host symbol string: `extern "ns.symbol" fn name(...)`
+        let inline_host = match &self.peek().kind {
+            TokenKind::StringLiteral(s) => {
+                let sym = s.clone();
+                let str_span = self.span();
+                self.advance();
+                if sym.trim().is_empty() {
+                    return Err(format!(
+                        "{}:{}: extern host symbol name cannot be empty",
+                        str_span.line, str_span.column
+                    ));
+                }
+                Some((sym, str_span))
+            }
+            TokenKind::TemplateString { .. } => {
+                let str_span = self.span();
+                return Err(format!(
+                    "{}:{}: extern host symbol name must be a plain string literal without interpolation",
+                    str_span.line, str_span.column
+                ));
+            }
+            _ => None,
+        };
+
+        if let (Some(attr), Some((inline_name, inline_span))) = (&host_attr, &inline_host) {
+            if attr.args[0] != *inline_name {
+                return Err(format!(
+                    "{}:{}: Conflicting host symbol names: '@host(\"{}\")' and 'extern \"{}\"'",
+                    inline_span.line, inline_span.column, attr.args[0], inline_name
+                ));
+            }
+        }
+
+        self.consume(&TokenKind::Fn, "Expected 'fn' after 'extern'")?;
+
+        let name = self.expect_identifier("Expected function name")?;
+
+        if self.check(&TokenKind::Lt) {
+            let lt_span = self.span();
+            return Err(format!(
+                "{}:{}: Generic type parameters are not supported on 'extern fn' declarations",
+                lt_span.line, lt_span.column
+            ));
+        }
+
+        self.consume(&TokenKind::LParen, "Expected '(' after function name")?;
+        let params = self.parameters()?;
+        self.consume(&TokenKind::RParen, "Expected ')' after parameters")?;
+
+        let return_type = if self.match_token(&TokenKind::Arrow) {
+            Some(self.type_expr()?)
+        } else {
+            None
+        };
+
+        if self.check(&TokenKind::LBrace) || self.check(&TokenKind::FatArrow) {
+            let body_span = self.span();
+            return Err(format!(
+                "{}:{}: 'extern fn' declarations cannot have a body",
+                body_span.line, body_span.column
+            ));
+        }
+
+        // Optional trailing semicolon
+        self.match_token(&TokenKind::Semicolon);
+
+        let host_name = host_attr
+            .map(|mut attr| attr.args.remove(0))
+            .or_else(|| inline_host.map(|(sym, _)| sym))
+            .unwrap_or_else(|| name.clone());
+
+        Ok(self.stmt(
+            StatementKind::ExternFn {
+                name,
+                host_name,
+                params,
+                return_type,
+                is_public,
+            },
+            span,
+        ))
     }
 
     fn var_declaration(&mut self, mutable: bool, span: Span) -> Result<Statement, String> {
@@ -3882,5 +4083,125 @@ mod tests {
         assert_eq!(parser.current, 0);
         let tok = parser.advance();
         assert!(matches!(tok.kind, TokenKind::Eof));
+    }
+
+    #[test]
+    fn test_extern_fn_all_forms_and_optional_semicolon() {
+        let source = r#"
+extern fn ping() -> int
+pub extern fn log_msg(msg: string);
+extern "gui.set_text" fn set_text(id: int, text: string = "default")
+pub extern "math.add" fn host_add(a: int, b: int) -> int;
+@host("gui.create_window")
+extern fn create_window(title: string) -> int
+@host("gui.close") pub extern fn close_window(id: int);
+@host("net.send") extern "net.send" fn net_send(data: string) -> bool
+"#;
+        let tokens = tokenize(source).unwrap();
+        let program = parse(&tokens).expect("all extern fn forms should parse");
+        assert_eq!(program.statements.len(), 7);
+
+        let expected: &[(&str, &str, bool, usize, bool)] = &[
+            ("ping", "ping", false, 0, true),
+            ("log_msg", "log_msg", true, 1, false),
+            ("set_text", "gui.set_text", false, 2, false),
+            ("host_add", "math.add", true, 2, true),
+            ("create_window", "gui.create_window", false, 1, true),
+            ("close_window", "gui.close", true, 1, false),
+            ("net_send", "net.send", false, 1, true),
+        ];
+
+        for (stmt, &(exp_name, exp_host, exp_pub, exp_params, exp_has_ret)) in
+            program.statements.iter().zip(expected.iter())
+        {
+            match &stmt.kind {
+                StatementKind::ExternFn {
+                    name,
+                    host_name,
+                    params,
+                    return_type,
+                    is_public,
+                } => {
+                    assert_eq!(name, exp_name);
+                    assert_eq!(host_name, exp_host);
+                    assert_eq!(*is_public, exp_pub);
+                    assert_eq!(params.len(), exp_params);
+                    assert_eq!(return_type.is_some(), exp_has_ret);
+                }
+                other => panic!("expected ExternFn for {}, got {:?}", exp_name, other),
+            }
+        }
+    }
+
+    #[test]
+    fn test_extern_fn_malformed_forms_report_spans() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "extern fn bad() { return 1 }",
+                "1:17:",
+                "cannot have a body",
+            ),
+            ("extern fn bad() -> int => 1", "1:24:", "cannot have a body"),
+            ("@host extern fn bad()", "1:1:", "expects exactly 1"),
+            ("@host() extern fn bad()", "1:1:", "expects exactly 1"),
+            (r#"@host("") extern fn bad()"#, "1:1:", "cannot be empty"),
+            (r#"@host("   ") extern fn bad()"#, "1:1:", "cannot be empty"),
+            (
+                r#"@host("a", "b") extern fn bad()"#,
+                "1:1:",
+                "expects exactly 1",
+            ),
+            (
+                "@host(123) extern fn bad()",
+                "1:7:",
+                "Expected string literal",
+            ),
+            (
+                r#"@host("gui.a") extern "gui.b" fn bad()"#,
+                "1:23:",
+                "Conflicting host symbol names",
+            ),
+            (
+                r#"@host("gui.a") fn regular() {}"#,
+                "1:1:",
+                "only be applied to 'extern fn'",
+            ),
+            (
+                r#"@host("gui.a") struct S { x: int }"#,
+                "1:1:",
+                "only be applied to 'extern fn'",
+            ),
+            ("@unknown fn regular() {}", "1:1:", "Unknown attribute"),
+            (
+                r#"@unknown("x") extern fn bad()"#,
+                "1:1:",
+                "Unknown attribute",
+            ),
+            (
+                r#"@host("a") @host("a") extern fn bad()"#,
+                "1:12:",
+                "Duplicate '@host'",
+            ),
+            (r#"extern "" fn bad()"#, "1:8:", "cannot be empty"),
+            (
+                "extern fn bad<T>(x: T)",
+                "1:14:",
+                "Generic type parameters are not supported",
+            ),
+            (
+                r#"pub @host("a") extern fn bad()"#,
+                "1:5:",
+                "Attributes must appear before 'pub'",
+            ),
+        ];
+
+        for &(source, expected_span, expected_msg) in cases {
+            let tokens = tokenize(source).unwrap();
+            let err = parse(&tokens).expect_err(&format!("expected parse error for `{source}`"));
+            assert!(
+                err.contains(expected_span) && err.contains(expected_msg),
+                "source `{source}` produced unexpected error: {err} (expected span `{expected_span}` and `{expected_msg}`)"
+            );
+        }
     }
 }

@@ -217,6 +217,7 @@ impl ModuleLoader {
                 for module_stmt in &module.statements {
                     match &module_stmt.kind {
                         StatementKind::FnDecl { name, .. }
+                        | StatementKind::ExternFn { name, .. }
                         | StatementKind::StructDecl { name, .. }
                         | StatementKind::EnumDecl { name, .. }
                         | StatementKind::ClassDecl { name, .. }
@@ -651,5 +652,69 @@ println(iface.ping())
         let (status, lines) = liravm::run_with_capture(&bytecode).expect("VM execution");
         assert_eq!(status, 0);
         assert_eq!(lines, vec!["15"]);
+    }
+
+    #[test]
+    fn test_extern_fn_wildcard_and_selective_imports() {
+        let dir = TempDir::new("extern_fn_imports");
+        dir.write(
+            "host_api.li",
+            r#"
+pub extern "host.add" fn host_add(a: int, b: int) -> int
+@host("host.mul")
+pub extern fn host_mul(a: int, b: int) -> int
+"#,
+        );
+        let wildcard_main = dir.write(
+            "main_all.li",
+            r#"
+import host_api
+println(host_add(2, 3))
+println(host_mul(4, 5))
+"#,
+        );
+        let selective_main = dir.write(
+            "main_one.li",
+            r#"
+import host_api.{host_add}
+println(host_add(10, 20))
+"#,
+        );
+
+        let run_with_host = |path: &PathBuf| -> Vec<String> {
+            let src = std::fs::read_to_string(path).unwrap();
+            let bytecode = crate::compile_with_imports(path.to_str().unwrap(), &src)
+                .expect("extern fn module import should compile");
+            let mut vm = liravm::create_vm(&bytecode).expect("load bytecode");
+            vm.set_fiber_mode(true);
+            vm.set_capture_output(true);
+            vm.register_host_fn("host.add", |_vm, args| match args {
+                [liravm::Value::Int(a), liravm::Value::Int(b)] => Ok(liravm::Value::Int(a + b)),
+                _ => Err("expected (int, int)".to_string()),
+            });
+            vm.register_host_fn("host.mul", |_vm, args| match args {
+                [liravm::Value::Int(a), liravm::Value::Int(b)] => Ok(liravm::Value::Int(a * b)),
+                _ => Err("expected (int, int)".to_string()),
+            });
+            assert_eq!(vm.run().expect("VM execution"), 0);
+            vm.get_output().to_vec()
+        };
+
+        assert_eq!(run_with_host(&wildcard_main), vec!["5", "20"]);
+        assert_eq!(run_with_host(&selective_main), vec!["30"]);
+
+        // Selective import must NOT expose unselected extern fns
+        let bad_main = dir.write(
+            "main_bad.li",
+            r#"
+import host_api.{host_add}
+println(host_mul(1, 2))
+"#,
+        );
+        let bad_src = std::fs::read_to_string(&bad_main).unwrap();
+        assert!(
+            crate::compile_with_imports(bad_main.to_str().unwrap(), &bad_src).is_err(),
+            "unselected extern fn must not be imported"
+        );
     }
 }

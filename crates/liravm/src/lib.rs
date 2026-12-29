@@ -12,6 +12,7 @@ pub mod bytecode;
 pub mod debug;
 pub mod debug_session;
 pub mod fiber;
+pub mod host;
 pub mod io_pool;
 pub mod runtime;
 pub mod value;
@@ -25,6 +26,7 @@ pub use debug::{
 };
 pub use debug_session::{DebugEvent, DebugSession, SessionState};
 pub use fiber::{FiberEvent, FiberState};
+pub use host::{HostCallback, HostFn, HostRegistry, SharedHostCallback};
 pub use runtime::SandboxPolicy;
 pub use value::{ChannelId, FiberId, Value};
 pub use vm::{RuntimeError, StepResult, VM};

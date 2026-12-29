@@ -744,6 +744,7 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
 pub(super) fn describe(kind: &StatementKind) -> &'static str {
     match kind {
         StatementKind::VarDecl { .. } => "this declaration",
+        StatementKind::ExternFn { .. } => "`extern fn`",
         StatementKind::Break(_) => "`break`",
         StatementKind::Continue => "`continue`",
         _ => "this statement",

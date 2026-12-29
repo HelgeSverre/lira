@@ -1194,79 +1194,169 @@ impl TypeChecker {
     /// Register function signatures for forward references (fourth pass)
     /// This allows mutual recursion: fn a() { b() } fn b() { a() }
     pub(super) fn register_function_signature(&mut self, stmt: &Statement) {
-        if let StatementKind::FnDecl {
-            name,
-            type_params,
-            params,
-            return_type,
-            ..
-        } = &stmt.kind
-        {
-            // Set current type params for generic functions
-            let old_type_params = std::mem::replace(
-                &mut self.current_type_params,
-                type_params
-                    .iter()
-                    .map(|tp| (tp.name.clone(), tp.bounds.clone()))
-                    .collect(),
-            );
-
-            // Build the function type from params and return type
-            let param_types: Vec<Type> = params
-                .iter()
-                .map(|p| self.resolve_type_expr(&p.type_ann))
-                .collect();
-
-            // Count required parameters (those without defaults)
-            let required_count = params.iter().filter(|p| p.default.is_none()).count();
-
-            let ret_type = return_type
-                .as_ref()
-                .map(|t| self.resolve_type_expr(t))
-                .unwrap_or(Type::Any);
-
-            // Restore old type params
-            self.current_type_params = old_type_params;
-
-            // Register the function in the environment
-            let fn_ty = Type::Function {
-                params: param_types,
-                return_type: Box::new(ret_type),
-                required_params: required_count,
-            };
-            let sym_id = self.env.define(Symbol {
-                id: SymbolId(0),
-                name: name.clone(),
-                ty: fn_ty.clone(),
-                mutable: false,
-                kind: SymbolKind::Function,
-            });
-            // Link the `fn` declaration node so a cursor on the function name
-            // resolves to this binding (rename-on-definition).
-            self.record_decl(
-                sym_id,
+        match &stmt.kind {
+            StatementKind::FnDecl {
                 name,
-                fn_ty,
-                crate::sema::SymbolKind::Function,
-                stmt.id,
-            );
+                type_params,
+                params,
+                return_type,
+                ..
+            } => {
+                if self.declared_extern_fns.contains(name) {
+                    self.env.error(
+                        &stmt.span,
+                        format!(
+                            "Function '{}' conflicts with an 'extern fn' declaration of the same name",
+                            name
+                        ),
+                    );
+                    return;
+                }
+                self.declared_functions.insert(name.clone());
 
-            // Record parameter names so call sites can resolve named arguments.
-            let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-            self.env.register_fn_param_names(name, param_names);
+                // Set current type params for generic functions
+                let old_type_params = std::mem::replace(
+                    &mut self.current_type_params,
+                    type_params
+                        .iter()
+                        .map(|tp| (tp.name.clone(), tp.bounds.clone()))
+                        .collect(),
+                );
 
-            // Record which parameters have defaults so named-argument resolution
-            // can distinguish a legally-skipped defaulted slot from a missing
-            // required one.
-            let param_has_default: Vec<bool> = params.iter().map(|p| p.default.is_some()).collect();
-            self.env.register_fn_param_defaults(name, param_has_default);
+                // Build the function type from params and return type
+                let param_types: Vec<Type> = params
+                    .iter()
+                    .map(|p| self.resolve_type_expr(&p.type_ann))
+                    .collect();
 
-            // Register generic function type parameters for monomorphization
-            if !type_params.is_empty() {
-                let type_param_names: Vec<String> =
-                    type_params.iter().map(|tp| tp.name.clone()).collect();
-                self.env.register_generic_function(name, type_param_names);
+                // Count required parameters (those without defaults)
+                let required_count = params.iter().filter(|p| p.default.is_none()).count();
+
+                let ret_type = return_type
+                    .as_ref()
+                    .map(|t| self.resolve_type_expr(t))
+                    .unwrap_or(Type::Any);
+
+                // Restore old type params
+                self.current_type_params = old_type_params;
+
+                // Register the function in the environment
+                let fn_ty = Type::Function {
+                    params: param_types,
+                    return_type: Box::new(ret_type),
+                    required_params: required_count,
+                };
+                let sym_id = self.env.define(Symbol {
+                    id: SymbolId(0),
+                    name: name.clone(),
+                    ty: fn_ty.clone(),
+                    mutable: false,
+                    kind: SymbolKind::Function,
+                });
+                // Link the `fn` declaration node so a cursor on the function name
+                // resolves to this binding (rename-on-definition).
+                self.record_decl(
+                    sym_id,
+                    name,
+                    fn_ty,
+                    crate::sema::SymbolKind::Function,
+                    stmt.id,
+                );
+
+                // Record parameter names so call sites can resolve named arguments.
+                let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                self.env.register_fn_param_names(name, param_names);
+
+                // Record which parameters have defaults so named-argument resolution
+                // can distinguish a legally-skipped defaulted slot from a missing
+                // required one.
+                let param_has_default: Vec<bool> =
+                    params.iter().map(|p| p.default.is_some()).collect();
+                self.env.register_fn_param_defaults(name, param_has_default);
+
+                // Register generic function type parameters for monomorphization
+                if !type_params.is_empty() {
+                    let type_param_names: Vec<String> =
+                        type_params.iter().map(|tp| tp.name.clone()).collect();
+                    self.env.register_generic_function(name, type_param_names);
+                }
             }
+            StatementKind::ExternFn {
+                name,
+                params,
+                return_type,
+                ..
+            } => {
+                if self.declared_extern_fns.contains(name) {
+                    self.env.error(
+                        &stmt.span,
+                        format!("Duplicate 'extern fn' declaration '{}'", name),
+                    );
+                    return;
+                }
+                if self.declared_functions.contains(name) {
+                    self.env.error(
+                        &stmt.span,
+                        format!(
+                            "Extern function '{}' conflicts with an existing function declaration",
+                            name
+                        ),
+                    );
+                    return;
+                }
+                self.declared_extern_fns.insert(name.clone());
+
+                let mut seen_params = HashSet::new();
+                for param in params {
+                    if !seen_params.insert(param.name.as_str()) {
+                        self.env.error(
+                            &param.span,
+                            format!(
+                                "Duplicate parameter '{}' in extern function '{}'",
+                                param.name, name
+                            ),
+                        );
+                    }
+                }
+
+                let param_types: Vec<Type> = params
+                    .iter()
+                    .map(|p| self.resolve_type_expr(&p.type_ann))
+                    .collect();
+                let required_count = params.iter().filter(|p| p.default.is_none()).count();
+                let ret_type = return_type
+                    .as_ref()
+                    .map(|t| self.resolve_type_expr(t))
+                    .unwrap_or(Type::Void);
+
+                let fn_ty = Type::Function {
+                    params: param_types,
+                    return_type: Box::new(ret_type),
+                    required_params: required_count,
+                };
+                let sym_id = self.env.define(Symbol {
+                    id: SymbolId(0),
+                    name: name.clone(),
+                    ty: fn_ty.clone(),
+                    mutable: false,
+                    kind: SymbolKind::Function,
+                });
+                self.record_decl(
+                    sym_id,
+                    name,
+                    fn_ty,
+                    crate::sema::SymbolKind::Function,
+                    stmt.id,
+                );
+
+                let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                self.env.register_fn_param_names(name, param_names);
+
+                let param_has_default: Vec<bool> =
+                    params.iter().map(|p| p.default.is_some()).collect();
+                self.env.register_fn_param_defaults(name, param_has_default);
+            }
+            _ => {}
         }
     }
 
@@ -1609,6 +1699,56 @@ impl TypeChecker {
 
                 // Restore old type params
                 self.current_type_params = old_type_params;
+            }
+
+            StatementKind::ExternFn { name, params, .. } => {
+                if self.block_depth > 0 {
+                    self.env.error(
+                        &stmt.span,
+                        format!("Extern function '{}' must be declared at top level", name),
+                    );
+                    return;
+                }
+
+                let param_types: Vec<_> = params
+                    .iter()
+                    .map(|p| self.resolve_type_expr(&p.type_ann))
+                    .collect();
+
+                for (param, param_type) in params.iter().zip(param_types.iter()) {
+                    if let Some(default_expr) = &param.default {
+                        let default_type = self.check_expression(default_expr);
+                        if !self.types_compatible(&default_type, param_type) {
+                            self.env.record_error(CheckerError::TypeMismatchContext {
+                                context: TypeContext::DefaultValue {
+                                    param: param.name.clone(),
+                                },
+                                expected: param_type.clone(),
+                                got: default_type,
+                                span: param.span.clone(),
+                            });
+                        }
+                    }
+                }
+
+                self.env.push_scope();
+                for (param, param_type) in params.iter().zip(param_types.iter()) {
+                    let sym_id = self.env.define(Symbol {
+                        id: SymbolId(0),
+                        name: param.name.clone(),
+                        ty: param_type.clone(),
+                        mutable: false,
+                        kind: SymbolKind::Parameter,
+                    });
+                    self.record_decl(
+                        sym_id,
+                        &param.name,
+                        param_type.clone(),
+                        crate::sema::SymbolKind::Parameter,
+                        param.id,
+                    );
+                }
+                self.env.pop_scope();
             }
 
             StatementKind::Expression(expr) => {

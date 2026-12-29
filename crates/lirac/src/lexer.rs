@@ -60,6 +60,7 @@ pub enum TokenKind {
     Var,
     Const,
     Fn,
+    Extern,
     Class,
     Struct,
     Enum,
@@ -332,6 +333,7 @@ impl<'a> Lexer<'a> {
             "var" => TokenKind::Var,
             "const" => TokenKind::Const,
             "fn" => TokenKind::Fn,
+            "extern" => TokenKind::Extern,
             "class" => TokenKind::Class,
             "struct" => TokenKind::Struct,
             "enum" => TokenKind::Enum,
@@ -1206,5 +1208,19 @@ mod tests {
         assert!(matches!(&tokens[1].kind, TokenKind::Identifier(s) if s == "x"));
         assert!(matches!(tokens[2].kind, TokenKind::Eq));
         assert!(matches!(tokens[3].kind, TokenKind::IntLiteral(1)));
+    }
+
+    #[test]
+    fn test_extern_keyword_and_host_attribute_tokens() {
+        let tokens = tokenize(r#"@host("gui.set_text") pub extern fn set_text(id: int)"#).unwrap();
+        assert!(matches!(tokens[0].kind, TokenKind::At));
+        assert!(matches!(&tokens[1].kind, TokenKind::Identifier(s) if s == "host"));
+        assert!(matches!(tokens[2].kind, TokenKind::LParen));
+        assert!(matches!(&tokens[3].kind, TokenKind::StringLiteral(s) if s == "gui.set_text"));
+        assert!(matches!(tokens[4].kind, TokenKind::RParen));
+        assert!(matches!(tokens[5].kind, TokenKind::Pub));
+        assert!(matches!(tokens[6].kind, TokenKind::Extern));
+        assert!(matches!(tokens[7].kind, TokenKind::Fn));
+        assert!(matches!(&tokens[8].kind, TokenKind::Identifier(s) if s == "set_text"));
     }
 }

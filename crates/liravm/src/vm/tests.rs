@@ -3587,3 +3587,84 @@ fn call_value_reentrant_nested_frames_unwind_only_inner_frames() {
     // outer(10) = mid(10) + 1 = (100 + 10) + 1 = 111
     assert_eq!(vm.get_output(), &["111"]);
 }
+
+#[test]
+fn call_host_handles_invalid_constant_underflow_and_stack_preservation() {
+    // 1. Out-of-bounds constant index
+    let mut vm = VM::new(make_program(
+        vec![],
+        vec![Opcode::CallHost as u8, 9, 0, 0, Opcode::Halt as u8],
+    ));
+    let err = vm
+        .run()
+        .expect_err("out-of-bounds CallHost symbol constant must error");
+    assert!(err.contains("Invalid host symbol constant index"), "{err}");
+
+    // 2. Non-string constant index
+    let mut vm = VM::new(make_program(
+        vec![Value::Int(42)],
+        vec![Opcode::CallHost as u8, 0, 0, 0, Opcode::Halt as u8],
+    ));
+    let err = vm
+        .run()
+        .expect_err("non-string CallHost symbol constant must error");
+    assert!(err.contains("Invalid host symbol constant index"), "{err}");
+
+    // 3. Stack underflow when arg_count exceeds stack depth
+    let mut vm = VM::new(make_program(
+        vec![
+            Value::String(Rc::new("host.pair".to_string())),
+            Value::Int(1),
+        ],
+        vec![
+            Opcode::LoadConst as u8,
+            1,
+            0, // push only 1 arg
+            Opcode::CallHost as u8,
+            0,
+            0,
+            2, // ask for 2 args
+            Opcode::Halt as u8,
+        ],
+    ));
+    vm.register_host_fn("host.pair", |_vm, _args| Ok(Value::Null));
+    let err = vm
+        .run()
+        .expect_err("CallHost with insufficient stack arguments must underflow");
+    assert!(err.contains("Stack underflow"), "{err}");
+
+    // 4. Stack values below CallHost arguments are preserved intact
+    let mut vm = VM::new(make_program(
+        vec![
+            Value::String(Rc::new("host.sub".to_string())),
+            Value::Int(100),
+            Value::Int(30),
+            Value::Int(8),
+        ],
+        vec![
+            Opcode::LoadConst as u8,
+            1,
+            0, // sentinel 100 kept below args
+            Opcode::LoadConst as u8,
+            2,
+            0, // arg 0 = 30
+            Opcode::LoadConst as u8,
+            3,
+            0, // arg 1 = 8
+            Opcode::CallHost as u8,
+            0,
+            0,
+            2,                  // pushes 30 - 8 = 22
+            Opcode::IAdd as u8, // 100 + 22 = 122
+            Opcode::Println as u8,
+            Opcode::Halt as u8,
+        ],
+    ));
+    vm.set_capture_output(true);
+    vm.register_host_fn("host.sub", |_vm, args| match args {
+        [Value::Int(a), Value::Int(b)] => Ok(Value::Int(a - b)),
+        _ => Err("expected (int, int)".to_string()),
+    });
+    assert_eq!(vm.run().expect("CallHost stack preservation"), 0);
+    assert_eq!(vm.get_output(), &["122"]);
+}

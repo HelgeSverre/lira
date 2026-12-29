@@ -4155,3 +4155,151 @@ fn test_generic_type_param_cannot_be_satisfied_by_concrete_type() {
         "returning T for T should succeed"
     );
 }
+
+#[test]
+fn test_extern_fn_checking_positive_and_negative() {
+    // Positive: direct calls, named args, default args, void return, first-class fn values
+    assert!(
+        check_source(
+            r#"
+extern "math.add" fn add(a: int, b: int = 10) -> int
+@host("gui.notify")
+extern fn notify(msg: string)
+
+fn apply(f: fn(int, int) -> int, x: int, y: int) -> int {
+    return f(x, y)
+}
+
+let s: int = add(1, 2)
+let s2: int = add(5)
+let s3: int = add(b: 7, a: 3)
+let s4: int = apply(add, s, s2)
+let f: fn(int, int) -> int = add
+let n: fn(string) -> void = notify
+notify("ok")
+let _ = f(s3, s4)
+n("done")
+"#
+        )
+        .is_ok(),
+        "valid extern fn usages should pass type checking"
+    );
+
+    // Negative: omitted return type is Void, not int or Any
+    assert!(
+        check_source(
+            r#"
+extern fn notify(msg: string)
+let x: int = notify("hi")
+"#
+        )
+        .is_err(),
+        "assigning void extern fn result to int must fail"
+    );
+
+    // Negative: argument type mismatch
+    assert!(
+        check_source(
+            r#"
+extern fn add(a: int, b: int) -> int
+let x = add("not_int", 2)
+"#
+        )
+        .is_err(),
+        "argument type mismatch on extern fn must fail"
+    );
+
+    // Negative: arity mismatch (too few / too many)
+    assert!(
+        check_source(
+            r#"
+extern fn add(a: int, b: int) -> int
+let x = add(1)
+"#
+        )
+        .is_err(),
+        "too few arguments to extern fn must fail"
+    );
+    assert!(
+        check_source(
+            r#"
+extern fn add(a: int, b: int) -> int
+let x = add(1, 2, 3)
+"#
+        )
+        .is_err(),
+        "too many arguments to extern fn must fail"
+    );
+
+    // Negative: wrong first-class function type
+    assert!(
+        check_source(
+            r#"
+extern fn notify(msg: string)
+let f: fn(string) -> int = notify
+"#
+        )
+        .is_err(),
+        "first-class void extern fn must not match fn(string) -> int"
+    );
+
+    // Negative: duplicate extern fn declaration
+    let dup_err = check_source(
+        r#"
+extern "a.one" fn foo(x: int) -> int
+extern "a.two" fn foo(x: int) -> int
+"#,
+    )
+    .expect_err("duplicate extern fn must fail");
+    assert!(
+        dup_err.contains("Duplicate 'extern fn'"),
+        "expected duplicate extern fn diagnostic, got: {dup_err}"
+    );
+
+    // Negative: extern fn conflicts with fn (both declaration orders)
+    assert!(
+        check_source(
+            r#"
+fn foo(x: int) -> int { return x }
+extern fn foo(x: int) -> int
+"#
+        )
+        .is_err(),
+        "extern fn conflicting with earlier fn must fail"
+    );
+    assert!(
+        check_source(
+            r#"
+extern fn foo(x: int) -> int
+fn foo(x: int) -> int { return x }
+"#
+        )
+        .is_err(),
+        "fn conflicting with earlier extern fn must fail"
+    );
+
+    // Negative: extern fn inside a block
+    assert!(
+        check_source(
+            r#"
+fn wrapper() {
+    extern fn local_host() -> int
+}
+"#
+        )
+        .is_err(),
+        "nested extern fn inside a block must fail"
+    );
+
+    // Negative: default parameter type mismatch
+    assert!(
+        check_source(r#"extern fn bad_default(x: int = "wrong") -> int"#).is_err(),
+        "default value type mismatch on extern fn must fail"
+    );
+
+    // Negative: duplicate parameter name
+    assert!(
+        check_source(r#"extern fn bad_params(x: int, x: int) -> int"#).is_err(),
+        "duplicate parameter name on extern fn must fail"
+    );
+}

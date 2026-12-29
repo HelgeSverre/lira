@@ -233,6 +233,7 @@ impl VM {
             | Opcode::JumpIfFalse
             | Opcode::Call
             | Opcode::TailCall
+            | Opcode::CallHost
             | Opcode::InterfaceCall
             | Opcode::Return
             | Opcode::Halt => self.execute_control_flow(opcode),
@@ -1218,6 +1219,25 @@ impl VM {
                 let arg_count = self.read_u8()? as usize;
                 let callee = self.pop()?;
                 self.enter_call(&callee, arg_count, true)?;
+            }
+
+            Opcode::CallHost => {
+                let const_idx = self.read_u16()? as usize;
+                let arg_count = self.read_u8()? as usize;
+                let symbol_name = match self.program.constants.get(const_idx) {
+                    Some(Value::String(name)) => (**name).clone(),
+                    _ => {
+                        return Err(format!("Invalid host symbol constant index: {}", const_idx));
+                    }
+                };
+                let start = self.stack_top_start(arg_count)?;
+                let args: Vec<Value> = self.stack.drain(start..).collect();
+                let handler = self
+                    .host_registry
+                    .get(&symbol_name)
+                    .ok_or_else(|| format!("Unregistered host function: '{}'", symbol_name))?;
+                let result = handler.invoke(&symbol_name, self, &args)?;
+                self.stack.push(result);
             }
 
             Opcode::Return => {

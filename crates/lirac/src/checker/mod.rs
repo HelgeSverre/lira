@@ -49,6 +49,12 @@ pub struct TypeChecker {
     /// parameter flow) refines the entire alias group rather than only the
     /// spelling used at that call site.
     channel_alias_roots: HashMap<SymbolId, SymbolId>,
+    /// Top-level `fn` names registered during signature collection (for
+    /// detecting conflicts with `extern fn` declarations).
+    declared_functions: HashSet<String>,
+    /// Top-level `extern fn` names registered during signature collection (for
+    /// detecting duplicate or conflicting declarations).
+    declared_extern_fns: HashSet<String>,
 }
 
 impl TypeChecker {
@@ -63,6 +69,8 @@ impl TypeChecker {
             generic_instantiations: HashSet::new(),
             sema: SemanticTables::new(),
             channel_alias_roots: HashMap::new(),
+            declared_functions: HashSet::new(),
+            declared_extern_fns: HashSet::new(),
         }
     }
 

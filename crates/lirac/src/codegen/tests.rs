@@ -2136,3 +2136,87 @@ fn test_power_right_associativity_executes_to_512() {
     assert_eq!(status, 0);
     assert_eq!(lines, vec!["512"]);
 }
+
+#[test]
+fn test_extern_fn_codegen_emits_call_host_and_never_tail_call() {
+    let bytecode = compile_source(
+        r#"
+extern "math.double" fn host_double(x: int) -> int
+fn forward_return(n: int) -> int {
+    return host_double(n)
+}
+fn forward_tail(n: int) -> int {
+    host_double(n)
+}
+println(forward_return(5))
+println(forward_tail(9))
+"#,
+    )
+    .expect("compile extern fn with return/tail calls");
+
+    let program = liravm::bytecode::load(&bytecode).expect("load compiled bytecode");
+    assert!(
+        program.code.contains(&(Opcode::CallHost as u8)),
+        "compiled bytecode must contain Opcode::CallHost"
+    );
+    assert!(
+        !program.code.contains(&(Opcode::TailCall as u8)),
+        "Opcode::CallHost must never be rewritten as Opcode::TailCall"
+    );
+    assert!(
+        program
+            .constants
+            .iter()
+            .any(|c| matches!(c, liravm::Value::String(s) if s.as_str() == "math.double")),
+        "host symbol string must be interned in constant pool"
+    );
+
+    let mut vm = liravm::VM::new(program);
+    vm.set_fiber_mode(true);
+    vm.set_capture_output(true);
+    vm.register_host_fn("math.double", |_vm, args| match args {
+        [liravm::Value::Int(n)] => Ok(liravm::Value::Int(n * 2)),
+        _ => Err("expected int".to_string()),
+    });
+    assert_eq!(vm.run().expect("VM execution"), 0);
+    assert_eq!(vm.get_output(), &["10", "18"]);
+}
+
+#[test]
+fn test_extern_fn_first_class_value_reuses_single_thunk() {
+    let bytecode = compile_source(
+        r#"
+extern "math.inc" fn inc(x: int) -> int
+let f = inc
+let g = inc
+println(f(1))
+println(g(41))
+"#,
+    )
+    .expect("compile first-class extern fn");
+
+    let program = liravm::bytecode::load(&bytecode).expect("load compiled bytecode");
+    let fn_consts: Vec<usize> = program
+        .constants
+        .iter()
+        .filter_map(|c| match c {
+            liravm::Value::Function(off) => Some(*off),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fn_consts.len(),
+        1,
+        "multiple first-class references to the same extern fn should reuse one thunk"
+    );
+
+    let mut vm = liravm::VM::new(program);
+    vm.set_fiber_mode(true);
+    vm.set_capture_output(true);
+    vm.register_host_fn("math.inc", |_vm, args| match args {
+        [liravm::Value::Int(n)] => Ok(liravm::Value::Int(n + 1)),
+        _ => Err("expected int".to_string()),
+    });
+    assert_eq!(vm.run().expect("VM execution"), 0);
+    assert_eq!(vm.get_output(), &["2", "42"]);
+}
