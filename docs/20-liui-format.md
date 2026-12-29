@@ -135,7 +135,7 @@ Window {
 
 ### 2.2 Import Statements
 
-`.liui` uses Lira's dotted module-path import syntax (`import path.to.module.{Item}`), with optional `as Alias` renaming on imported items. Module paths resolve to `.li` or `.liui` files relative to the project source/UI roots (and `std.*` / `gui.*` resolve to standard/GUI libraries).
+`.liui` uses Lira's dotted module-path import syntax (`import path.to.module.{Item}`), with optional `as Alias` renaming on imported items. Module paths resolve to `.li` or `.liui` files relative to the importing file's directory (checking `<path>.liui` then `<path>/mod.liui`, with root-relative fallback for nested `.liui` libraries; `std.*` and `gui.*` always resolve to Lira standard/GUI libraries). When a `.liui` file is imported as a component or theme library, its `component`, `const`, `script`, and `.li` dependencies are merged hygienically without duplicating diamond imports or leaking unselected names, and any standalone `root` element in the imported file is ignored.
 
 #### Import Lira Module
 

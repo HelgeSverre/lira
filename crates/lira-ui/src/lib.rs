@@ -1,8 +1,9 @@
-//! Lira UI (`.liui`) frontend: lexer, AST, parser, and Lira code generator.
+//! Lira UI (`.liui`) frontend: lexer, AST, parser, multi-file loader, and
+//! Lira code generator.
 //!
 //! This crate supports `#![no_std]` with `alloc` when compiled with
 //! `--no-default-features`, making it usable both in the desktop toolchain and
-//! in embedded / OS targets.
+//! in embedded / WASM / OS targets.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -13,6 +14,7 @@ pub mod ast;
 pub mod codegen;
 pub mod error;
 pub mod lexer;
+pub mod loader;
 pub mod parser;
 
 pub use ast::{
@@ -28,4 +30,9 @@ pub use codegen::{
 };
 pub use error::{UiError, UiResult};
 pub use lexer::{tokenize, DirectiveKind, Keyword, Lexer, Token, TokenKind};
+#[cfg(feature = "std")]
+pub use loader::{compile_file_to_lira, FsUiSourceLoader};
+pub use loader::{
+    compile_to_lira_with_loader, resolve_liui_with_loader, MemoryUiSourceLoader, UiSourceLoader,
+};
 pub use parser::{parse, Parser};
