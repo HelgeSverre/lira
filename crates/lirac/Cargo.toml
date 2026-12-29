@@ -9,20 +9,132 @@ license = "MIT"
 [[bin]]
 name = "lirac"
 path = "src/main.rs"
+required-features = ["std"]
 
 [lib]
 name = "lirac"
 path = "src/lib.rs"
 
 [dependencies]
-lira-core = { path = "../lira-core" }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+lira-core = { path = "../lira-core", default-features = false }
+hashbrown = { workspace = true }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }
 
 [features]
-default = ["serde"]
+default = ["std", "serde"]
+std = ["lira-core/std", "serde?/std", "serde_json?/std"]
 serde = ["dep:serde", "dep:serde_json"]
 
 [dev-dependencies]
 liravm = { path = "../liravm" }
 proptest = "1.11.0"
+
+# Integration tests that invoke host-filesystem `*_with_imports` APIs require `std`.
+[[test]]
+name = "alias_impl_dispatch"
+required-features = ["std"]
+
+[[test]]
+name = "arithmetic_overflow"
+required-features = ["std"]
+
+[[test]]
+name = "class_upcasts"
+required-features = ["std"]
+
+[[test]]
+name = "concurrency"
+required-features = ["std"]
+
+[[test]]
+name = "concurrent_io"
+required-features = ["std"]
+
+[[test]]
+name = "control_flow_returns"
+required-features = ["std"]
+
+[[test]]
+name = "core_builtin_shadowing"
+required-features = ["std"]
+
+[[test]]
+name = "diagnostics"
+required-features = ["std"]
+
+[[test]]
+name = "differential"
+required-features = ["std"]
+
+[[test]]
+name = "effect_expression_stack"
+required-features = ["std"]
+
+[[test]]
+name = "generic_method_types"
+required-features = ["std"]
+
+[[test]]
+name = "gui_stdlib"
+required-features = ["std"]
+
+[[test]]
+name = "integration"
+required-features = ["std"]
+
+[[test]]
+name = "literal_limits"
+required-features = ["std"]
+
+[[test]]
+name = "main_entry"
+required-features = ["std"]
+
+[[test]]
+name = "mutation"
+required-features = ["std"]
+
+[[test]]
+name = "reactive_state"
+required-features = ["std"]
+
+[[test]]
+name = "robustness"
+required-features = ["std"]
+
+[[test]]
+name = "select"
+required-features = ["std"]
+
+[[test]]
+name = "select_fairness"
+required-features = ["std"]
+
+[[test]]
+name = "semantic_dispatch"
+required-features = ["std"]
+
+[[test]]
+name = "spawn_expressions"
+required-features = ["std"]
+
+[[test]]
+name = "vm_dynamic_cast_tags"
+required-features = ["std"]
+
+[[test]]
+name = "vm_semantics"
+required-features = ["std"]
+
+[[test]]
+name = "vm_struct_value_semantics"
+required-features = ["std"]
+
+[[test]]
+name = "vm_tuple_value_semantics"
+required-features = ["std"]
+
+[[test]]
+name = "vm_type_check_targets"
+required-features = ["std"]

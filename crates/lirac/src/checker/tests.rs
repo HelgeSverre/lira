@@ -1,3 +1,9 @@
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::*;
 use crate::ast::*;
 use crate::errors::{IntContext, TypeContext};
@@ -3348,10 +3354,11 @@ fn test_struct_with_impl_instance_methods() {
             let d = c.double()
             "#,
     );
-    if let Err(e) = &result {
-        eprintln!("test_struct_with_impl_instance_methods error: {}", e);
-    }
-    assert!(result.is_ok());
+    assert!(
+        result.is_ok(),
+        "test_struct_with_impl_instance_methods error: {:?}",
+        result.err()
+    );
 }
 
 #[test]

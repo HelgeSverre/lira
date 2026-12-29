@@ -1,9 +1,14 @@
 //! Pattern exhaustiveness helpers, constructor/struct pattern typing, and destructuring bindings.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{Symbol, SymbolKind, Type, TypeChecker, TypeDef, TypeDefKind};
 use crate::ast::*;
+use crate::collections::{HashMap, HashSet};
 use crate::ids::{NodeId, SymbolId};
-use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 struct PatternBindingInfo {
@@ -394,6 +399,7 @@ impl TypeChecker {
                         }
                     }
                 }
+                drop(canonical_types);
                 canonical
             }
             PatternKind::Range { start, end, .. } => {

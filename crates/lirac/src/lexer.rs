@@ -3,8 +3,11 @@
 //! Tokenizes Lira source code into a stream of tokens.
 //! See docs/lira/01-lexical-structure.md for the full specification.
 
-use std::iter::Peekable;
-use std::str::Chars;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::iter::Peekable;
+use core::str::Chars;
 
 /// A token in the Lira source
 #[derive(Debug, Clone, PartialEq)]
@@ -565,7 +568,7 @@ impl<'a> Lexer<'a> {
                 // closing brace (tracking nested `{}` so balanced braces work).
                 self.advance(); // consume $
                 self.advance(); // consume {
-                parts.push(std::mem::take(&mut value));
+                parts.push(core::mem::take(&mut value));
                 match self.scan_interpolation_source() {
                     Ok(src) => exprs.push(src),
                     Err(token) => return token,
@@ -968,6 +971,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn test_keywords() {

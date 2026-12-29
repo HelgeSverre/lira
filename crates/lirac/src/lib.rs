@@ -6,10 +6,17 @@
 //! - Type Checker: Validates types and infers missing annotations
 //! - Code Generator: Produces bytecode for the VM
 //! - Module Loader: Handles imports and multi-file compilation
+//!
+//! Supports `#![no_std]` + `alloc` when compiled with `--no-default-features`.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
 
 pub mod ast;
 pub mod checker;
 pub mod codegen;
+pub(crate) mod collections;
 pub mod errors;
 pub mod ids;
 pub mod lexer;
@@ -17,27 +24,39 @@ pub mod module_loader;
 pub mod parser;
 pub mod sema;
 
-use std::fs;
+use alloc::boxed::Box;
+#[cfg(feature = "std")]
+use alloc::format;
+use alloc::string::{String, ToString};
+#[cfg(feature = "std")]
+use alloc::vec;
+use alloc::vec::Vec;
+
+#[cfg(feature = "std")]
+pub use module_loader::FsSourceLoader;
+pub use module_loader::{MemorySourceLoader, SourceLoader};
 
 /// Compile a Lira source file to bytecode
+#[cfg(feature = "std")]
 pub fn compile_file(input: &str, output: &str) -> Result<(), String> {
     // Read source file
     let source =
-        fs::read_to_string(input).map_err(|e| format!("Failed to read {}: {}", input, e))?;
+        std::fs::read_to_string(input).map_err(|e| format!("Failed to read {}: {}", input, e))?;
 
     // Compile source with module loading support
     let bytecode = compile_with_imports(input, &source)?;
 
     // Write bytecode
-    fs::write(output, bytecode).map_err(|e| format!("Failed to write {}: {}", output, e))?;
+    std::fs::write(output, bytecode).map_err(|e| format!("Failed to write {}: {}", output, e))?;
 
     Ok(())
 }
 
 /// Check a Lira source file for errors without generating bytecode
+#[cfg(feature = "std")]
 pub fn check_file(input: &str) -> Result<(), String> {
     let source =
-        fs::read_to_string(input).map_err(|e| format!("Failed to read {}: {}", input, e))?;
+        std::fs::read_to_string(input).map_err(|e| format!("Failed to read {}: {}", input, e))?;
 
     check_with_imports(input, &source)
 }
@@ -59,8 +78,29 @@ pub fn compile(source: &str) -> Result<Vec<u8>, String> {
     Ok(bytecode)
 }
 
-/// Compile Lira source code with import resolution
+/// Compile Lira source code with import resolution backed by the host filesystem.
+#[cfg(feature = "std")]
 pub fn compile_with_imports(source_file: &str, source: &str) -> Result<Vec<u8>, String> {
+    let mut loader = module_loader::ModuleLoader::new(source_file);
+    compile_with_module_loader(source, &mut loader)
+}
+
+/// Compile Lira source code with import resolution backed by a custom [`SourceLoader`].
+pub fn compile_with_loader(
+    source_file: &str,
+    source: &str,
+    stdlib_dir: &str,
+    loader: Box<dyn SourceLoader>,
+) -> Result<Vec<u8>, String> {
+    let mut module_loader =
+        module_loader::ModuleLoader::with_loader(source_file, stdlib_dir, loader);
+    compile_with_module_loader(source, &mut module_loader)
+}
+
+fn compile_with_module_loader(
+    source: &str,
+    loader: &mut module_loader::ModuleLoader,
+) -> Result<Vec<u8>, String> {
     // Phase 1: Lexing
     let tokens = lexer::tokenize(source)?;
 
@@ -68,16 +108,13 @@ pub fn compile_with_imports(source_file: &str, source: &str) -> Result<Vec<u8>, 
     let ast = parser::parse(&tokens)?;
 
     // Phase 2.5: Process imports
-    let mut loader = module_loader::ModuleLoader::new(source_file);
     let merged_ast = loader.process_imports(&ast)?;
 
     // Phase 3: Type checking
     let checked = checker::check(&merged_ast)?;
 
     // Phase 4: Code generation
-    let bytecode = codegen::generate(&checked)?;
-
-    Ok(bytecode)
+    codegen::generate(&checked)
 }
 
 /// Check Lira source code for errors
@@ -94,8 +131,29 @@ pub fn check(source: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check Lira source code for errors with import resolution
+/// Check Lira source code for errors with import resolution backed by the host filesystem.
+#[cfg(feature = "std")]
 pub fn check_with_imports(source_file: &str, source: &str) -> Result<(), String> {
+    let mut loader = module_loader::ModuleLoader::new(source_file);
+    check_with_module_loader(source, &mut loader)
+}
+
+/// Check Lira source code for errors with import resolution backed by a custom [`SourceLoader`].
+pub fn check_with_loader(
+    source_file: &str,
+    source: &str,
+    stdlib_dir: &str,
+    loader: Box<dyn SourceLoader>,
+) -> Result<(), String> {
+    let mut module_loader =
+        module_loader::ModuleLoader::with_loader(source_file, stdlib_dir, loader);
+    check_with_module_loader(source, &mut module_loader)
+}
+
+fn check_with_module_loader(
+    source: &str,
+    loader: &mut module_loader::ModuleLoader,
+) -> Result<(), String> {
     // Phase 1: Lexing
     let tokens = lexer::tokenize(source)?;
 
@@ -103,7 +161,6 @@ pub fn check_with_imports(source_file: &str, source: &str) -> Result<(), String>
     let ast = parser::parse(&tokens)?;
 
     // Phase 2.5: Process imports
-    let mut loader = module_loader::ModuleLoader::new(source_file);
     let merged_ast = loader.process_imports(&ast)?;
 
     // Phase 3: Type checking
@@ -139,22 +196,42 @@ pub struct Analysis {
 /// is no AST to work with in that case. Type errors are surfaced as
 /// `diagnostics` on the returned [`Analysis`], whose `program`/`sema` are still
 /// populated (best-effort).
-pub fn analyze(source: &str) -> std::result::Result<Analysis, Diagnostic> {
+pub fn analyze(source: &str) -> Result<Analysis, Diagnostic> {
     let tokens = lexer::tokenize(source).map_err(|e| string_to_diagnostic(&e))?;
     let ast = parser::parse(&tokens).map_err(|e| string_to_diagnostic(&e))?;
     Ok(analyze_checked(ast))
 }
 
-/// Analyze Lira source with import resolution.
+/// Analyze Lira source with import resolution backed by the host filesystem.
 ///
 /// See [`analyze`]; additionally resolves imports relative to `source_file`.
-pub fn analyze_with_imports(
+#[cfg(feature = "std")]
+pub fn analyze_with_imports(source_file: &str, source: &str) -> Result<Analysis, Diagnostic> {
+    let mut loader = module_loader::ModuleLoader::new(source_file);
+    analyze_with_module_loader(source, &mut loader)
+}
+
+/// Analyze Lira source with import resolution backed by a custom [`SourceLoader`].
+///
+/// See [`analyze`]; additionally resolves imports relative to `source_file` and
+/// `stdlib_dir` via `loader`.
+pub fn analyze_with_loader(
     source_file: &str,
     source: &str,
-) -> std::result::Result<Analysis, Diagnostic> {
+    stdlib_dir: &str,
+    loader: Box<dyn SourceLoader>,
+) -> Result<Analysis, Diagnostic> {
+    let mut module_loader =
+        module_loader::ModuleLoader::with_loader(source_file, stdlib_dir, loader);
+    analyze_with_module_loader(source, &mut module_loader)
+}
+
+fn analyze_with_module_loader(
+    source: &str,
+    loader: &mut module_loader::ModuleLoader,
+) -> Result<Analysis, Diagnostic> {
     let tokens = lexer::tokenize(source).map_err(|e| string_to_diagnostic(&e))?;
     let ast = parser::parse(&tokens).map_err(|e| string_to_diagnostic(&e))?;
-    let mut loader = module_loader::ModuleLoader::new(source_file);
     let merged_ast = loader
         .process_imports(&ast)
         .map_err(|e| string_to_diagnostic(&e))?;
@@ -188,6 +265,7 @@ fn analyze_checked(ast: ast::Program) -> Analysis {
 /// Check Lira source (with import resolution) and return structured diagnostics
 /// instead of a flattened error string. Each checker error keeps its span, so
 /// consumers do not have to re-parse "line:column: message" text.
+#[cfg(feature = "std")]
 pub fn check_with_imports_diagnostics(source_file: &str, source: &str) -> Vec<Diagnostic> {
     // Lexing, parsing and import resolution still surface a single string error;
     // `analyze_with_imports` turns those into a single `Diagnostic`, otherwise it
@@ -219,9 +297,10 @@ fn string_to_diagnostic(error: &str) -> Diagnostic {
 }
 
 /// Parse a Lira source file and return the AST
+#[cfg(feature = "std")]
 pub fn parse_file(input: &str) -> Result<ast::Program, String> {
     let source =
-        fs::read_to_string(input).map_err(|e| format!("Failed to read {}: {}", input, e))?;
+        std::fs::read_to_string(input).map_err(|e| format!("Failed to read {}: {}", input, e))?;
 
     parse_source(&source)
 }
@@ -233,7 +312,7 @@ pub fn parse_source(source: &str) -> Result<ast::Program, String> {
 }
 
 /// Parse a Lira source file and return the AST as JSON
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "std", feature = "serde"))]
 pub fn parse_file_json(input: &str) -> Result<String, String> {
     let ast = parse_file(input)?;
     serde_json::to_string_pretty(&ast).map_err(|e| format!("Failed to serialize AST: {}", e))

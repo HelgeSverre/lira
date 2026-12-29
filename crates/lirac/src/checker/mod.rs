@@ -17,11 +17,14 @@ pub use env::{ImplMethod, Symbol, SymbolKind, TypeDef, TypeDefKind, TypeEnv};
 pub use generics::GenericInstantiation;
 pub use types::{Type, BUILTIN_RANGE_TYPE};
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::ast::Program;
+use crate::collections::{HashMap, HashSet};
 use crate::errors::CheckerError;
 use crate::ids::SymbolId;
 use crate::sema::SemanticTables;
-use std::collections::{HashMap, HashSet};
 
 /// The type checker
 pub struct TypeChecker {

@@ -1,16 +1,22 @@
 //! Free-variable analysis, lambda closure emission, and `spawn` wrapper codegen.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{
     CaptureBinding, CodeGenerator, FunctionInfo, REACTIVE_ALLOC_FN, REACTIVE_NOTIFY_FN,
     REACTIVE_TRACK_FN, SYSCALL_BUILTINS,
 };
 use crate::ast::*;
 use crate::checker::Type;
+use crate::collections::{HashMap, HashSet};
 use crate::errors::CodegenError;
 use crate::ids::NodeId;
 use lira_core::bytecode::Constant;
 use lira_core::opcode::Opcode;
-use std::collections::{HashMap, HashSet};
 
 fn push_unique(items: &mut Vec<String>, name: &str) {
     if !items.iter().any(|existing| existing == name) {
@@ -576,9 +582,9 @@ impl CodeGenerator {
         self.emit_i16(0);
         let lambda_start = self.current_offset();
 
-        let prev_locals = std::mem::take(&mut self.locals);
+        let prev_locals = core::mem::take(&mut self.locals);
         let prev_next_local = self.next_local;
-        let prev_captures = std::mem::take(&mut self.captures);
+        let prev_captures = core::mem::take(&mut self.captures);
         let prev_main_scope = self.main_scope;
         self.locals = vec![HashMap::new()];
         self.next_local = 0;

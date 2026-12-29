@@ -1,5 +1,9 @@
 //! Statement, block, function/method body, and loop code generation.
 
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 use super::{CodeGenerator, FunctionInfo, LoopContext};
 use crate::ast::*;
 use crate::checker::Type;

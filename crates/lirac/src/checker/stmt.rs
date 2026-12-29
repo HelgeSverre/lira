@@ -1,10 +1,16 @@
 //! Declaration registration, class/trait validation, and statement type checking.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{ImplMethod, Symbol, SymbolKind, Type, TypeChecker, TypeDef, TypeDefKind};
 use crate::ast::*;
+use crate::collections::{HashMap, HashSet};
 use crate::errors::{CheckerError, TypeContext};
 use crate::ids::SymbolId;
-use std::collections::{HashMap, HashSet};
 
 impl TypeChecker {
     /// Register type names for forward references (first pass)
@@ -473,7 +479,7 @@ impl TypeChecker {
                         .map(|param| (param.name.clone(), param.bounds.clone())),
                 );
                 let old_type_params =
-                    std::mem::replace(&mut self.current_type_params, type_param_scope);
+                    core::mem::replace(&mut self.current_type_params, type_param_scope);
                 let param_types = params
                     .iter()
                     .map(|param| self.resolve_type_expr(&param.type_ann))
@@ -638,7 +644,7 @@ impl TypeChecker {
                 self.current_type_name = Some(name.clone());
 
                 // Set current type params for generic structs
-                let old_type_params = std::mem::replace(
+                let old_type_params = core::mem::replace(
                     &mut self.current_type_params,
                     type_params
                         .iter()
@@ -700,7 +706,7 @@ impl TypeChecker {
             } => {
                 // Set current type params so variant payloads referencing a
                 // type param (e.g. Some(T)) resolve to an erased Type::TypeParam.
-                let old_type_params = std::mem::replace(
+                let old_type_params = core::mem::replace(
                     &mut self.current_type_params,
                     type_params
                         .iter()
@@ -746,7 +752,7 @@ impl TypeChecker {
                             m.params.first().is_some_and(|param| param.name == "self");
                         let explicit_params =
                             m.params.iter().skip(usize::from(has_explicit_receiver));
-                        let param_types: Vec<_> = std::iter::once(Type::Interface(name.clone()))
+                        let param_types: Vec<_> = core::iter::once(Type::Interface(name.clone()))
                             .chain(
                                 explicit_params
                                     .clone()
@@ -782,7 +788,7 @@ impl TypeChecker {
                         .params
                         .first()
                         .is_some_and(|param| param.name == "self");
-                    let default_mask = std::iter::once(false)
+                    let default_mask = core::iter::once(false)
                         .chain(
                             method
                                 .params
@@ -798,7 +804,7 @@ impl TypeChecker {
                     self.env.register_declared_method_param_names(
                         name,
                         &method.name,
-                        std::iter::once("self".to_string())
+                        core::iter::once("self".to_string())
                             .chain(
                                 method
                                     .params
@@ -933,7 +939,7 @@ impl TypeChecker {
                             scope.insert(tp.name.clone(), tp.bounds.clone());
                         }
                         let old_type_params =
-                            std::mem::replace(&mut self.current_type_params, scope);
+                            core::mem::replace(&mut self.current_type_params, scope);
 
                         let has_self = params.first().map(|p| p.name == "self").unwrap_or(false);
                         let param_types: Vec<_> = params
@@ -1269,7 +1275,7 @@ impl TypeChecker {
                 self.declared_functions.insert(name.clone());
 
                 // Set current type params for generic functions
-                let old_type_params = std::mem::replace(
+                let old_type_params = core::mem::replace(
                     &mut self.current_type_params,
                     type_params
                         .iter()
@@ -1523,7 +1529,7 @@ impl TypeChecker {
             .iter()
             .map(|param| (param.name.clone(), param.bounds.clone()))
             .collect();
-        let old_type_params = std::mem::replace(&mut self.current_type_params, owner_scope);
+        let old_type_params = core::mem::replace(&mut self.current_type_params, owner_scope);
 
         for method in methods {
             self.check_statement(method);
@@ -1693,7 +1699,7 @@ impl TypeChecker {
                         .map(|tp| (tp.name.clone(), tp.bounds.clone())),
                 );
                 let old_type_params =
-                    std::mem::replace(&mut self.current_type_params, type_param_scope);
+                    core::mem::replace(&mut self.current_type_params, type_param_scope);
 
                 let param_types: Vec<_> = params
                     .iter()

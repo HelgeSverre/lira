@@ -13,13 +13,18 @@ mod stmt;
 #[cfg(test)]
 mod tests;
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::ast::*;
 use crate::checker::{CheckedProgram, Type};
+use crate::collections::{HashMap, HashSet};
 use crate::errors::CodegenError;
 use crate::sema::SemanticTables;
 use lira_core::bytecode::{Constant, DebugInfo};
 use lira_core::opcode::Opcode;
-use std::collections::{HashMap, HashSet};
 
 pub(super) const REACTIVE_ALLOC_FN: &str = "__lira_reactive_alloc_id";
 pub(super) const REACTIVE_TRACK_FN: &str = "__lira_reactive_track";
@@ -735,14 +740,14 @@ impl CodeGenerator {
         self.patch_jump(main_jump_offset, main_start);
 
         // Patch function references that were added before the function was generated
-        for (const_idx, func_name) in std::mem::take(&mut self.pending_func_patches) {
+        for (const_idx, func_name) in core::mem::take(&mut self.pending_func_patches) {
             if let Some(func) = self.functions.iter().find(|f| f.name == func_name) {
                 if func.code_offset != 0 {
                     self.constants[const_idx as usize] = Constant::Function(func.code_offset);
                 }
             }
         }
-        for (operand_offset, func_name) in std::mem::take(&mut self.pending_closure_patches) {
+        for (operand_offset, func_name) in core::mem::take(&mut self.pending_closure_patches) {
             if let Some(func) = self.functions.iter().find(|f| f.name == func_name) {
                 match u16::try_from(func.code_offset) {
                     Ok(offset) => {

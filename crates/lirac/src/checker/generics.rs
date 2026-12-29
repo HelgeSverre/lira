@@ -1,10 +1,16 @@
 //! Generic instantiation, type substitution, interface satisfaction, and channel/array refinement.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{ImplMethod, Type, TypeChecker, TypeDefKind};
 use crate::ast::*;
+use crate::collections::{HashMap, HashSet};
 use crate::errors::{CheckerError, TypeContext};
 use crate::ids::{NodeId, SymbolId};
-use std::collections::{HashMap, HashSet};
 
 /// Represents a specific instantiation of a generic function.
 ///

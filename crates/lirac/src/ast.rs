@@ -3,6 +3,12 @@
 //! Defines AST node types for the Lira parser.
 //! See docs/lira/03-syntax-constructs.md for the full specification.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 

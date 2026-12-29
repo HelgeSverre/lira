@@ -1,16 +1,22 @@
 //! Low-level bytecode emission, constant pool, scopes/locals/globals, and type helpers.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{
     CaptureBinding, CodeGenerator, ConstantKey, FrameState, FunctionInfo, InterfaceMethodSpec,
     REACTIVE_ALLOC_FN, REACTIVE_ID_FIELD, REACTIVE_NOTIFY_FN, REACTIVE_TRACK_FN,
 };
 use crate::ast::*;
 use crate::checker::Type;
+use crate::collections::HashMap;
 use crate::errors::CodegenError;
 use lira_core::bytecode::Constant;
 use lira_core::opcode::Opcode;
 use lira_core::{BYTECODE_MAGIC, BYTECODE_VERSION};
-use std::collections::HashMap;
 
 impl CodeGenerator {
     pub(super) fn build_bytecode(&self) -> Vec<u8> {
@@ -597,10 +603,10 @@ impl CodeGenerator {
             })
             .collect();
         let prev = FrameState {
-            locals: std::mem::take(&mut self.locals),
-            local_types: std::mem::take(&mut self.local_types),
+            locals: core::mem::take(&mut self.locals),
+            local_types: core::mem::take(&mut self.local_types),
             next_local: self.next_local,
-            captures: std::mem::take(&mut self.captures),
+            captures: core::mem::take(&mut self.captures),
             main_scope: self.main_scope,
             current_return_type: self.current_return_type.take(),
         };

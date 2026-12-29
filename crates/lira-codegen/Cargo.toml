@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 lira-core = { path = "../lira-core" }
-lirac = { path = "../lirac", default-features = false }
+lirac = { path = "../lirac", default-features = false, features = ["std"] }
 cranelift-codegen = "0.134"
 cranelift-frontend = "0.134"
 cranelift-module = "0.134"

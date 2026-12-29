@@ -2,6 +2,12 @@
 //!
 //! Parses tokens into an AST using recursive descent with Pratt parsing for expressions.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::ast::*;
 use crate::ids::NodeIdGen;
 use crate::lexer::{Token, TokenKind};
@@ -140,7 +146,7 @@ impl Parser {
         if self.is_at_end() {
             return false;
         }
-        std::mem::discriminant(&self.peek().kind) == std::mem::discriminant(kind)
+        core::mem::discriminant(&self.peek().kind) == core::mem::discriminant(kind)
     }
 
     #[allow(dead_code)]
@@ -1783,9 +1789,9 @@ impl Parser {
         let mut sub = Parser::new(tokens, 0);
         // Share the NodeId generator so embedded expression nodes don't collide
         // with the surrounding program's node IDs.
-        sub.node_id = std::mem::take(&mut self.node_id);
+        sub.node_id = core::mem::take(&mut self.node_id);
         let result = sub.expression();
-        self.node_id = std::mem::take(&mut sub.node_id);
+        self.node_id = core::mem::take(&mut sub.node_id);
 
         match result {
             Ok(expr) if sub.is_at_end() => Ok(expr),
@@ -2091,7 +2097,7 @@ impl Parser {
             TokenKind::LParen => {
                 // Pick up any turbofish type args parsed for the callee
                 // (`foo::<int>(...)`). Type args are erased at runtime.
-                let type_args = std::mem::take(&mut self.pending_type_args);
+                let type_args = core::mem::take(&mut self.pending_type_args);
                 let args = self.parse_call_arguments()?;
                 self.consume(&TokenKind::RParen, "Expected ')' after arguments")?;
                 Ok(self.expr(
@@ -3848,7 +3854,7 @@ mod tests {
         let tokens = tokenize(source).unwrap();
         let program = parse(&tokens).unwrap();
 
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = crate::collections::HashSet::new();
         for stmt in &program.statements {
             assert!(
                 ids.insert(stmt.id),
@@ -3985,7 +3991,7 @@ mod tests {
 
         if let StatementKind::FnDecl { body, .. } = &program.statements[0].kind {
             // All statements in the body should have unique IDs
-            let mut ids = std::collections::HashSet::new();
+            let mut ids = crate::collections::HashSet::new();
             for stmt in &body.statements {
                 assert!(
                     ids.insert(stmt.id),
