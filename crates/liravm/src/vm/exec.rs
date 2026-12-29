@@ -7,13 +7,17 @@ use super::{
     allocate_null_collection, render_output_value, validate_runtime_cast, value_matches_type_id,
     CallFrame, MAX_COLLECTION_ELEMENTS, VM,
 };
+use crate::collections::HashMap;
+use crate::heap::{Gc, GcCell};
+use crate::runtime::math;
 use crate::value::{
     ClosureData, InterfaceData, InterfaceIntrinsic, InterfaceMethod, TupleData, Value,
 };
-use gc::{Gc, GcCell};
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use lira_core::opcode::Opcode;
-use std::collections::HashMap;
-use std::rc::Rc;
 
 impl VM {
     /// Execute a single opcode, returning Some(exit_code) for Halt, None otherwise
@@ -868,11 +872,15 @@ impl VM {
                         }
                         Value::Int(base.wrapping_pow(*exp as u32))
                     }
-                    (Value::Float(base), Value::Float(exp)) => Value::Float(base.powf(*exp)),
-                    (Value::Int(base), Value::Float(exp)) => {
-                        Value::Float((*base as f64).powf(*exp))
+                    (Value::Float(base), Value::Float(exp)) => {
+                        Value::Float(math::powf(*base, *exp))
                     }
-                    (Value::Float(base), Value::Int(exp)) => Value::Float(base.powi(*exp as i32)),
+                    (Value::Int(base), Value::Float(exp)) => {
+                        Value::Float(math::powf(*base as f64, *exp))
+                    }
+                    (Value::Float(base), Value::Int(exp)) => {
+                        Value::Float(math::powi(*base, *exp as i32))
+                    }
                     _ => {
                         return Err(format!(
                             "Cannot compute power of {} ^ {}",
@@ -1408,10 +1416,12 @@ impl VM {
                     }
                 }
 
-                if !self.capture_output && newline {
-                    println!("{}", output_str);
-                } else if !self.capture_output {
-                    print!("{}", output_str);
+                if !self.capture_output {
+                    if newline {
+                        self.runtime.println_str(&output_str);
+                    } else {
+                        self.runtime.print_str(&output_str);
+                    }
                 }
             }
 
@@ -1427,7 +1437,7 @@ impl VM {
                 // returning, so no interior-mutability guard is alive here and it
                 // is sound to run a collection (see the "never collect while a
                 // GcCell is borrowed" invariant documented at the main loop).
-                gc::force_collect();
+                crate::heap::force_collect();
                 self.stack.push(Value::Null);
             }
 

@@ -13,12 +13,17 @@
 // `gc_derive` emits its generated `impl` blocks inside a `const _: () = { .. }`
 // scope, which trips rustc's `non_local_definitions` lint. Silence it at module
 // scope; revisit if `gc` ever ships a derive that emits top-level impls.
-#![allow(non_local_definitions)]
+#![cfg_attr(feature = "std", allow(non_local_definitions))]
 
-use gc::{Finalize, Gc, GcCell, Trace};
-use std::collections::{HashMap, HashSet};
-use std::fmt;
-use std::rc::Rc;
+use crate::collections::{HashMap, HashSet};
+#[cfg(feature = "std")]
+use crate::heap::{Finalize, Trace};
+use crate::heap::{Gc, GcCell};
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
 
 /// Interned string type - shared reference-counted string
 pub type IString = Rc<String>;
@@ -35,10 +40,11 @@ pub type ChannelId = u64;
 /// private initializer cursor permits only the compiler's ordered `NewTuple`
 /// followed by `TupleSet(0..len)` construction sequence; copied, deserialized,
 /// and manually-created tuples are sealed immediately.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "std", derive(Trace, Finalize))]
 pub struct TupleData {
     pub(crate) elements: Vec<Value>,
-    #[unsafe_ignore_trace]
+    #[cfg_attr(feature = "std", unsafe_ignore_trace)]
     pub(crate) next_initializer: Option<usize>,
 }
 
@@ -46,7 +52,8 @@ pub struct TupleData {
 /// synthetic bytecode function. The enum is deliberately small: only the
 /// collection operations whose receiver ABI is already part of the VM are
 /// represented here.
-#[derive(Debug, Clone, PartialEq, Eq, Trace, Finalize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "std", derive(Trace, Finalize))]
 pub enum InterfaceIntrinsic {
     StringLen,
     ArrayLen,
@@ -55,7 +62,8 @@ pub enum InterfaceIntrinsic {
 }
 
 /// A bound method in an interface witness table.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "std", derive(Trace, Finalize))]
 pub enum InterfaceMethod {
     /// A function value. Interface invocation prepends the witness receiver.
     Value(Value),
@@ -65,7 +73,8 @@ pub enum InterfaceMethod {
 /// Runtime representation of an interface value. The receiver is retained
 /// separately from the witness table so interface calls never need to expose
 /// or mutate user fields used to store methods.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "std", derive(Trace, Finalize))]
 pub struct InterfaceData {
     pub receiver: Value,
     pub methods: HashMap<String, InterfaceMethod>,
@@ -128,8 +137,10 @@ pub enum Value {
     Channel(ChannelId),       // Channel handle
 }
 
+#[cfg(feature = "std")]
 impl Finalize for Value {}
 
+#[cfg(feature = "std")]
 unsafe impl Trace for Value {
     unsafe fn trace(&self) {
         match self {
@@ -182,10 +193,11 @@ unsafe impl Trace for Value {
 }
 
 /// Closure data containing function code and captured values
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "std", derive(Trace, Finalize))]
 pub struct ClosureData {
     /// Offset of the function code
-    #[unsafe_ignore_trace]
+    #[cfg_attr(feature = "std", unsafe_ignore_trace)]
     pub code_offset: usize,
     /// Captured variable values (indexed by capture slot)
     pub captures: Vec<Value>,
@@ -459,6 +471,7 @@ impl fmt::Display for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn type_name_is_user_facing_not_debug() {
@@ -533,7 +546,7 @@ mod tests {
 /// entirely when nothing is unreachable). The `Node` cycles below mirror the
 /// `Gc<GcCell<..>>` shape the real `Value` heap uses, and the final test ties a
 /// probe directly to a genuine `Value::Object` self-cycle.
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod cycle_collector_tests {
     use super::*;
     use gc::{Finalize, Gc, GcCell, Trace};

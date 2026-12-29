@@ -1,4 +1,7 @@
 use super::*;
+use crate::heap::GcCell;
+use crate::value::TupleData;
+use alloc::vec;
 
 #[test]
 fn rendering_one_value_beyond_the_output_limit_fails_without_partial_text() {
@@ -29,6 +32,7 @@ fn make_program(constants: Vec<Value>, code: Vec<u8>) -> Program {
     }
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn env_override_is_scoped_to_vm() {
     const NAME: &str = "LIRA_VM_ENV_OVERRIDE_VM_TEST_UNIQUE";
@@ -608,6 +612,7 @@ fn test_collect_opcode_runs_and_pushes_null() {
     assert!(result.is_ok(), "Collect opcode should execute cleanly");
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn test_auto_collection_fires_at_threshold() {
     // A bytecode loop that allocates one array per iteration and immediately
@@ -1295,7 +1300,7 @@ fn test_step_instruction_drives_fibers() {
 
     // Step until finished (never call run()). Record which fibers ran and
     // whether we ever observed a blocked fiber mid-execution.
-    let mut seen_fibers = std::collections::HashSet::new();
+    let mut seen_fibers = HashSet::new();
     let mut saw_parked = false;
     let mut exit = None;
     for _ in 0..1000 {
@@ -1406,6 +1411,7 @@ fn probe_mix_step_then_run_no_double_spawn() {
     let result = vm.run();
     let fibers_after_run = vm.scheduler.fibers.len();
 
+    #[cfg(feature = "std")]
     eprintln!(
             "MIX step-then-run: fibers_after_stepping={}, fibers_after_run={}, result={:?}, output={:?}",
             fibers_after_stepping,
@@ -1420,6 +1426,14 @@ fn probe_mix_step_then_run_no_double_spawn() {
     // legitimate worker spawned by the Spawn opcode). The program completes
     // with the correct, non-duplicated output and exit 0 — proving no
     // double-main-spawn / no state corruption from mixing the two paths.
+    assert_eq!(
+        fibers_after_stepping, 1,
+        "only main fiber exists after step 3"
+    );
+    assert_eq!(
+        fibers_after_run, 2,
+        "only main plus the spawned worker fiber should exist"
+    );
     assert_eq!(result, Ok(0), "mixed step-then-run completes cleanly");
     assert_eq!(
         vm.get_output(),
@@ -2721,6 +2735,7 @@ fn sandbox_blocks_filesystem_network_and_host_env() {
     assert_eq!(vm.get_output(), &["local_val"]);
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn pause_flag_cancels_infinite_loop_in_run_inner() {
     // Infinite loop: Nop (@0); Jump -4 (@1..4 -> jumps back to @0)

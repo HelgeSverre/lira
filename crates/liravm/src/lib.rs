@@ -5,28 +5,49 @@
 //! Components:
 //! - VM: The bytecode interpreter
 //! - Fiber: Green thread scheduler
+//! - Platform: Pluggable host OS abstraction (`StdPlatform`, `NoopPlatform`)
 //! - Runtime: Built-in functions and syscall bindings
 //! - Value: Runtime value types
+//!
+//! Supports `#![no_std]` + `alloc` when compiled with `--no-default-features`.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
 
 pub mod bytecode;
+pub(crate) mod collections;
 pub mod debug;
+#[cfg(feature = "std")]
 pub mod debug_session;
 pub mod fiber;
+pub mod heap;
 pub mod host;
+#[cfg(feature = "std")]
 pub mod io_pool;
+pub mod platform;
 pub mod runtime;
 pub mod value;
 pub mod vm;
 pub mod vm_snapshot;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
 // Re-export commonly used types
 pub use debug::{
     CallFrameInfo, DebugSnapshot, ExecutionState, LocalInfo, PauseFlag, RichValue, StepContext,
     StepMode, StepOutcome, ValueInfo,
 };
+#[cfg(feature = "std")]
 pub use debug_session::{DebugEvent, DebugSession, SessionState};
 pub use fiber::{FiberEvent, FiberState};
 pub use host::{HostCallback, HostFn, HostRegistry, SharedHostCallback};
+#[cfg(feature = "std")]
+pub use platform::StdPlatform;
+pub use platform::{NoopPlatform, Platform};
 pub use runtime::SandboxPolicy;
 pub use value::{ChannelId, FiberId, Value};
 pub use vm::{RuntimeError, StepResult, VM};
@@ -34,18 +55,17 @@ pub use vm_snapshot::{
     ChannelStateSnapshot, FiberFrameSnapshot, FiberStateSnapshot, SchedulerSnapshot,
 };
 
-use std::fs;
-
-/// Run a bytecode file and return the exit code
+/// Run a bytecode file and return the exit code.
+#[cfg(feature = "std")]
 pub fn run_file(path: &str) -> Result<i32, String> {
     // Read bytecode file
-    let bytecode = fs::read(path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
+    let bytecode = std::fs::read(path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
 
     // Execute bytecode
     run(&bytecode)
 }
 
-/// Run bytecode and return the exit code
+/// Run bytecode and return the exit code.
 pub fn run(bytecode: &[u8]) -> Result<i32, String> {
     // Load bytecode
     let program = bytecode::load(bytecode)?;
@@ -58,7 +78,7 @@ pub fn run(bytecode: &[u8]) -> Result<i32, String> {
     vm.run()
 }
 
-/// Run bytecode and capture output (for testing)
+/// Run bytecode and capture output (for testing).
 pub fn run_with_capture(bytecode: &[u8]) -> Result<(i32, Vec<String>), String> {
     // Load bytecode
     let program = bytecode::load(bytecode)?;
@@ -137,7 +157,7 @@ pub fn run_with_capture_structured_sandboxed(
     }
 }
 
-/// Run bytecode with debug tracing enabled
+/// Run bytecode with debug tracing enabled.
 pub fn run_with_debug(bytecode: &[u8]) -> Result<i32, String> {
     // Load bytecode
     let program = bytecode::load(bytecode)?;
@@ -151,8 +171,14 @@ pub fn run_with_debug(bytecode: &[u8]) -> Result<i32, String> {
     vm.run()
 }
 
-/// Create a VM for manual stepping/control
+/// Create a VM for manual stepping/control.
 pub fn create_vm(bytecode: &[u8]) -> Result<VM, String> {
     let program = bytecode::load(bytecode)?;
     Ok(vm::VM::new(program))
+}
+
+/// Create a VM backed by an embedder-supplied [`Platform`].
+pub fn create_vm_with_platform(bytecode: &[u8], platform: Box<dyn Platform>) -> Result<VM, String> {
+    let program = bytecode::load(bytecode)?;
+    Ok(vm::VM::with_platform(program, platform))
 }

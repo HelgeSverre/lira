@@ -9,27 +9,52 @@ license = "MIT"
 [[bin]]
 name = "liravm"
 path = "src/main.rs"
+required-features = ["std"]
+
+[[test]]
+name = "runtime_builtins"
+required-features = ["std"]
 
 [lib]
 name = "liravm"
 path = "src/lib.rs"
 
+[features]
+default = ["std"]
+std = [
+    "lira-core/std",
+    "base64/std",
+    "hex/std",
+    "serde_json/std",
+    "uuid/std",
+    "dep:chrono",
+    "dep:dirs",
+    "dep:gc",
+    "dep:getrandom",
+    "dep:regex",
+    "dep:ureq",
+]
+
 [dependencies]
-lira-core = { path = "../lira-core" }
-base64 = "0.22"
-chrono = "0.4"
-dirs = "6"
-hex = "0.4"
-md-5 = "0.11"
-regex.workspace = true
-serde_json.workspace = true
-sha1 = "0.11"
-sha2 = "0.11"
-ureq.workspace = true
-uuid = { version = "1", features = ["v4", "v7"] }
-getrandom = "0.2"
+lira-core = { path = "../lira-core", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+hashbrown.workspace = true
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+libm.workspace = true
+md-5 = { version = "0.11", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+uuid = { version = "1", default-features = false }
+
+# Host-OS / std-only dependencies
+chrono = { version = "0.4", optional = true }
+dirs = { version = "6", optional = true }
 # `unstable-stats` exposes `gc::stats()` (live-heap accounting, used to assert
 # cyclic reclamation in tests); `unstable-config` exposes `gc::configure()` (used
 # to drive collection deterministically from the VM loop). Both only re-export
 # functions already present in the crate.
-gc = { version = "0.5", features = ["derive", "unstable-stats", "unstable-config"] }
+gc = { version = "0.5", features = ["derive", "unstable-stats", "unstable-config"], optional = true }
+getrandom = { version = "0.2", optional = true }
+regex = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }

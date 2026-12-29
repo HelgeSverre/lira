@@ -6,6 +6,8 @@ resolver = "2"
 rust-version = "1.94"
 
 [workspace.dependencies]
+hashbrown = "0.17"
+libm = "0.2"
 regex = "1.12.4"
 serde_json = "1"
 ureq = "3"

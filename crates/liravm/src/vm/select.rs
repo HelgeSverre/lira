@@ -2,6 +2,8 @@
 
 use super::VM;
 use crate::value::{ChannelId, Value};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 impl VM {
     /// Advance the select PRNG for one arbitration round.

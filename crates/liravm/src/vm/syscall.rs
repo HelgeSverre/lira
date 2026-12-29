@@ -1,10 +1,17 @@
 //! VM Syscall Dispatch
 
 use super::VM;
+use crate::heap::{Gc, GcCell};
+#[cfg(feature = "std")]
 use crate::runtime::Runtime;
 use crate::value::{TupleData, Value};
-use gc::{Gc, GcCell};
-use std::rc::Rc;
+#[cfg(feature = "std")]
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 impl VM {
     pub(super) fn handle_syscall(&mut self, num: u8) -> Result<(), String> {
@@ -231,13 +238,12 @@ impl VM {
                 let Value::Int(ms) = millis else {
                     return Err("sleep requires integer milliseconds".to_string());
                 };
-                // In fiber mode, offload the sleep so the fiber parks and other
-                // fibers run — fixing the "sleep blocks every fiber" gotcha.
+                // In fiber mode with the default host platform, offload the
+                // sleep so the fiber parks and other fibers run.
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
-                        if ms > 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-                        }
+                        Runtime::sleep_blocking(ms);
                         Ok(crate::io_pool::IoValue::Unit)
                     }));
                     return Ok(());
@@ -266,23 +272,26 @@ impl VM {
                 let (Value::String(path), Value::Int(mode)) = (&path, &mode) else {
                     return Err("file_open requires (string, int) arguments".to_string());
                 };
-                let (path, mode) = (self.absolutize(path), *mode);
+                let mode = *mode;
                 // The (blocking) open runs on the pool; deliver_io allocates the
                 // fd and inserts on success, so a failed open consumes no id.
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
+                    let abs_path = self.absolutize(path);
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
-                        match Runtime::open_file_blocking(&path, mode) {
+                        match Runtime::open_file_blocking(&abs_path, mode) {
                             Ok(file) => Ok(crate::io_pool::IoValue::FileOpened(file)),
                             Err(_) => Ok(crate::io_pool::IoValue::Int(-1)),
                         }
                     }));
                     return Ok(());
                 }
-                match self.runtime.file_open(&path, mode) {
+                match self.runtime.file_open(path, mode) {
                     Ok(fd) => self.stack.push(Value::Int(fd)),
-                    Err(e) => {
+                    Err(_e) => {
                         self.stack.push(Value::Int(-1));
-                        eprintln!("file_open error: {}", e);
+                        #[cfg(feature = "std")]
+                        eprintln!("file_open error: {}", _e);
                     }
                 }
                 Ok(())
@@ -297,6 +306,7 @@ impl VM {
                 let (fd, max_bytes) = (*fd, *max_bytes);
                 // Check the file out of the registry and read on the pool. If it
                 // is missing or already in flight, fail with the "" contract.
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     if let Some(mut file) = self.runtime.checkout_file(fd) {
                         self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
@@ -317,9 +327,10 @@ impl VM {
                 }
                 match self.runtime.file_read(fd, max_bytes) {
                     Ok(data) => self.stack.push(Value::String(Rc::new(data))),
-                    Err(e) => {
+                    Err(_e) => {
                         self.stack.push(Value::String(Rc::new(String::new())));
-                        eprintln!("file_read error: {}", e);
+                        #[cfg(feature = "std")]
+                        eprintln!("file_read error: {}", _e);
                     }
                 }
                 Ok(())
@@ -332,6 +343,7 @@ impl VM {
                     return Err("file_write requires (int, string) arguments".to_string());
                 };
                 let (fd, data) = (*fd, (**data).clone());
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     if let Some(mut file) = self.runtime.checkout_file(fd) {
                         self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
@@ -350,9 +362,10 @@ impl VM {
                 }
                 match self.runtime.file_write(fd, &data) {
                     Ok(bytes) => self.stack.push(Value::Int(bytes)),
-                    Err(e) => {
+                    Err(_e) => {
                         self.stack.push(Value::Int(-1));
-                        eprintln!("file_write error: {}", e);
+                        #[cfg(feature = "std")]
+                        eprintln!("file_write error: {}", _e);
                     }
                 }
                 Ok(())
@@ -507,10 +520,11 @@ impl VM {
                                 self.stack.push(Value::String(Rc::new(decoded)));
                                 Ok(())
                             }
-                            Err(e) => {
+                            Err(_e) => {
                                 // Push empty string on decode error
                                 self.stack.push(Value::String(Rc::new(String::new())));
-                                eprintln!("base64_decode error: {}", e);
+                                #[cfg(feature = "std")]
+                                eprintln!("base64_decode error: {}", _e);
                                 Ok(())
                             }
                         }
@@ -530,10 +544,11 @@ impl VM {
                                 self.stack.push(Value::String(Rc::new(decoded)));
                                 Ok(())
                             }
-                            Err(e) => {
+                            Err(_e) => {
                                 // Push empty string on decode error
                                 self.stack.push(Value::String(Rc::new(String::new())));
-                                eprintln!("base64_decode_url error: {}", e);
+                                #[cfg(feature = "std")]
+                                eprintln!("base64_decode_url error: {}", _e);
                                 Ok(())
                             }
                         }
@@ -568,10 +583,11 @@ impl VM {
                             self.stack.push(value);
                             Ok(())
                         }
-                        Err(e) => {
+                        Err(_e) => {
                             // Push null on parse error
                             self.stack.push(Value::Null);
-                            eprintln!("json_parse error: {}", e);
+                            #[cfg(feature = "std")]
+                            eprintln!("json_parse error: {}", _e);
                             Ok(())
                         }
                     },
@@ -605,6 +621,7 @@ impl VM {
                     return Err("tcp_connect requires (string, int) arguments".to_string());
                 };
                 let (host, port) = ((**host).clone(), *port);
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
                         match Runtime::tcp_connect_blocking(&host, port) {
@@ -626,6 +643,7 @@ impl VM {
                     return Err("tcp_write requires (int, string) arguments".to_string());
                 };
                 let (socket_id, data) = (*socket_id, (**data).clone());
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     if let Some(mut stream) = self.runtime.checkout_socket(socket_id) {
                         self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
@@ -654,6 +672,7 @@ impl VM {
                     return Err("tcp_read requires (int, int) arguments".to_string());
                 };
                 let (socket_id, max_bytes) = (*socket_id, *max_bytes);
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     if let Some(mut stream) = self.runtime.checkout_socket(socket_id) {
                         self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
@@ -682,6 +701,7 @@ impl VM {
                     return Err("dns_lookup requires string argument".to_string());
                 };
                 let hostname = (**hostname).clone();
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
                         Ok(crate::io_pool::IoValue::Str(Runtime::dns_lookup_blocking(
@@ -717,17 +737,18 @@ impl VM {
                 let Value::String(path) = &path else {
                     return Err("remove_all requires string argument".to_string());
                 };
-                let path = self.absolutize(path);
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
+                    let abs_path = self.absolutize(path);
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
                         Ok(crate::io_pool::IoValue::Bool(
-                            std::fs::remove_dir_all(&path).is_ok(),
+                            Runtime::os_remove_all_blocking(&abs_path),
                         ))
                     }));
                     return Ok(());
                 }
                 self.stack
-                    .push(Value::Bool(self.runtime.os_remove_all(&path)));
+                    .push(Value::Bool(self.runtime.os_remove_all(path)));
                 Ok(())
             }
             // listdir(path: string) -> [string]  (offloaded: dir scan)
@@ -736,23 +757,19 @@ impl VM {
                 let Value::String(path) = &path else {
                     return Err("listdir requires string argument".to_string());
                 };
-                let path = self.absolutize(path);
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
+                    let abs_path = self.absolutize(path);
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
-                        let entries = std::fs::read_dir(&path)
-                            .map(|es| {
-                                es.filter_map(|e| e.ok())
-                                    .map(|e| e.file_name().to_string_lossy().to_string())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Ok(crate::io_pool::IoValue::Strs(entries))
+                        Ok(crate::io_pool::IoValue::Strs(Runtime::os_listdir_blocking(
+                            &abs_path,
+                        )))
                     }));
                     return Ok(());
                 }
                 let arr: Vec<Value> = self
                     .runtime
-                    .os_listdir(&path)
+                    .os_listdir(path)
                     .into_iter()
                     .map(|s| Value::String(Rc::new(s)))
                     .collect();
@@ -772,17 +789,17 @@ impl VM {
                 let (Value::String(from), Value::String(to)) = (&from, &to) else {
                     return Err("copy requires (string, string) arguments".to_string());
                 };
-                let (from, to) = (self.absolutize(from), self.absolutize(to));
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
+                    let (abs_from, abs_to) = (self.absolutize(from), self.absolutize(to));
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
-                        Ok(crate::io_pool::IoValue::Bool(
-                            std::fs::copy(&from, &to).is_ok(),
-                        ))
+                        Ok(crate::io_pool::IoValue::Bool(Runtime::os_copy_blocking(
+                            &abs_from, &abs_to,
+                        )))
                     }));
                     return Ok(());
                 }
-                self.stack
-                    .push(Value::Bool(self.runtime.os_copy(&from, &to)));
+                self.stack.push(Value::Bool(self.runtime.os_copy(from, to)));
                 Ok(())
             }
 
@@ -808,6 +825,7 @@ impl VM {
                 let url = (**url).clone();
                 // In fiber mode, offload the blocking request to the I/O pool and
                 // park this fiber so other fibers run (and other requests overlap).
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
                         let (status, body) = match Runtime::http_get_blocking(&url) {
@@ -840,6 +858,7 @@ impl VM {
                 };
                 let (url, body, content_type) =
                     ((**url).clone(), (**body).clone(), (**content_type).clone());
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
                         let (status, body) =
@@ -885,6 +904,7 @@ impl VM {
                     (**headers).clone(),
                     (**body).clone(),
                 );
+                #[cfg(feature = "std")]
                 if let Some(fiber) = self.io_offload_target() {
                     self.offload_io(crate::io_pool::IoJob::new(fiber, move || {
                         let (status, body) =
@@ -1004,25 +1024,35 @@ impl VM {
             // ================================================================
 
             // regex_match(pattern: string, text: string) -> bool
+            #[cfg(feature = "std")]
             170 => sys_typed!("regex_match", str pattern, str text => Bool: regex_match),
             // regex_find(pattern: string, text: string) -> string
+            #[cfg(feature = "std")]
             171 => sys_typed!("regex_find", str pattern, str text => Str: regex_find),
             // regex_find_all(pattern: string, text: string) -> [string]
+            #[cfg(feature = "std")]
             172 => sys_typed!("regex_find_all", str pattern, str text => StrArray: regex_find_all),
             // regex_replace(pattern: string, text: string, replacement: string) -> string
+            #[cfg(feature = "std")]
             173 => {
                 sys_typed!("regex_replace", str pattern, str text, str replacement => Str: regex_replace)
             }
             // regex_replace_all(pattern: string, text: string, replacement: string) -> string
+            #[cfg(feature = "std")]
             174 => {
                 sys_typed!("regex_replace_all", str pattern, str text, str replacement => Str: regex_replace_all)
             }
             // regex_split(pattern: string, text: string) -> [string]
+            #[cfg(feature = "std")]
             175 => sys_typed!("regex_split", str pattern, str text => StrArray: regex_split),
             // regex_captures(pattern: string, text: string) -> [string]
+            #[cfg(feature = "std")]
             176 => sys_typed!("regex_captures", str pattern, str text => StrArray: regex_captures),
             // regex_is_valid(pattern: string) -> bool
+            #[cfg(feature = "std")]
             177 => sys_typed!("regex_is_valid", str pattern => Bool: regex_is_valid),
+            #[cfg(not(feature = "std"))]
+            170..=177 => Err("regex syscalls require the 'std' feature".to_string()),
 
             // ================================================================
             // UUID syscalls (190-193)

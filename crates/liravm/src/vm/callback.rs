@@ -14,6 +14,9 @@
 
 use super::{ErrorContext, RuntimeError, VM};
 use crate::value::Value;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 /// Saved VM execution state captured before entering a synchronous callback
 /// and restored unconditionally on return or error unwind.
