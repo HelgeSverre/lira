@@ -4,8 +4,9 @@
 //!   lira run <file.li>                 Compile and execute Lira source
 //!   lira build <file.li> [-o <out>]    Compile to a native executable
 //!   lira jit <file.li>                 Compile to native code in an isolated worker
-//!   lira compile <file.li> [-o <out>]  Compile to bytecode
-//!   lira check <file.li>               Type check without compiling
+//!   lira compile <file.li|.liui> [-o]  Compile source or .liui to bytecode
+//!   lira check <file.li|.liui>         Type check source or .liui without compiling
+//!   lira ui <file.liui> [-o <out.li>]  Lower a declarative .liui file to Lira source
 //!   lira ast <file.li>                 Dump parsed AST as JSON
 //!   lira disasm <file.lic>             Disassemble bytecode
 //!   lira --help                        Show help
@@ -64,7 +65,7 @@ fn main() {
         "compile" => {
             if args.len() < 3 {
                 eprintln!("Error: Missing input file");
-                eprintln!("Usage: lira compile <file.li> [-o <output.lic>]");
+                eprintln!("Usage: lira compile <file.li|.liui> [-o <output.lic>]");
                 process::exit(1);
             }
             parse_output_arg(&args, &args[2])
@@ -74,10 +75,20 @@ fn main() {
         "check" => {
             if args.len() < 3 {
                 eprintln!("Error: Missing input file");
-                eprintln!("Usage: lira check <file.li>");
+                eprintln!("Usage: lira check <file.li|.liui>");
                 process::exit(1);
             }
             check_command(&args[2]).map(|_| 0)
+        }
+        "ui" => {
+            if args.len() < 3 {
+                eprintln!("Error: Missing input file");
+                eprintln!("Usage: lira ui <file.liui> [-o <output.li>]");
+                process::exit(1);
+            }
+            parse_optional_output_arg(&args)
+                .and_then(|output| ui_command(&args[2], output.as_deref()))
+                .map(|_| 0)
         }
         "ast" => {
             if args.len() < 3 {
@@ -193,16 +204,46 @@ fn jit_worker_command(args: &[String]) -> ! {
     process::exit(0);
 }
 
-/// Compile a Lira source file to bytecode
+/// Lower a `.liui` file into Lira source code.
+fn lower_liui_file(input: &str) -> Result<String, String> {
+    let source =
+        fs::read_to_string(input).map_err(|e| format!("Failed to read {}: {}", input, e))?;
+    lira_ui::compile_to_lira(&source).map_err(|e| format!("{}:{}", input, e))
+}
+
+/// Lower a `.liui` file to Lira source, writing to `output` or stdout.
+fn ui_command(input: &str, output: Option<&str>) -> Result<(), String> {
+    let lowered = lower_liui_file(input)?;
+    if let Some(out_path) = output {
+        fs::write(out_path, lowered).map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
+        println!("Lowered {} -> {}", input, out_path);
+    } else {
+        print!("{}", lowered);
+    }
+    Ok(())
+}
+
+/// Compile a Lira (`.li`) or Lira UI (`.liui`) source file to bytecode
 fn compile_command(input: &str, output: &str) -> Result<(), String> {
-    lirac::compile_file(input, output)?;
+    if input.ends_with(".liui") {
+        let lowered = lower_liui_file(input)?;
+        let bytecode = lirac::compile_with_imports(input, &lowered)?;
+        fs::write(output, bytecode).map_err(|e| format!("Failed to write {}: {}", output, e))?;
+    } else {
+        lirac::compile_file(input, output)?;
+    }
     println!("Compiled {} -> {}", input, output);
     Ok(())
 }
 
-/// Type check a Lira source file
+/// Type check a Lira (`.li`) or Lira UI (`.liui`) source file
 fn check_command(file: &str) -> Result<(), String> {
-    lirac::check_file(file)?;
+    if file.ends_with(".liui") {
+        let lowered = lower_liui_file(file)?;
+        lirac::check_with_imports(file, &lowered)?;
+    } else {
+        lirac::check_file(file)?;
+    }
     println!("No errors found in {}", file);
     Ok(())
 }
@@ -628,13 +669,29 @@ fn relative_target(
 
 /// Parse -o/--output argument, defaulting to input file with .lic extension
 fn parse_output_arg(args: &[String], input: &str) -> Result<String, String> {
-    // Default: replace .li with .lic
-    let default = if input.ends_with(".li") {
+    // Default: replace .li or .liui with .lic
+    let default = if let Some(stem) = input.strip_suffix(".liui") {
+        format!("{}.lic", stem)
+    } else if input.ends_with(".li") {
         format!("{}c", input)
     } else {
         format!("{}.lic", input)
     };
     parse_output_arg_with_default(args, &default)
+}
+
+/// Parse an optional -o/--output argument for commands that default to stdout.
+fn parse_optional_output_arg(args: &[String]) -> Result<Option<String>, String> {
+    for (i, arg) in args.iter().enumerate().skip(3) {
+        if arg == "-o" || arg == "--output" {
+            return args
+                .get(i + 1)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| format!("Error: {} requires an output path argument", arg));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_output_arg_with_default(args: &[String], default: &str) -> Result<String, String> {
@@ -666,26 +723,31 @@ USAGE:
     lira <COMMAND> [OPTIONS]
 
 COMMANDS:
-    run <file.li>              Compile and execute a Lira program on the bytecode VM
-    build <file.li> [OPTS]     Compile to a standalone native executable
-    jit <file.li>              Compile to native code in an isolated worker
-    compile <file.li> [OPTS]   Compile source to bytecode
-    check <file.li>            Type check source without compiling
-    ast <file.li>              Dump parsed AST as JSON
-    disasm <file.lic>          Disassemble bytecode to human-readable form
-    help                       Show this help message
-    version                    Show version information
+    run <file.li>                  Compile and execute a Lira program on the bytecode VM
+    build <file.li> [OPTS]         Compile to a standalone native executable
+    jit <file.li>                  Compile to native code in an isolated worker
+    compile <file.li|.liui> [OPTS] Compile source or .liui to bytecode
+    check <file.li|.liui>          Type check source or .liui without compiling
+    ui <file.liui> [-o <out.li>]   Lower a declarative .liui file to Lira source
+    ast <file.li>                  Dump parsed AST as JSON
+    disasm <file.lic>              Disassemble bytecode to human-readable form
+    help                           Show this help message
+    version                        Show version information
 
 COMPILE OPTIONS:
-    -o, --output <file>        Output file
-                               (compile: <input>.lic, build: <input> without .li)
+    -o, --output <file>            Output file
+                                   (compile: <input>.lic, build: <input> without .li,
+                                    ui: write lowered Lira to <file> instead of stdout)
 
 EXAMPLES:
     lira run examples/hello.li
     lira build examples/hello.li -o hello && ./hello
     lira jit examples/hello.li
     lira compile main.li -o app.lic
+    lira compile examples/counter.liui -o counter.lic
     lira check src/main.li
+    lira check examples/counter.liui
+    lira ui examples/counter.liui -o counter.li
     lira ast examples/hello.li > hello.json
     lira disasm hello.lic"#
     );
@@ -693,8 +755,32 @@ EXAMPLES:
 
 #[cfg(test)]
 mod tests {
-    use super::{disassemble, parse_output_arg, parse_output_arg_with_default};
+    use super::{
+        check_command, compile_command, disassemble, parse_optional_output_arg, parse_output_arg,
+        parse_output_arg_with_default, ui_command,
+    };
     use lira_core::opcode::Opcode;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_cli_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let dir = repo_root.join("target").join(format!(
+            "tmp_lira_cli_{}_{}_{}",
+            label,
+            std::process::id(),
+            id
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     fn bytecode_with_code(code: &[u8]) -> Vec<u8> {
         let mut bytecode = Vec::with_capacity(28 + code.len());
@@ -797,5 +883,113 @@ set_text(7, "hello")
             parse_output_arg(&without_flag, "main.li").unwrap(),
             "main.lic"
         );
+
+        let liui_default = vec![
+            "lira".to_string(),
+            "compile".to_string(),
+            "counter.liui".to_string(),
+        ];
+        assert_eq!(
+            parse_output_arg(&liui_default, "counter.liui").unwrap(),
+            "counter.lic"
+        );
+    }
+
+    #[test]
+    fn parse_optional_output_arg_handles_present_absent_and_missing_value() {
+        let absent = vec![
+            "lira".to_string(),
+            "ui".to_string(),
+            "counter.liui".to_string(),
+        ];
+        assert_eq!(parse_optional_output_arg(&absent).unwrap(), None);
+
+        let present = vec![
+            "lira".to_string(),
+            "ui".to_string(),
+            "counter.liui".to_string(),
+            "-o".to_string(),
+            "out.li".to_string(),
+        ];
+        assert_eq!(
+            parse_optional_output_arg(&present).unwrap().as_deref(),
+            Some("out.li")
+        );
+
+        let missing = vec![
+            "lira".to_string(),
+            "ui".to_string(),
+            "counter.liui".to_string(),
+            "--output".to_string(),
+        ];
+        assert!(parse_optional_output_arg(&missing).is_err());
+    }
+
+    #[test]
+    fn cli_ui_check_and_compile_handle_liui_end_to_end() {
+        let dir = temp_cli_dir("liui_pipeline");
+        let liui_path = dir.join("app.liui");
+        let lowered_path = dir.join("app.li");
+        let lic_path = dir.join("app.lic");
+
+        std::fs::write(
+            &liui_path,
+            r#"
+script {
+    @reactive
+    class State {
+        pub var count: int
+    }
+    let state = State { count: 0 }
+}
+
+Window {
+    title: "CLI Test"
+    width: 320
+    height: 200
+    VBox {
+        Label { text: ${"Count: " + state.count} }
+        Button { text: "+", onClick: || state.count += 1 }
+    }
+}
+"#,
+        )
+        .expect("write .liui fixture");
+
+        ui_command(
+            liui_path.to_str().unwrap(),
+            Some(lowered_path.to_str().unwrap()),
+        )
+        .expect("lira ui should lower valid .liui");
+        let lowered = std::fs::read_to_string(&lowered_path).expect("read lowered .li");
+        assert!(lowered.contains("pub fn build_ui() -> Window"));
+        assert!(lowered.contains("import std.reactive"));
+
+        check_command(liui_path.to_str().unwrap()).expect("lira check should accept valid .liui");
+
+        compile_command(liui_path.to_str().unwrap(), lic_path.to_str().unwrap())
+            .expect("lira compile should emit bytecode for .liui");
+        let bytecode = std::fs::read(&lic_path).expect("read .lic output");
+        let disasm = disassemble(&bytecode).expect("disassemble compiled .liui bytecode");
+        assert!(disasm.contains("gui.window_new"), "{disasm}");
+
+        // Negative: type error inside .liui binding must fail `lira check`.
+        let bad_path = dir.join("bad.liui");
+        std::fs::write(
+            &bad_path,
+            r#"
+VBox {
+    Label {
+        visible: ${"not a bool"}
+    }
+}
+"#,
+        )
+        .expect("write bad .liui");
+        let err = check_command(bad_path.to_str().unwrap())
+            .expect_err("type error inside .liui binding must be rejected");
+        assert!(!err.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

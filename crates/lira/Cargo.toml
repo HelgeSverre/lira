@@ -15,3 +15,4 @@ lirac = { path = "../lirac", features = ["serde"] }
 liravm = { path = "../liravm" }
 lira-core = { path = "../lira-core" }
 lira-codegen = { path = "../lira-codegen" }
+lira-ui = { path = "../lira-ui" }
