@@ -2,6 +2,7 @@
 //!
 //! Commands:
 //!   lira run <file.li>                 Compile and execute Lira source
+//!   lira test [paths...] [--filter]    Discover and run Lira tests
 //!   lira build <file.li> [-o <out>]    Compile to a native executable
 //!   lira jit <file.li>                 Compile to native code in an isolated worker
 //!   lira compile <file.li|.liui> [-o]  Compile source or .liui to bytecode
@@ -11,6 +12,8 @@
 //!   lira disasm <file.lic>             Disassemble bytecode
 //!   lira --help                        Show help
 //!   lira --version                     Show version
+
+mod test_runner;
 
 use lira_core::opcode::Opcode;
 use std::env;
@@ -44,6 +47,7 @@ fn main() {
             }
             run_command(&args[2])
         }
+        "test" => test_runner::run_command(&args[2..]),
         "build" => {
             if args.len() < 3 {
                 eprintln!("Error: Missing input file");
@@ -724,6 +728,7 @@ USAGE:
 
 COMMANDS:
     run <file.li>                  Compile and execute a Lira program on the bytecode VM
+    test [paths...] [--filter <p>] Discover and run Lira tests
     build <file.li> [OPTS]         Compile to a standalone native executable
     jit <file.li>                  Compile to native code in an isolated worker
     compile <file.li|.liui> [OPTS] Compile source or .liui to bytecode
@@ -739,8 +744,13 @@ COMPILE OPTIONS:
                                    (compile: <input>.lic, build: <input> without .li,
                                     ui: write lowered Lira to <file> instead of stdout)
 
+TEST OPTIONS:
+    --filter <pat>                 Run only tests whose name contains <pat>
+
 EXAMPLES:
     lira run examples/hello.li
+    lira test
+    lira test tests/ --filter math
     lira build examples/hello.li -o hello && ./hello
     lira jit examples/hello.li
     lira compile main.li -o app.lic

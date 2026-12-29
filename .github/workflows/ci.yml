@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: Format, Clippy & no_std
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check no_std (host)
+        run: |
+          cargo check --package lira-core --no-default-features
+          cargo check --package lirac --lib --no-default-features
+          cargo check --package lirac --lib --no-default-features --features serde
+          cargo check --package liravm --lib --no-default-features
+          cargo check --package lira-ui --no-default-features
+
+      - name: Check no_std (wasm32-unknown-unknown)
+        run: |
+          cargo check --target wasm32-unknown-unknown --package lira-core --no-default-features
+          cargo check --target wasm32-unknown-unknown --package lirac --lib --no-default-features
+          cargo check --target wasm32-unknown-unknown --package lirac --lib --no-default-features --features serde
+          cargo check --target wasm32-unknown-unknown --package liravm --lib --no-default-features
+          cargo check --target wasm32-unknown-unknown --package lira-ui --no-default-features
+
+      - name: Run no_std tests
+        run: |
+          cargo nextest run --package lira-core --no-default-features
+          cargo nextest run --package lirac --lib --no-default-features
+          cargo nextest run --package liravm --lib --no-default-features
+          cargo nextest run --package lira-ui --no-default-features
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        run: cargo nextest run --workspace

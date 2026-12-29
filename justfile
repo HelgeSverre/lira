@@ -83,6 +83,14 @@ check-nostd:
     cargo check --package liravm --lib --no-default-features
     cargo check --package lira-ui --no-default-features
 
+# Run no_std + alloc tests across core crates
+[group('dev')]
+test-nostd:
+    cargo nextest run --package lira-core --no-default-features
+    cargo nextest run --package lirac --lib --no-default-features
+    cargo nextest run --package liravm --lib --no-default-features
+    cargo nextest run --package lira-ui --no-default-features
+
 # Run clippy lints
 [group('dev')]
 clippy:
