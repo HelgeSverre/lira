@@ -670,12 +670,19 @@ impl CodeGenerator {
         if let Some(scope) = self.locals.last_mut() {
             scope.insert(name.to_string(), slot);
         }
-        // Emit debug symbol for this local (skip internal/generated names)
+        // Emit debug symbol for this local (skip internal/generated names).
+        // Reserve `scope_depth == 0` exclusively for module top-level bindings
+        // so `VM::lookup_global` never matches function/method/lambda locals.
         if !name.starts_with("__") {
+            let symbol_depth = if self.main_scope {
+                self.scope_depth
+            } else {
+                self.scope_depth.saturating_add(1)
+            };
             self.debug_info.add_local_symbol(
                 slot,
                 name.to_string(),
-                self.scope_depth,
+                symbol_depth,
                 self.current_offset() as u32,
             );
         }

@@ -63,6 +63,33 @@ impl VM {
             .map(|sym| Value::Function(sym.code_offset as usize))
     }
 
+    /// Look up a top-level (module-scope) variable by name in the live VM.
+    ///
+    /// Scans `self.program.debug_info.local_symbols` in reverse for the last
+    /// active module-level (`scope_depth == 0`) symbol matching `name` and
+    /// returns the live [`Value`] stored at `self.locals[sym.slot]`, or `None`
+    /// if no top-level symbol with `name` exists (or its slot has not been
+    /// initialized yet, e.g. before [`VM::run`]).
+    ///
+    /// Embedders can use this after [`VM::run`] to fetch top-level values or
+    /// closures (such as `let on_click = || ...`) and invoke them via
+    /// [`VM::call_closure`] or [`VM::call_value`]. Inner-block, function,
+    /// method, and lambda locals have `scope_depth > 0` and are never returned.
+    ///
+    /// Note: mutable top-level `var` bindings are boxed by `lirac` into a
+    /// 1-element array cell so closures share live mutations; immutable
+    /// top-level `let` bindings (including closures and heap objects) are
+    /// stored directly.
+    pub fn lookup_global(&self, name: &str) -> Option<Value> {
+        self.program
+            .debug_info
+            .local_symbols
+            .iter()
+            .rev()
+            .find(|sym| sym.scope_depth == 0 && sym.name == name)
+            .and_then(|sym| self.locals.get(sym.slot as usize).cloned())
+    }
+
     /// Synchronously invoke a Lira [`Value::Function`] or [`Value::Closure`]
     /// with `args`, returning its return [`Value`].
     ///

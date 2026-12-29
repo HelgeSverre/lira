@@ -2883,6 +2883,65 @@ fn lookup_function_resolves_registered_symbols_and_returns_none_for_missing() {
 }
 
 #[test]
+fn lookup_global_returns_last_top_level_symbol_and_ignores_inner_scopes() {
+    let mut program = make_program(
+        vec![Value::Int(10), Value::Int(20), Value::Int(30)],
+        vec![
+            Opcode::LoadConst as u8,
+            0,
+            0,
+            Opcode::StoreLocal as u8,
+            0,
+            0,
+            Opcode::LoadConst as u8,
+            1,
+            0,
+            Opcode::StoreLocal as u8,
+            1,
+            0,
+            Opcode::LoadConst as u8,
+            2,
+            0,
+            Opcode::StoreLocal as u8,
+            2,
+            0,
+            Opcode::Halt as u8,
+        ],
+    );
+    // Top-level `x` initially at slot 0, then shadowed at slot 1
+    program
+        .debug_info
+        .add_local_symbol(0, "x".to_string(), 0, 0);
+    program
+        .debug_info
+        .add_local_symbol(1, "x".to_string(), 0, 6);
+    // Inner-scoped symbol at depth 1 (must be ignored by lookup_global)
+    program
+        .debug_info
+        .add_local_symbol(2, "inner".to_string(), 1, 12);
+    // Inner-scoped shadow of `x` at depth 1 (must NOT shadow top-level `x`)
+    program
+        .debug_info
+        .add_local_symbol(2, "x".to_string(), 1, 12);
+    // Top-level symbol whose slot is never populated
+    program
+        .debug_info
+        .add_local_symbol(5, "uninit".to_string(), 0, 0);
+
+    let mut vm = VM::new(program);
+    // Before vm.run(), locals are empty so lookup_global returns None
+    assert!(vm.lookup_global("x").is_none());
+
+    assert_eq!(vm.run().expect("run succeeds"), 0);
+
+    // Matches the last top-level symbol for `x` (slot 1 -> 20), ignoring depth-1 shadow
+    assert!(matches!(vm.lookup_global("x"), Some(Value::Int(20))));
+    assert!(vm.lookup_global("inner").is_none());
+    assert!(vm.lookup_global("uninit").is_none());
+    assert!(vm.lookup_global("missing").is_none());
+}
+
+#[test]
 fn call_value_rejects_non_callable_and_out_of_bounds_without_mutating_state() {
     // @0: Halt; @1: LoadConst 0; Return
     let mut program = make_program(

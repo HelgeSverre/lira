@@ -602,3 +602,109 @@ fn main() {
     );
     assert_eq!(vm.get_output(), &["76"]);
 }
+
+#[test]
+fn lookup_global_retrieves_top_level_values_and_closures_after_run() {
+    let source = r#"
+class Counter {
+    value: int
+}
+
+fn helper(fn_param: int) -> int {
+    let fn_local = fn_param + 1
+    return fn_local
+}
+
+let title = "HelgeOS"
+let x = 77
+let shadow_lambda = |x: int| x + 1
+
+var hits = 0
+let on_event = |delta: int| {
+    let tmp = delta * 2
+    hits = hits + tmp
+    hits
+}
+
+let counter = Counter { value: 10 }
+let bump = |n: int| {
+    counter.value = counter.value + n
+    counter.value
+}
+
+{
+    let inner_only = 999
+    let x = 12345
+    assert(inner_only > 0)
+    assert(x == 12345)
+}
+
+assert(helper(1) == 2)
+assert(shadow_lambda(1) == 2)
+"#;
+
+    for fiber_mode in [false, true] {
+        let mut vm = compile_and_create_vm(source);
+        vm.set_fiber_mode(fiber_mode);
+
+        // Before run(), top-level locals have not been initialized yet
+        assert!(vm.lookup_global("title").is_none());
+        assert!(vm.lookup_global("on_event").is_none());
+
+        assert_eq!(vm.run().expect("top-level init succeeds"), 0);
+
+        // Top-level scalar/string values
+        match vm.lookup_global("title") {
+            Some(Value::String(s)) => assert_eq!(&*s, "HelgeOS"),
+            other => panic!("expected string 'HelgeOS', got {other:?}"),
+        }
+        // Must resolve top-level `x = 77`, NOT hijacked by lambda param `|x|` or inner block `let x`
+        assert!(
+            matches!(vm.lookup_global("x"), Some(Value::Int(77))),
+            "expected top-level x=77, got {:?}",
+            vm.lookup_global("x")
+        );
+
+        // Top-level closure capturing mutable top-level `var hits`
+        let on_event = vm
+            .lookup_global("on_event")
+            .expect("on_event closure should be found");
+        assert!(matches!(on_event, Value::Closure(_)));
+        assert!(matches!(
+            vm.call_closure(on_event.clone(), &[Value::Int(3)]).unwrap(),
+            Value::Int(6)
+        ));
+        assert!(matches!(
+            vm.call_closure(on_event, &[Value::Int(4)]).unwrap(),
+            Value::Int(14)
+        ));
+
+        // Top-level closure mutating top-level heap object `counter`
+        let bump = vm
+            .lookup_global("bump")
+            .expect("bump closure should be found");
+        assert!(matches!(bump, Value::Closure(_)));
+        assert!(matches!(
+            vm.call_closure(bump.clone(), &[Value::Int(5)]).unwrap(),
+            Value::Int(15)
+        ));
+        assert!(matches!(
+            vm.call_closure(bump, &[Value::Int(10)]).unwrap(),
+            Value::Int(25)
+        ));
+        match vm.lookup_global("counter") {
+            Some(Value::Object(obj)) => {
+                assert!(matches!(obj.borrow().get("value"), Some(Value::Int(25))));
+            }
+            other => panic!("expected counter object, got {other:?}"),
+        }
+
+        // Inner-block, function, lambda, and missing names must return None
+        assert!(vm.lookup_global("inner_only").is_none());
+        assert!(vm.lookup_global("fn_param").is_none());
+        assert!(vm.lookup_global("fn_local").is_none());
+        assert!(vm.lookup_global("delta").is_none());
+        assert!(vm.lookup_global("tmp").is_none());
+        assert!(vm.lookup_global("nonexistent").is_none());
+    }
+}
