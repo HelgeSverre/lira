@@ -6,9 +6,15 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::suggest::best_suggestion;
 use super::{
     GenericInstantiation, Symbol, SymbolKind, Type, TypeChecker, TypeDefKind, BUILTIN_RANGE_TYPE,
 };
+
+const PRIMITIVE_TYPE_NAMES: &[&str] = &[
+    "int", "float", "bool", "string", "char", "any", "void", "int8", "int16", "int32", "int64",
+    "uint8", "byte", "uint16", "uint32", "uint64", "List", "Array", "Map", "Result", "Channel",
+];
 use crate::ast::*;
 use crate::collections::{HashMap, HashSet};
 use crate::errors::{CheckerError, IntContext, TypeContext};
@@ -154,9 +160,11 @@ impl TypeChecker {
         fields: &[(String, Expression)],
     ) -> Type {
         let Some(type_def) = self.env.lookup_type(type_name).cloned() else {
+            let suggestion = self.suggest_aggregate_type_name(type_name);
             self.env.record_error(CheckerError::UnknownType {
                 name: type_name.to_string(),
                 span: expr.span.clone(),
+                suggestion,
             });
             // Still check child expressions so error-tolerant analysis retains
             // their types and diagnostics.
@@ -222,10 +230,15 @@ impl TypeChecker {
                     }
                 }
                 None => {
+                    let suggestion = best_suggestion(
+                        field_name,
+                        declared_fields.iter().map(|(n, _, _)| n.as_str()),
+                    );
                     self.env.record_error(CheckerError::UnknownField {
                         field: field_name.clone(),
                         on_type: type_name.to_string(),
                         span: value.span.clone(),
+                        suggestion,
                     });
                 }
             }
@@ -334,9 +347,11 @@ impl TypeChecker {
                     // Return a struct type so FieldAccess can look up methods
                     Type::Struct(name.clone())
                 } else {
+                    let suggestion = self.suggest_variable(name);
                     self.env.record_error(CheckerError::UndefinedVariable {
                         name: name.clone(),
                         span: expr.span.clone(),
+                        suggestion,
                     });
                     Type::Unknown
                 }
@@ -409,7 +424,19 @@ impl TypeChecker {
                 args,
                 type_args,
             } => {
-                let callee_type = self.check_expression(callee);
+                let callee_type = match &callee.kind {
+                    ExpressionKind::FieldAccess { object, field } => {
+                        let ty = self.check_field_access(callee, object, field, true);
+                        self.sema.expr_types.insert(callee.id, ty.clone());
+                        ty
+                    }
+                    ExpressionKind::OptionalAccess { object, field } => {
+                        let ty = self.check_optional_access(callee, object, field, true);
+                        self.sema.expr_types.insert(callee.id, ty.clone());
+                        ty
+                    }
+                    _ => self.check_expression(callee),
+                };
 
                 // Get function name for generic tracking
                 let function_name = if let ExpressionKind::Identifier(name) = &callee.kind {
@@ -817,77 +844,11 @@ impl TypeChecker {
             }
 
             ExpressionKind::FieldAccess { object, field } => {
-                let obj_type = self.check_expression(object);
-                self.validate_method_receiver_access(object, &obj_type, field, &expr.span);
-                let resolved_type = self.resolve_field_access(&obj_type, object, field, &expr.span);
-                // Record field resolution
-                self.sema.field_resolution.insert(
-                    expr.id,
-                    crate::sema::FieldResolution {
-                        owner_type: obj_type,
-                        field_name: field.clone(),
-                        is_method: matches!(&resolved_type, Type::Function { .. }),
-                        resolved_type: resolved_type.clone(),
-                    },
-                );
-                resolved_type
+                self.check_field_access(expr, object, field, false)
             }
 
             ExpressionKind::OptionalAccess { object, field } => {
-                let obj_type = self.check_expression(object);
-
-                match obj_type {
-                    Type::Null => Type::Null,
-                    Type::Any => Type::Optional(Box::new(Type::Any)),
-                    Type::Unknown => Type::Unknown,
-                    Type::Optional(inner) => {
-                        let field_type =
-                            self.resolve_field_access(&inner, object, field, &expr.span);
-                        self.sema.field_resolution.insert(
-                            expr.id,
-                            crate::sema::FieldResolution {
-                                owner_type: *inner,
-                                field_name: field.clone(),
-                                is_method: matches!(&field_type, Type::Function { .. }),
-                                resolved_type: field_type.clone(),
-                            },
-                        );
-                        match field_type {
-                            Type::Unknown => Type::Unknown,
-                            Type::Optional(_) => field_type,
-                            other => Type::Optional(Box::new(other)),
-                        }
-                    }
-                    Type::Struct(_) | Type::Class(_) => {
-                        let field_type =
-                            self.resolve_field_access(&obj_type, object, field, &expr.span);
-                        self.sema.field_resolution.insert(
-                            expr.id,
-                            crate::sema::FieldResolution {
-                                owner_type: obj_type,
-                                field_name: field.clone(),
-                                is_method: matches!(&field_type, Type::Function { .. }),
-                                resolved_type: field_type.clone(),
-                            },
-                        );
-                        match field_type {
-                            Type::Unknown => Type::Unknown,
-                            Type::Optional(_) => field_type,
-                            other => Type::Optional(Box::new(other)),
-                        }
-                    }
-                    other => {
-                        self.env.error(
-                            &expr.span,
-                            format!(
-                                "Cannot use optional access '?.{}' on non-optional type '{}'",
-                                field,
-                                other.display_name()
-                            ),
-                        );
-                        Type::Unknown
-                    }
-                }
+                self.check_optional_access(expr, object, field, false)
             }
 
             ExpressionKind::Index { object, index } => {
@@ -1395,8 +1356,10 @@ impl TypeChecker {
                 if let Some(type_def) = self.env.lookup_type(enum_name).cloned() {
                     if let TypeDefKind::Enum { variants } = type_def.kind {
                         // Find the variant
-                        if let Some((_, field_types)) =
-                            variants.into_iter().find(|(name, _)| name == variant_name)
+                        if let Some((_, field_types)) = variants
+                            .iter()
+                            .find(|(name, _)| name == variant_name)
+                            .cloned()
                         {
                             // Special case for Result type - return Type::Result instead of Type::Enum
                             let return_type = if enum_name == "Result" {
@@ -1436,10 +1399,15 @@ impl TypeChecker {
                                 }
                             }
                         } else {
+                            let suggestion = best_suggestion(
+                                variant_name,
+                                variants.iter().map(|(name, _)| name.as_str()),
+                            );
                             self.env.record_error(CheckerError::UnknownEnumVariant {
                                 variant: variant_name.clone(),
                                 enum_name: enum_name.clone(),
                                 span: expr.span.clone(),
+                                suggestion,
                             });
                             Type::Unknown
                         }
@@ -1451,9 +1419,11 @@ impl TypeChecker {
                         Type::Unknown
                     }
                 } else {
+                    let suggestion = self.suggest_enum_name(enum_name);
                     self.env.record_error(CheckerError::UnknownEnum {
                         name: enum_name.clone(),
                         span: expr.span.clone(),
+                        suggestion,
                     });
                     Type::Unknown
                 }
@@ -1901,9 +1871,11 @@ impl TypeChecker {
                                 TypeDefKind::Alias(ty) => ty.clone(),
                             }
                         } else {
+                            let suggestion = self.suggest_type_name(other);
                             self.env.record_error(CheckerError::UnknownType {
                                 name: other.to_string(),
                                 span: type_expr.span.clone(),
+                                suggestion,
                             });
                             Type::Unknown
                         }
@@ -2076,11 +2048,226 @@ impl TypeChecker {
         })
     }
 
+    fn suggest_variable(&self, name: &str) -> Option<String> {
+        best_suggestion(
+            name,
+            self.env
+                .visible_symbol_names()
+                .chain(self.env.aggregate_type_names()),
+        )
+    }
+
+    fn suggest_type_name(&self, name: &str) -> Option<String> {
+        best_suggestion(
+            name,
+            PRIMITIVE_TYPE_NAMES
+                .iter()
+                .copied()
+                .chain(self.env.type_names())
+                .chain(self.env.trait_names())
+                .chain(self.current_type_params.keys().map(String::as_str)),
+        )
+    }
+
+    fn suggest_aggregate_type_name(&self, name: &str) -> Option<String> {
+        best_suggestion(name, self.env.aggregate_type_names())
+    }
+
+    fn suggest_enum_name(&self, name: &str) -> Option<String> {
+        best_suggestion(name, self.env.enum_names())
+    }
+
+    fn suggest_class_member(
+        &self,
+        class_name: &str,
+        all_fields: &[(String, Type, bool)],
+        all_methods: &[(String, Type, bool)],
+        name: &str,
+        is_call: bool,
+    ) -> Option<String> {
+        let impl_names = self
+            .env
+            .get_impl_methods(class_name)
+            .into_iter()
+            .flatten()
+            .map(|m| m.name.as_str());
+        if is_call {
+            let callable_fields = all_fields.iter().filter_map(|(fname, fty, _)| {
+                matches!(fty, Type::Function { .. }).then_some(fname.as_str())
+            });
+            best_suggestion(
+                name,
+                all_methods
+                    .iter()
+                    .map(|(m, _, _)| m.as_str())
+                    .chain(impl_names)
+                    .chain(callable_fields),
+            )
+        } else {
+            best_suggestion(name, all_fields.iter().map(|(f, _, _)| f.as_str())).or_else(|| {
+                best_suggestion(
+                    name,
+                    all_methods
+                        .iter()
+                        .map(|(m, _, _)| m.as_str())
+                        .chain(impl_names),
+                )
+            })
+        }
+    }
+
+    fn suggest_struct_member(
+        &self,
+        struct_name: &str,
+        fields: &[(String, Type, bool)],
+        methods: &[(String, Type, bool)],
+        name: &str,
+        is_call: bool,
+    ) -> Option<String> {
+        let impl_names = self
+            .env
+            .get_impl_methods(struct_name)
+            .into_iter()
+            .flatten()
+            .map(|m| m.name.as_str());
+        if is_call {
+            let callable_fields = fields.iter().filter_map(|(fname, fty, _)| {
+                matches!(fty, Type::Function { .. }).then_some(fname.as_str())
+            });
+            best_suggestion(
+                name,
+                methods
+                    .iter()
+                    .map(|(m, _, _)| m.as_str())
+                    .chain(impl_names)
+                    .chain(callable_fields),
+            )
+        } else {
+            best_suggestion(name, fields.iter().map(|(f, _, _)| f.as_str())).or_else(|| {
+                best_suggestion(
+                    name,
+                    methods.iter().map(|(m, _, _)| m.as_str()).chain(impl_names),
+                )
+            })
+        }
+    }
+
+    fn suggest_interface_method(&self, interface_name: &str, name: &str) -> Option<String> {
+        let type_def = self.env.lookup_type(interface_name)?;
+        let TypeDefKind::Interface { methods } = &type_def.kind else {
+            return None;
+        };
+        best_suggestion(name, methods.iter().map(|(m, _)| m.as_str()))
+    }
+
+    fn suggest_primitive_method(
+        &self,
+        type_name: &str,
+        builtins: &[&str],
+        name: &str,
+    ) -> Option<String> {
+        let impl_names = self
+            .env
+            .get_impl_methods(type_name)
+            .into_iter()
+            .flatten()
+            .map(|m| m.name.as_str());
+        best_suggestion(name, builtins.iter().copied().chain(impl_names))
+    }
+
+    fn check_field_access(
+        &mut self,
+        expr: &Expression,
+        object: &Expression,
+        field: &str,
+        is_call: bool,
+    ) -> Type {
+        let obj_type = self.check_expression(object);
+        self.validate_method_receiver_access(object, &obj_type, field, &expr.span);
+        let resolved_type =
+            self.resolve_field_access(&obj_type, object, field, &expr.span, is_call);
+        // Record field resolution
+        self.sema.field_resolution.insert(
+            expr.id,
+            crate::sema::FieldResolution {
+                owner_type: obj_type,
+                field_name: field.to_string(),
+                is_method: matches!(&resolved_type, Type::Function { .. }),
+                resolved_type: resolved_type.clone(),
+            },
+        );
+        resolved_type
+    }
+
+    fn check_optional_access(
+        &mut self,
+        expr: &Expression,
+        object: &Expression,
+        field: &str,
+        is_call: bool,
+    ) -> Type {
+        let obj_type = self.check_expression(object);
+
+        match obj_type {
+            Type::Null => Type::Null,
+            Type::Any => Type::Optional(Box::new(Type::Any)),
+            Type::Unknown => Type::Unknown,
+            Type::Optional(inner) => {
+                let field_type =
+                    self.resolve_field_access(&inner, object, field, &expr.span, is_call);
+                self.sema.field_resolution.insert(
+                    expr.id,
+                    crate::sema::FieldResolution {
+                        owner_type: *inner,
+                        field_name: field.to_string(),
+                        is_method: matches!(&field_type, Type::Function { .. }),
+                        resolved_type: field_type.clone(),
+                    },
+                );
+                match field_type {
+                    Type::Unknown => Type::Unknown,
+                    Type::Optional(_) => field_type,
+                    other => Type::Optional(Box::new(other)),
+                }
+            }
+            Type::Struct(_) | Type::Class(_) => {
+                let field_type =
+                    self.resolve_field_access(&obj_type, object, field, &expr.span, is_call);
+                self.sema.field_resolution.insert(
+                    expr.id,
+                    crate::sema::FieldResolution {
+                        owner_type: obj_type,
+                        field_name: field.to_string(),
+                        is_method: matches!(&field_type, Type::Function { .. }),
+                        resolved_type: field_type.clone(),
+                    },
+                );
+                match field_type {
+                    Type::Unknown => Type::Unknown,
+                    Type::Optional(_) => field_type,
+                    other => Type::Optional(Box::new(other)),
+                }
+            }
+            other => {
+                self.env.error(
+                    &expr.span,
+                    format!(
+                        "Cannot use optional access '?.{}' on non-optional type '{}'",
+                        field,
+                        other.display_name()
+                    ),
+                );
+                Type::Unknown
+            }
+        }
+    }
+
     pub(super) fn resolve_generic_field_access(
         &mut self,
         instance: crate::sema::GenericTypeInstance,
         field: &str,
         span: &Span,
+        is_call: bool,
     ) -> Type {
         let params = self
             .env
@@ -2092,26 +2279,25 @@ impl TypeChecker {
             .zip(instance.args.iter().cloned())
             .collect();
         let Some(type_def) = self.env.lookup_type(&instance.base_name).cloned() else {
+            let suggestion = self.suggest_type_name(&instance.base_name);
             self.env.record_error(CheckerError::UnknownType {
                 name: instance.base_name,
                 span: span.clone(),
+                suggestion,
             });
             return Type::Unknown;
         };
 
-        match type_def.kind {
-            TypeDefKind::Struct { fields, methods }
-            | TypeDefKind::Class {
-                fields, methods, ..
-            } => {
+        let suggestion = match &type_def.kind {
+            TypeDefKind::Struct { fields, methods } => {
                 for (field_name, field_type, _) in fields {
                     if field_name == field {
-                        return self.substitute_type(&field_type, &bindings);
+                        return self.substitute_type(field_type, &bindings);
                     }
                 }
                 for (method_name, method_type, _) in methods {
                     if method_name == field {
-                        return self.substitute_type(&method_type, &bindings);
+                        return self.substitute_type(method_type, &bindings);
                     }
                 }
                 if let Some(method_type) = self.impl_method_to_function_with_bindings(
@@ -2121,27 +2307,52 @@ impl TypeChecker {
                 ) {
                     return method_type;
                 }
+                self.suggest_struct_member(&instance.base_name, fields, methods, field, is_call)
+            }
+            TypeDefKind::Class {
+                fields, methods, ..
+            } => {
+                for (field_name, field_type, _) in fields {
+                    if field_name == field {
+                        return self.substitute_type(field_type, &bindings);
+                    }
+                }
+                for (method_name, method_type, _) in methods {
+                    if method_name == field {
+                        return self.substitute_type(method_type, &bindings);
+                    }
+                }
+                if let Some(method_type) = self.impl_method_to_function_with_bindings(
+                    &instance.base_name,
+                    field,
+                    &bindings,
+                ) {
+                    return method_type;
+                }
+                self.suggest_class_member(&instance.base_name, fields, methods, field, is_call)
             }
             TypeDefKind::Enum { .. } if field == "__enum" || field == "__variant" => {
                 return Type::String;
             }
-            _ => {}
-        }
+            _ => None,
+        };
 
-        self.env.error(
-            span,
-            format!(
-                "Unknown field or method: {} on type {}<{}>",
-                field,
-                instance.base_name,
-                instance
-                    .args
-                    .iter()
-                    .map(Type::display_name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+        let base_msg = format!(
+            "Unknown field or method: {} on type {}<{}>",
+            field,
+            instance.base_name,
+            instance
+                .args
+                .iter()
+                .map(Type::display_name)
+                .collect::<Vec<_>>()
+                .join(", ")
         );
+        let msg = match suggestion {
+            Some(name) => format!("{} (did you mean '{}'?)", base_msg, name),
+            None => base_msg,
+        };
+        self.env.error(span, msg);
         Type::Unknown
     }
 
@@ -2152,19 +2363,23 @@ impl TypeChecker {
         object: &Expression,
         field: &str,
         span: &Span,
+        is_call: bool,
     ) -> Type {
         if let Some(instance) = self.generic_type_instance(obj_type).cloned() {
-            return self.resolve_generic_field_access(instance, field, span);
+            return self.resolve_generic_field_access(instance, field, span, is_call);
         }
         if obj_type.is_builtin_range() {
             return match field {
                 "start" | "end" => Type::Int,
                 "inclusive" => Type::Bool,
                 _ => {
-                    self.env.error(
-                        span,
-                        format!("Unknown field or method: {} on type range", field),
-                    );
+                    let suggestion = best_suggestion(field, ["start", "end", "inclusive"]);
+                    self.env.record_error(CheckerError::UnknownField {
+                        field: field.to_string(),
+                        on_type: "range".to_string(),
+                        span: span.clone(),
+                        suggestion,
+                    });
                     Type::Unknown
                 }
             };
@@ -2200,13 +2415,28 @@ impl TypeChecker {
                 if let Some(ty) = self.impl_method_to_function(name, field) {
                     return ty;
                 }
-                self.env.error(
-                    span,
-                    format!("Unknown field or method: {} on type {}", field, name),
-                );
+                let suggestion =
+                    self.suggest_class_member(name, &all_fields, &all_methods, field, is_call);
+                if is_call {
+                    self.env.record_error(CheckerError::UnknownMethod {
+                        method: field.to_string(),
+                        on_type: name.clone(),
+                        span: span.clone(),
+                        suggestion,
+                    });
+                } else {
+                    self.env.record_error(CheckerError::UnknownField {
+                        field: field.to_string(),
+                        on_type: name.clone(),
+                        span: span.clone(),
+                        suggestion,
+                    });
+                }
                 Type::Unknown
             }
             Type::Struct(name) => {
+                let mut struct_suggestion = None;
+                let mut known_struct = false;
                 if let Some(type_def) = self.env.lookup_type(name) {
                     if let TypeDefKind::Struct { fields, methods } = &type_def.kind {
                         for (field_name, field_type, _) in fields {
@@ -2222,10 +2452,26 @@ impl TypeChecker {
                         if let Some(ty) = self.impl_method_to_function(name, field) {
                             return ty;
                         }
-                        self.env.error(
-                            span,
-                            format!("Unknown field or method: {} on type {}", field, name),
-                        );
+                        known_struct = true;
+                        struct_suggestion =
+                            self.suggest_struct_member(name, fields, methods, field, is_call);
+                    }
+                }
+                if known_struct {
+                    if is_call {
+                        self.env.record_error(CheckerError::UnknownMethod {
+                            method: field.to_string(),
+                            on_type: name.clone(),
+                            span: span.clone(),
+                            suggestion: struct_suggestion,
+                        });
+                    } else {
+                        self.env.record_error(CheckerError::UnknownField {
+                            field: field.to_string(),
+                            on_type: name.clone(),
+                            span: span.clone(),
+                            suggestion: struct_suggestion,
+                        });
                     }
                 }
                 Type::Unknown
@@ -2234,10 +2480,13 @@ impl TypeChecker {
                 if let Some(ty) = self.instance_method_type(obj_type, field) {
                     return ty;
                 }
-                self.env.error(
-                    span,
-                    format!("Unknown field or method: {} on interface {}", field, name),
-                );
+                let suggestion = self.suggest_interface_method(name, field);
+                self.env.record_error(CheckerError::UnknownMethod {
+                    method: field.to_string(),
+                    on_type: name.clone(),
+                    span: span.clone(),
+                    suggestion,
+                });
                 Type::Unknown
             }
             Type::Unknown => {
@@ -2255,10 +2504,12 @@ impl TypeChecker {
                 if let Some(ty) = self.impl_method_to_function("int", field) {
                     return ty;
                 }
+                let suggestion = self.suggest_primitive_method("int", &[], field);
                 self.env.record_error(CheckerError::UnknownMethod {
                     method: field.to_string(),
                     on_type: "int".to_string(),
                     span: span.clone(),
+                    suggestion,
                 });
                 Type::Unknown
             }
@@ -2266,10 +2517,12 @@ impl TypeChecker {
                 if let Some(ty) = self.impl_method_to_function("float", field) {
                     return ty;
                 }
+                let suggestion = self.suggest_primitive_method("float", &[], field);
                 self.env.record_error(CheckerError::UnknownMethod {
                     method: field.to_string(),
                     on_type: "float".to_string(),
                     span: span.clone(),
+                    suggestion,
                 });
                 Type::Unknown
             }
@@ -2284,10 +2537,12 @@ impl TypeChecker {
                         required_params: 0,
                     };
                 }
+                let suggestion = self.suggest_primitive_method("string", &["len"], field);
                 self.env.record_error(CheckerError::UnknownMethod {
                     method: field.to_string(),
                     on_type: "string".to_string(),
                     span: span.clone(),
+                    suggestion,
                 });
                 Type::Unknown
             }
@@ -2316,10 +2571,30 @@ impl TypeChecker {
                         required_params: 0,
                     },
                     _ => {
+                        let specific_impls = self
+                            .env
+                            .get_impl_methods(&specific_type_name)
+                            .into_iter()
+                            .flatten()
+                            .map(|m| m.name.as_str());
+                        let generic_impls = self
+                            .env
+                            .get_impl_methods("array")
+                            .into_iter()
+                            .flatten()
+                            .map(|m| m.name.as_str());
+                        let suggestion = best_suggestion(
+                            field,
+                            ["len", "push", "pop"]
+                                .into_iter()
+                                .chain(specific_impls)
+                                .chain(generic_impls),
+                        );
                         self.env.record_error(CheckerError::UnknownMethod {
                             method: field.to_string(),
                             on_type: "array".to_string(),
                             span: span.clone(),
+                            suggestion,
                         });
                         Type::Unknown
                     }

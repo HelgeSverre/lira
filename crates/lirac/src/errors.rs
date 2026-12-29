@@ -62,21 +62,25 @@ pub enum CheckerError {
     UndefinedVariable {
         name: String,
         span: Span,
+        suggestion: Option<String>,
     },
     UnknownMethod {
         method: String,
         on_type: String,
         span: Span,
+        suggestion: Option<String>,
     },
     UnknownField {
         field: String,
         on_type: String,
         span: Span,
+        suggestion: Option<String>,
     },
     UnknownEnumVariant {
         variant: String,
         enum_name: String,
         span: Span,
+        suggestion: Option<String>,
     },
     NotAnEnum {
         type_name: String,
@@ -85,6 +89,7 @@ pub enum CheckerError {
     UnknownType {
         name: String,
         span: Span,
+        suggestion: Option<String>,
     },
     ArgumentCountMismatch {
         expected: usize,
@@ -171,6 +176,7 @@ pub enum CheckerError {
     UnknownEnum {
         name: String,
         span: Span,
+        suggestion: Option<String>,
     },
     /// A `match` over an enum scrutinee does not cover all variants and has no
     /// wildcard / catch-all arm.
@@ -219,6 +225,20 @@ impl CheckerError {
         }
     }
 
+    /// Return the optional "did you mean" identifier suggestion attached to
+    /// this error, if any.
+    pub fn suggestion(&self) -> Option<&str> {
+        match self {
+            Self::UndefinedVariable { suggestion, .. }
+            | Self::UnknownMethod { suggestion, .. }
+            | Self::UnknownField { suggestion, .. }
+            | Self::UnknownEnumVariant { suggestion, .. }
+            | Self::UnknownType { suggestion, .. }
+            | Self::UnknownEnum { suggestion, .. } => suggestion.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The message text without the leading "line:column: " location prefix.
     /// [`message`](Self::message) prepends the location to this exactly once,
     /// so each arm here is the single source of truth for its wording.
@@ -229,26 +249,45 @@ impl CheckerError {
                 expected.display_name(),
                 got.display_name()
             ),
-            Self::UndefinedVariable { name, .. } => {
-                format!("Undefined variable: {}", name)
-            }
+            Self::UndefinedVariable {
+                name, suggestion, ..
+            } => with_suggestion(
+                format!("Undefined variable: {}", name),
+                suggestion.as_deref(),
+            ),
             Self::UnknownMethod {
-                method, on_type, ..
-            } => {
-                format!("Unknown method: {} on type {}", method, on_type)
-            }
-            Self::UnknownField { field, on_type, .. } => {
-                format!("Unknown field: {} on type {}", field, on_type)
-            }
+                method,
+                on_type,
+                suggestion,
+                ..
+            } => with_suggestion(
+                format!("Unknown method: {} on type {}", method, on_type),
+                suggestion.as_deref(),
+            ),
+            Self::UnknownField {
+                field,
+                on_type,
+                suggestion,
+                ..
+            } => with_suggestion(
+                format!("Unknown field: {} on type {}", field, on_type),
+                suggestion.as_deref(),
+            ),
             Self::UnknownEnumVariant {
-                variant, enum_name, ..
-            } => {
-                format!("Unknown variant '{}' for enum '{}'", variant, enum_name)
-            }
+                variant,
+                enum_name,
+                suggestion,
+                ..
+            } => with_suggestion(
+                format!("Unknown variant '{}' for enum '{}'", variant, enum_name),
+                suggestion.as_deref(),
+            ),
             Self::NotAnEnum { type_name, .. } => {
                 format!("'{}' is not an enum", type_name)
             }
-            Self::UnknownType { name, .. } => format!("Unknown type: {}", name),
+            Self::UnknownType {
+                name, suggestion, ..
+            } => with_suggestion(format!("Unknown type: {}", name), suggestion.as_deref()),
             Self::ArgumentCountMismatch { expected, got, .. } => {
                 format!("Expected {} arguments, got {}", expected, got)
             }
@@ -343,7 +382,9 @@ impl CheckerError {
             Self::CannotAccessField { ty, .. } => {
                 format!("Cannot access field on type: '{}'", ty.display_name())
             }
-            Self::UnknownEnum { name, .. } => format!("Unknown enum: {}", name),
+            Self::UnknownEnum {
+                name, suggestion, ..
+            } => with_suggestion(format!("Unknown enum: {}", name), suggestion.as_deref()),
             Self::NonExhaustiveMatch {
                 enum_name, missing, ..
             } => {
@@ -368,6 +409,13 @@ impl CheckerError {
 impl fmt::Display for CheckerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.message())
+    }
+}
+
+fn with_suggestion(base: String, suggestion: Option<&str>) -> String {
+    match suggestion {
+        Some(name) => format!("{} (did you mean '{}'?)", base, name),
+        None => base,
     }
 }
 

@@ -6,6 +6,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::suggest::best_suggestion;
 use super::{ImplMethod, Symbol, SymbolKind, Type, TypeChecker, TypeDef, TypeDefKind};
 use crate::ast::*;
 use crate::collections::{HashMap, HashSet};
@@ -572,10 +573,15 @@ impl TypeChecker {
                 // Validate parent class exists
                 if let Some(parent_name) = parent {
                     if self.env.lookup_type(parent_name).is_none() {
-                        self.env.error(
-                            &stmt.span,
-                            format!("Parent class '{}' not found", parent_name),
-                        );
+                        let suggestion = best_suggestion(parent_name, self.env.class_names());
+                        let message = match suggestion {
+                            Some(s) => format!(
+                                "Parent class '{}' not found (did you mean '{}'?)",
+                                parent_name, s
+                            ),
+                            None => format!("Parent class '{}' not found", parent_name),
+                        };
+                        self.env.error(&stmt.span, message);
                     } else if let Some(type_def) = self.env.lookup_type(parent_name) {
                         if !matches!(type_def.kind, TypeDefKind::Class { .. }) {
                             self.env.error(
@@ -1018,8 +1024,15 @@ impl TypeChecker {
                         );
                     } else {
                         // Trait doesn't exist
-                        self.env
-                            .error(&stmt.span, format!("trait `{}` is not defined", trait_nm));
+                        let suggestion = best_suggestion(trait_nm, self.env.trait_names());
+                        let message = match suggestion {
+                            Some(s) => format!(
+                                "trait `{}` is not defined (did you mean '{}'?)",
+                                trait_nm, s
+                            ),
+                            None => format!("trait `{}` is not defined", trait_nm),
+                        };
+                        self.env.error(&stmt.span, message);
                     }
                 }
 

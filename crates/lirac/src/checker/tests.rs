@@ -4403,3 +4403,500 @@ class BadChild extends Base {
         "__reactive_id field on subclass of @reactive class must be rejected"
     );
 }
+
+// ========================================================================
+// Did-you-mean suggestion diagnostics (T9.7)
+// ========================================================================
+
+#[test]
+fn suggests_local_variable_function_extern_const_and_builtin_typos() {
+    // Local variable transposition (`conut` -> `count`).
+    let errors = collect_errors("let count = 1\nlet next = conut");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "conut" && s == "count"
+        ) && e.body() == "Undefined variable: conut (did you mean 'count'?)"),
+        "expected local variable suggestion, got: {errors:?}"
+    );
+    assert!(check_source("let count = 1\nlet next = count").is_ok());
+
+    // Builtin function transposition (`pritnln` -> `println`).
+    let errors = collect_errors("pritnln(\"hello\")");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "pritnln" && s == "println"
+        ) && e.body()
+            == "Undefined variable: pritnln (did you mean 'println'?)"),
+        "expected builtin suggestion, got: {errors:?}"
+    );
+
+    // User-defined function typo.
+    let errors = collect_errors("fn compute_total(x: int) -> int { return x }\ncompute_totla(1)");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "compute_totla" && s == "compute_total"
+        )),
+        "expected function suggestion, got: {errors:?}"
+    );
+
+    // Extern function typo.
+    let errors = collect_errors("extern fn host_draw(x: int)\nhost_drwa(1)");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "host_drwa" && s == "host_draw"
+        )),
+        "expected extern fn suggestion, got: {errors:?}"
+    );
+
+    // Constant typo.
+    let errors = collect_errors("const MAX_RETRIES = 3\nlet n = MAX_RETREIS");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "MAX_RETREIS" && s == "MAX_RETRIES"
+        )),
+        "expected constant suggestion, got: {errors:?}"
+    );
+}
+
+#[test]
+fn suggests_struct_and_inherited_class_field_typos() {
+    // Struct field access typo (`usrname` -> `username`).
+    let errors = collect_errors(
+        r#"
+struct User {
+    username: string
+}
+let u = User { username: "alice" }
+let n = u.usrname
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownField {
+                field,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if field == "usrname" && on_type == "User" && s == "username"
+        ) && e.body()
+            == "Unknown field: usrname on type User (did you mean 'username'?)"),
+        "expected struct field suggestion, got: {errors:?}"
+    );
+
+    // Struct literal field typo.
+    let errors = collect_errors(
+        r#"
+struct User {
+    username: string
+}
+let u = User { usrname: "alice" }
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownField {
+                field,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if field == "usrname" && on_type == "User" && s == "username"
+        )),
+        "expected struct literal field suggestion, got: {errors:?}"
+    );
+
+    // Inherited class field access and literal typos.
+    let errors = collect_errors(
+        r#"
+class Account {
+    username: string
+}
+class Admin extends Account {
+    role: string
+}
+let a = Admin { username: "root", role: "super" }
+let n = a.usrname
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownField {
+                field,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if field == "usrname" && on_type == "Admin" && s == "username"
+        ) && e.body()
+            == "Unknown field: usrname on type Admin (did you mean 'username'?)"),
+        "expected inherited class field suggestion, got: {errors:?}"
+    );
+
+    let errors = collect_errors(
+        r#"
+class Account {
+    username: string
+}
+class Admin extends Account {
+    role: string
+}
+let a = Admin { usrname: "root", role: "super" }
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownField {
+                field,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if field == "usrname" && on_type == "Admin" && s == "username"
+        )),
+        "expected inherited class literal field suggestion, got: {errors:?}"
+    );
+}
+
+#[test]
+fn suggests_class_inherited_impl_interface_and_builtin_method_typos() {
+    // Class inline method typo (`incremnt` -> `increment`).
+    let errors = collect_errors(
+        r#"
+class Counter {
+    var value: int
+    fn increment(self) {
+        self.value = self.value + 1
+    }
+}
+let c = Counter { value: 0 }
+c.incremnt()
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownMethod {
+                method,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if method == "incremnt" && on_type == "Counter" && s == "increment"
+        ) && e.body()
+            == "Unknown method: incremnt on type Counter (did you mean 'increment'?)"),
+        "expected class method suggestion, got: {errors:?}"
+    );
+
+    // Inherited class method typo.
+    let errors = collect_errors(
+        r#"
+class Counter {
+    var value: int
+    fn increment(self) {
+        self.value = self.value + 1
+    }
+}
+class StepCounter extends Counter {
+    step: int
+}
+let sc = StepCounter { value: 0, step: 2 }
+sc.incremnt()
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownMethod {
+                method,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if method == "incremnt" && on_type == "StepCounter" && s == "increment"
+        )),
+        "expected inherited class method suggestion, got: {errors:?}"
+    );
+
+    // Impl method typo on struct.
+    let errors = collect_errors(
+        r#"
+struct Point {
+    x: int
+}
+impl Point {
+    fn distance(self) -> int {
+        return self.x
+    }
+}
+let p = Point { x: 3 }
+p.distnce()
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownMethod {
+                method,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if method == "distnce" && on_type == "Point" && s == "distance"
+        )),
+        "expected impl method suggestion, got: {errors:?}"
+    );
+
+    // Interface method typo.
+    let errors = collect_errors(
+        r#"
+interface Greeter {
+    fn greet(self) -> string
+}
+fn say_hi(g: Greeter) {
+    g.gret()
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownMethod {
+                method,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if method == "gret" && on_type == "Greeter" && s == "greet"
+        )),
+        "expected interface method suggestion, got: {errors:?}"
+    );
+
+    // Built-in array method typo (`psuh` -> `push`).
+    let errors = collect_errors("let items = [1, 2]\nitems.psuh(3)");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownMethod {
+                method,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if method == "psuh" && on_type == "array" && s == "push"
+        ) && e.body()
+            == "Unknown method: psuh on type array (did you mean 'push'?)"),
+        "expected array method suggestion, got: {errors:?}"
+    );
+
+    // Built-in string method typo (`lne` -> `len`).
+    let errors = collect_errors("let s = \"hello\"\ns.lne()");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownMethod {
+                method,
+                on_type,
+                suggestion: Some(s),
+                ..
+            } if method == "lne" && on_type == "string" && s == "len"
+        )),
+        "expected string method suggestion, got: {errors:?}"
+    );
+}
+
+#[test]
+fn suggests_enum_variant_enum_name_and_type_name_typos() {
+    // Enum variant typo (`Color::Grren` -> `Green`).
+    let errors = collect_errors("enum Color { Red, Green, Blue }\nlet c = Color::Grren");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownEnumVariant {
+                variant,
+                enum_name,
+                suggestion: Some(s),
+                ..
+            } if variant == "Grren" && enum_name == "Color" && s == "Green"
+        ) && e.body()
+            == "Unknown variant 'Grren' for enum 'Color' (did you mean 'Green'?)"),
+        "expected enum variant suggestion, got: {errors:?}"
+    );
+
+    // Enum name typo (`Colr::Grren` -> `Color`).
+    let errors = collect_errors("enum Color { Red, Green, Blue }\nlet c = Colr::Grren");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownEnum {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "Colr" && s == "Color"
+        ) && e.body() == "Unknown enum: Colr (did you mean 'Color'?)"),
+        "expected enum name suggestion, got: {errors:?}"
+    );
+
+    // Primitive type typo (`strng` -> `string`).
+    let errors = collect_errors("let s: strng = \"hi\"");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownType {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "strng" && s == "string"
+        ) && e.body() == "Unknown type: strng (did you mean 'string'?)"),
+        "expected primitive type suggestion, got: {errors:?}"
+    );
+
+    // Sized integer type typo (`int33` -> `int32`).
+    let errors = collect_errors("let n: int33 = 1");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UnknownType {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "int33" && s == "int32"
+        )),
+        "expected sized int type suggestion, got: {errors:?}"
+    );
+
+    // User type annotation typo (`Usre` -> `User`) and struct literal typo.
+    let errors = collect_errors(
+        r#"
+struct User {
+    name: string
+}
+let a: Usre = User { name: "alice" }
+let b = Usre { name: "bob" }
+"#,
+    );
+    let user_suggestions = errors
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CheckerError::UnknownType {
+                    name,
+                    suggestion: Some(s),
+                    ..
+                } if name == "Usre" && s == "User"
+            )
+        })
+        .count();
+    assert_eq!(
+        user_suggestions, 2,
+        "expected both type annotation and struct literal to suggest User, got: {errors:?}"
+    );
+}
+
+#[test]
+fn suppresses_noisy_suggestions_internal_names_and_breaks_ties_deterministically() {
+    // 1-char variable `x` never suggests `y` or anything else.
+    let errors = collect_errors("let y = 1\nlet z = x");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: None,
+                ..
+            } if name == "x"
+        ) && e.body() == "Undefined variable: x"),
+        "1-char identifier must not get a suggestion, got: {errors:?}"
+    );
+
+    // Completely unrelated identifier `missing` never suggests `a`.
+    let errors = collect_errors("let a = 1\nlet b = missing");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: None,
+                ..
+            } if name == "missing"
+        ) && e.body() == "Undefined variable: missing"),
+        "unrelated identifier must not get a suggestion, got: {errors:?}"
+    );
+
+    // Internal compiler `__rx_*` names are never suggested.
+    let errors = collect_errors("let __rx_count = 1\nlet v = __rx_conut");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: None,
+                ..
+            } if name == "__rx_conut"
+        )),
+        "internal __ names must never be suggested, got: {errors:?}"
+    );
+
+    // Deterministic tie-breaking: equidistant candidates always pick the
+    // lexicographically smallest name regardless of HashMap order.
+    let errors = collect_errors("let part = 1\nlet bart = 2\nlet dart = 3\nlet v = cart");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            CheckerError::UndefinedVariable {
+                name,
+                suggestion: Some(s),
+                ..
+            } if name == "cart" && s == "bart"
+        ) && e.suggestion() == Some("bart")),
+        "expected deterministic tie-break to 'bart', got: {errors:?}"
+    );
+
+    // Parent class and trait typos also provide suggestions.
+    let parent_err = check_source("class Animal { name: string }\nclass Dog extends Animla {}")
+        .expect_err("misspelled parent class must fail");
+    assert!(
+        parent_err.contains("Parent class 'Animla' not found (did you mean 'Animal'?)"),
+        "expected parent class suggestion, got: {parent_err}"
+    );
+
+    let trait_err = check_source(
+        r#"
+trait Printable {
+    fn show(self) -> string
+}
+struct Item {
+    id: int
+}
+impl Printbale for Item {
+    fn show(self) -> string { return "" }
+}
+"#,
+    )
+    .expect_err("misspelled trait must fail");
+    assert!(
+        trait_err.contains("trait `Printbale` is not defined (did you mean 'Printable'?)"),
+        "expected trait suggestion, got: {trait_err}"
+    );
+}

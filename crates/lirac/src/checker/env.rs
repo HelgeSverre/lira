@@ -536,6 +536,51 @@ impl TypeEnv {
         None
     }
 
+    /// Iterate all symbol names currently visible across active scopes
+    /// (locals, parameters, constants, functions, extern functions, builtins).
+    pub(super) fn visible_symbol_names(&self) -> impl Iterator<Item = &str> {
+        self.scopes
+            .iter()
+            .flat_map(|scope| scope.keys().map(String::as_str))
+    }
+
+    /// Iterate all declared type names (structs, classes, enums, interfaces,
+    /// aliases, and built-in primitive/Result entries).
+    pub(super) fn type_names(&self) -> impl Iterator<Item = &str> {
+        self.type_defs.keys().map(String::as_str)
+    }
+
+    /// Iterate declared struct and class names (valid targets for aggregate
+    /// literals and static method receivers).
+    pub(super) fn aggregate_type_names(&self) -> impl Iterator<Item = &str> {
+        self.type_defs.iter().filter_map(|(name, def)| {
+            matches!(
+                def.kind,
+                TypeDefKind::Struct { .. } | TypeDefKind::Class { .. }
+            )
+            .then_some(name.as_str())
+        })
+    }
+
+    /// Iterate declared class names.
+    pub(super) fn class_names(&self) -> impl Iterator<Item = &str> {
+        self.type_defs.iter().filter_map(|(name, def)| {
+            matches!(def.kind, TypeDefKind::Class { .. }).then_some(name.as_str())
+        })
+    }
+
+    /// Iterate declared enum names.
+    pub(super) fn enum_names(&self) -> impl Iterator<Item = &str> {
+        self.type_defs.iter().filter_map(|(name, def)| {
+            matches!(def.kind, TypeDefKind::Enum { .. }).then_some(name.as_str())
+        })
+    }
+
+    /// Iterate declared trait names.
+    pub(super) fn trait_names(&self) -> impl Iterator<Item = &str> {
+        self.trait_defs.keys().map(String::as_str)
+    }
+
     /// Refine an array binding after `push` supplies a value.
     ///
     /// Empty arrays learn their first element type. Concrete homogeneous arrays
