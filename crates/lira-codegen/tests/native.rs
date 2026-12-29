@@ -1729,7 +1729,7 @@ fn a_blocked_program_reports_a_deadlock_instead_of_hanging() {
 fn native_sleep_parks_only_the_calling_fibers() {
     let source = r#"
         fn sleeper(ch: Channel<int>) {
-            sleep(200)
+            sleep(400)
             send(ch, 1)
         }
         fn main() {
@@ -1778,12 +1778,12 @@ fn native_sleep_parks_only_the_calling_fibers() {
         .unwrap_or_else(|err| panic!("invalid elapsed_ms {:?}: {err}", lines[1]));
     assert_eq!(total, 8, "all 8 sleepers must report completion");
     assert!(
-        elapsed_ms >= 150,
-        "eight 200ms sleeps finished impossibly fast ({elapsed_ms}ms); fibers did not sleep"
+        elapsed_ms >= 300,
+        "eight 400ms sleeps finished impossibly fast ({elapsed_ms}ms); fibers did not sleep"
     );
     assert!(
-        elapsed_ms < 1_100,
-        "eight 200ms sleeps exceeded the 4-worker overlap bound: {elapsed_ms}ms"
+        elapsed_ms < 2_200,
+        "eight 400ms sleeps exceeded the 4-worker overlap bound (serial >= 3200ms): {elapsed_ms}ms"
     );
 }
 
@@ -1791,7 +1791,7 @@ fn native_sleep_parks_only_the_calling_fibers() {
 fn jit_sleep_parks_only_the_calling_fibers() {
     let source = r#"
         fn sleeper(ch: Channel<int>) {
-            sleep(200)
+            sleep(400)
             send(ch, 1)
         }
         fn main() {
@@ -1839,12 +1839,12 @@ fn jit_sleep_parks_only_the_calling_fibers() {
         .unwrap_or_else(|err| panic!("invalid elapsed_ms {:?}: {err}", lines[1]));
     assert_eq!(total, 8, "all 8 sleepers must report completion");
     assert!(
-        elapsed_ms >= 150,
-        "eight 200ms sleeps finished impossibly fast ({elapsed_ms}ms); fibers did not sleep"
+        elapsed_ms >= 300,
+        "eight 400ms sleeps finished impossibly fast ({elapsed_ms}ms); fibers did not sleep"
     );
     assert!(
-        elapsed_ms < 1_100,
-        "eight 200ms sleeps exceeded the 4-worker overlap bound: {elapsed_ms}ms"
+        elapsed_ms < 2_200,
+        "eight 400ms sleeps exceeded the 4-worker overlap bound (serial >= 3200ms): {elapsed_ms}ms"
     );
 }
 

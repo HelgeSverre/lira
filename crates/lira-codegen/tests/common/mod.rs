@@ -609,7 +609,19 @@ fn child_memory_bytes_once(pid: u32) -> io::Result<Option<u64>> {
             Err(_) => continue,
         };
         let stat_path = entry.path().join("stat");
-        let stat = std::fs::read_to_string(stat_path)?;
+        // Any unrelated process on the host may exit between `read_dir("/proc")`
+        // and reading its `stat` entry; skip vanished entries instead of failing
+        // the bounded child's process-group snapshot.
+        let stat = match std::fs::read_to_string(stat_path) {
+            Ok(stat) => stat,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         // `comm` is parenthesized and may itself contain spaces and `)`.
         // Searching from the right leaves the stable fields after it intact.
         let Some(comm_end) = stat.rfind(')') else {
@@ -776,7 +788,12 @@ fn completed_group_has_no_descendants(group_id: libc::pid_t) -> io::Result<bool>
         };
         let stat = match std::fs::read_to_string(entry.path().join("stat")) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         };
         let Some(comm_end) = stat.rfind(')') else {

@@ -1057,7 +1057,8 @@ static int fs_work(void *ptr, void **out) {
             FILE *out_file = in != NULL && arg->b != NULL ? fopen(arg->b, "wb") : NULL;
             char buffer[8192]; size_t n; int ok = in != NULL && out_file != NULL;
             while (ok && (n = fread(buffer, 1, sizeof(buffer), in)) > 0) if (fwrite(buffer, 1, n, out_file) != n) ok = 0;
-            if (in != NULL) fclose(in); if (out_file != NULL) ok = fclose(out_file) == 0 && ok;
+            if (in != NULL) fclose(in);
+            if (out_file != NULL) ok = fclose(out_file) == 0 && ok;
             result->boolean = ok; break;
         }
         case FS_LISTDIR: {

@@ -520,7 +520,12 @@ fn list_group_pids(group_id: libc::pid_t) -> io::Result<Vec<(libc::pid_t, bool)>
         };
         let stat = match std::fs::read_to_string(entry.path().join("stat")) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         };
         let (member_group, is_zombie) = parse_proc_stat_group_and_zombie(member_pid, &stat)?;
@@ -815,6 +820,36 @@ fn mac_group_footprint_once(group_id: libc::pid_t) -> io::Result<u64> {
     Ok(total)
 }
 
+#[cfg(target_os = "linux")]
+fn linux_group_resident_bytes(group_id: libc::pid_t) -> Result<u64, String> {
+    retry_complete_group_snapshot(GROUP_MEMORY_SNAPSHOT_RETRIES, || {
+        linux_group_resident_bytes_once(group_id)
+    })
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_group_resident_bytes_once(group_id: libc::pid_t) -> io::Result<u64> {
+    let members = list_group_pids(group_id)?;
+    if members.is_empty() {
+        return Err(io::Error::other(
+            "process group enumeration returned no live members",
+        ));
+    }
+    let mut total = 0u64;
+    for (pid, is_zombie) in members {
+        if is_zombie {
+            continue;
+        }
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let resident_bytes = parse_proc_status_rss_bytes(pid, &status)?;
+        total = total
+            .checked_add(resident_bytes)
+            .ok_or_else(|| io::Error::other("process group resident memory overflowed"))?;
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,34 +970,4 @@ mod tests {
         let missing = "Name:\tworker\nState:\tR (running)\nPid:\t42\n";
         assert!(parse_proc_status_rss_bytes(42, missing).is_err());
     }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_group_resident_bytes(group_id: libc::pid_t) -> Result<u64, String> {
-    retry_complete_group_snapshot(GROUP_MEMORY_SNAPSHOT_RETRIES, || {
-        linux_group_resident_bytes_once(group_id)
-    })
-    .map_err(|error| error.to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn linux_group_resident_bytes_once(group_id: libc::pid_t) -> io::Result<u64> {
-    let members = list_group_pids(group_id)?;
-    if members.is_empty() {
-        return Err(io::Error::other(
-            "process group enumeration returned no live members",
-        ));
-    }
-    let mut total = 0u64;
-    for (pid, is_zombie) in members {
-        if is_zombie {
-            continue;
-        }
-        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
-        let resident_bytes = parse_proc_status_rss_bytes(pid, &status)?;
-        total = total
-            .checked_add(resident_bytes)
-            .ok_or_else(|| io::Error::other("process group resident memory overflowed"))?;
-    }
-    Ok(total)
 }

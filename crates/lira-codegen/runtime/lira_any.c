@@ -1828,15 +1828,15 @@ static LiraAny *lira_any_enum_field(const LiraAny *value, const LiraStr *key) {
     LiraAnyTypeView type = lira_any_type_view(value);
     int64_t tag = lira_any_enum_tag(value);
     if (lira_any_is_enum_descriptor(type)) {
-        const char *enum_name;
-        size_t enum_name_len;
+        const char *enum_name = NULL;
+        size_t enum_name_len = 0;
         if (!lira_any_desc_enum_name(type, &enum_name, &enum_name_len)) {
             lira_rt_panic("invalid Any enum descriptor");
         }
         if (lira_any_key_equals(key, "__enum")) {
             return lira_rt_any_box_string(lira_rt_str_new(enum_name, (int64_t)enum_name_len));
         }
-        LiraAnyEnumVariant variant;
+        LiraAnyEnumVariant variant = {0};
         if (!lira_any_desc_enum_variant_tag(type, tag, &variant)) {
             lira_rt_panic("invalid Any enum discriminant");
         }
@@ -1871,7 +1871,7 @@ static size_t lira_any_enum_field_count(const LiraAny *value, LiraAnyTypeView ty
     if (lira_any_is_result_descriptor(type)) {
         return 3;
     }
-    LiraAnyEnumVariant variant;
+    LiraAnyEnumVariant variant = {0};
     if (!lira_any_desc_enum_variant_tag(type, lira_any_enum_tag(value), &variant)) {
         lira_rt_panic("invalid Any enum discriminant");
     }
