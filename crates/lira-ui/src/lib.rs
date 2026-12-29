@@ -1,4 +1,4 @@
-//! Lira UI (`.liui`) frontend: lexer, AST, and parser.
+//! Lira UI (`.liui`) frontend: lexer, AST, parser, and Lira code generator.
 //!
 //! This crate supports `#![no_std]` with `alloc` when compiled with
 //! `--no-default-features`, making it usable both in the desktop toolchain and
@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod ast;
+pub mod codegen;
 pub mod error;
 pub mod lexer;
 pub mod parser;
@@ -20,6 +21,10 @@ pub use ast::{
     LifecycleHook, LifecycleKind, LiuiFile, MethodDecl, Node, ObjectEntry, PropDecl, Property,
     PropertyKind, PropertyValue, RawExpr, SlotDirective, Span, SpreadExpr, StateDecl, WhenArm,
     WhenDirective,
+};
+pub use codegen::{
+    compile_to_lira, compile_to_lira_with_options, lower_to_lira, lower_to_lira_with_options,
+    LowerOptions,
 };
 pub use error::{UiError, UiResult};
 pub use lexer::{tokenize, DirectiveKind, Keyword, Lexer, Token, TokenKind};
