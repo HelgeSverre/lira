@@ -1734,6 +1734,7 @@ fn native_sleep_parks_only_the_calling_fibers() {
         }
         fn main() {
             let ch: Channel<int> = chan(8)
+            let t0 = time_ms()
             spawn sleeper(ch)
             spawn sleeper(ch)
             spawn sleeper(ch)
@@ -1744,7 +1745,9 @@ fn native_sleep_parks_only_the_calling_fibers() {
             spawn sleeper(ch)
             var total = 0
             for i in 0..8 { total = total + recv(ch) }
+            let elapsed_ms = time_ms() - t0
             println(total)
+            println(elapsed_ms)
         }
     "#;
     let dir = scratch_dir();
@@ -1752,14 +1755,35 @@ fn native_sleep_parks_only_the_calling_fibers() {
     let source_path = dir.join("program.li");
     std::fs::write(&source_path, source).expect("native sleep source");
     let output = common::run_aot(&source_path, source).expect("run native sleep binary");
-    let elapsed = output.elapsed;
-    let mut text = output.stdout_text();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let stdout = output.stdout_text();
+    let stderr = output.stderr_text();
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(text.lines().collect::<Vec<_>>(), vec!["8"]);
     assert!(
-        elapsed < std::time::Duration::from_millis(1_100),
-        "eight 200ms sleeps exceeded the 4-worker overlap bound: {elapsed:?}"
+        output.status.success(),
+        "native sleep binary failed with status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected [total, elapsed_ms], got: {lines:?}"
+    );
+    let total: i64 = lines[0]
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid total {:?}: {err}", lines[0]));
+    let elapsed_ms: i64 = lines[1]
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid elapsed_ms {:?}: {err}", lines[1]));
+    assert_eq!(total, 8, "all 8 sleepers must report completion");
+    assert!(
+        elapsed_ms >= 150,
+        "eight 200ms sleeps finished impossibly fast ({elapsed_ms}ms); fibers did not sleep"
+    );
+    assert!(
+        elapsed_ms < 1_100,
+        "eight 200ms sleeps exceeded the 4-worker overlap bound: {elapsed_ms}ms"
     );
 }
 
@@ -1772,6 +1796,7 @@ fn jit_sleep_parks_only_the_calling_fibers() {
         }
         fn main() {
             let ch: Channel<int> = chan(8)
+            let t0 = time_ms()
             spawn sleeper(ch)
             spawn sleeper(ch)
             spawn sleeper(ch)
@@ -1782,24 +1807,44 @@ fn jit_sleep_parks_only_the_calling_fibers() {
             spawn sleeper(ch)
             var total = 0
             for i in 0..8 { total = total + recv(ch) }
-            if total != 8 { println(1 / 0) }
+            let elapsed_ms = time_ms() - t0
+            println(total)
+            println(elapsed_ms)
         }
     "#;
     let dir = scratch_dir();
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let path = dir.join("sleep.li");
     std::fs::write(&path, source).expect("write sleep source");
-    let timed = common::run_jit_timed(path.to_str().expect("utf-8 path"), source);
-    let elapsed = timed
-        .as_ref()
-        .map(|(_, elapsed)| *elapsed)
-        .unwrap_or(std::time::Duration::MAX);
-    let result = timed.map(|(status, _)| status);
+    let captured = common::run_jit_capture(path.to_str().expect("utf-8 path"), source);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(result, Ok(0), "JIT sleep source failed: {result:?}");
+    let (status, stdout_bytes) =
+        captured.unwrap_or_else(|err| panic!("JIT sleep source failed: {err}"));
+    let stdout = String::from_utf8(stdout_bytes).expect("JIT sleep stdout must be UTF-8");
+    assert_eq!(
+        status, 0,
+        "JIT sleep source failed with exit {status}\nstdout:\n{stdout}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected [total, elapsed_ms], got: {lines:?}"
+    );
+    let total: i64 = lines[0]
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid total {:?}: {err}", lines[0]));
+    let elapsed_ms: i64 = lines[1]
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid elapsed_ms {:?}: {err}", lines[1]));
+    assert_eq!(total, 8, "all 8 sleepers must report completion");
     assert!(
-        elapsed < std::time::Duration::from_millis(1_100),
-        "eight 200ms sleeps exceeded the 4-worker overlap bound: {elapsed:?}"
+        elapsed_ms >= 150,
+        "eight 200ms sleeps finished impossibly fast ({elapsed_ms}ms); fibers did not sleep"
+    );
+    assert!(
+        elapsed_ms < 1_100,
+        "eight 200ms sleeps exceeded the 4-worker overlap bound: {elapsed_ms}ms"
     );
 }
 
