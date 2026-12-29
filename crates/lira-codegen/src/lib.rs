@@ -26,6 +26,7 @@ pub mod runtime;
 
 use std::path::Path;
 
+pub use abi::{extern_c_symbol_name, LiraHeader, LiraStr};
 pub use error::{CodegenError, CodegenResult};
 
 /// Maximum UTF-8 source size accepted by the isolated JIT entry points.
@@ -33,8 +34,25 @@ pub const ISOLATED_JIT_MAX_SOURCE_BYTES: usize = isolate::MAX_SOURCE_BYTES;
 
 /// Compile Lira source (with imports resolved) to a native executable.
 pub fn build_native(source_file: &str, source: &str, output: &Path) -> Result<(), String> {
+    build_native_with_link_inputs(source_file, source, output, &[])
+}
+
+/// Compile Lira source (with imports resolved) to a native executable, passing
+/// additional object, archive, or C source paths (`link_inputs`) to the system
+/// linker so `extern fn` host symbols can be resolved statically.
+///
+/// Export C host symbols using [`extern_c_symbol_name`] so dotted Lira host
+/// names (such as `extern "c_math.mul_add" fn mul_add(...)`) match the
+/// linkable C symbol (`lira_host_c_math_mul_add`).
+pub fn build_native_with_link_inputs(
+    source_file: &str,
+    source: &str,
+    output: &Path,
+    link_inputs: &[&Path],
+) -> Result<(), String> {
     let analysis = analyze(source_file, source)?;
-    aot::build(&analysis.program, &analysis.sema, output).map_err(String::from)
+    aot::build_with_extra_link_args(&analysis.program, &analysis.sema, output, link_inputs)
+        .map_err(String::from)
 }
 
 /// Compile Lira source (with imports resolved) and run it in a worker process.
@@ -69,8 +87,27 @@ pub fn jit_run_isolated(worker: &Path, source_file: &str, source: &str) -> Resul
 /// is suitable only for trusted source in a host that supplies its own
 /// containment. Use [`jit_run`] or [`jit_run_isolated`] for untrusted source.
 pub fn jit_run_in_process(source_file: &str, source: &str) -> Result<i32, String> {
+    jit_run_in_process_with_host_symbols(source_file, source, &[])
+}
+
+/// Compile Lira source (with imports resolved) and run it in this process with
+/// registered `extern fn` host symbols.
+///
+/// Each `(name, address)` entry may name a plain C identifier (`"host_add"`),
+/// a dotted Lira host symbol (`"gui.set_text"`), or its pre-mangled C symbol
+/// name (`"lira_host_gui_set_text"`); all are normalized via
+/// [`extern_c_symbol_name`].
+///
+/// Every `extern fn` referenced by the compiled program must appear in
+/// `host_symbols`; missing symbols return an `Err` before JIT finalization.
+pub fn jit_run_in_process_with_host_symbols(
+    source_file: &str,
+    source: &str,
+    host_symbols: &[(&str, *const u8)],
+) -> Result<i32, String> {
     let analysis = analyze(source_file, source)?;
-    jit::run(&analysis.program, &analysis.sema).map_err(String::from)
+    jit::run_with_host_symbols(&analysis.program, &analysis.sema, host_symbols)
+        .map_err(String::from)
 }
 
 /// Parse, resolve imports and type check, refusing to generate code for a

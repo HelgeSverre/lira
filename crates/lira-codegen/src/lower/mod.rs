@@ -32,7 +32,9 @@ use lirac::checker::Type;
 use lirac::ids::NodeId;
 use lirac::sema::SemanticTables;
 
-use crate::abi::{is_unsigned, optional_is_boxed, repr_of, Repr};
+use crate::abi::{
+    extern_abi_type, extern_c_symbol_name, is_unsigned, optional_is_boxed, repr_of, Repr,
+};
 use crate::error::{CodegenError, CodegenResult};
 use crate::layout::{
     self, mangle, sanitise_symbol, storage_size, substitute, LayoutMap, CLASS_VTABLE_OFFSET,
@@ -67,15 +69,56 @@ pub(super) const REACTIVE_TRACK_FN: &str = "__lira_reactive_track";
 pub(super) const REACTIVE_NOTIFY_FN: &str = "__lira_reactive_notify";
 pub(super) const REACTIVE_ID_FIELD: &str = "__reactive_id";
 
-/// A user function or method, resolved to its symbol and signature.
+/// An `extern fn` symbol referenced by lowered machine code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFnRef {
+    /// Lira-level function name (e.g. `"set_text"`).
+    pub lira_name: String,
+    /// Declared host symbol name (e.g. `"gui.set_text"`).
+    pub host_name: String,
+    /// Deterministic C-linkable symbol name (e.g. `"lira_host_gui_set_text"`).
+    pub c_symbol: String,
+    /// Source span of the `extern fn` declaration.
+    pub span: Span,
+}
+
+#[derive(Clone)]
+enum FnTarget {
+    /// A Lira function or method defined in this module.
+    Local(FuncId),
+    /// An `extern fn` imported with C linkage. Declared lazily on first
+    /// reference so unused declarations do not emit dangling undefined symbols.
+    Extern {
+        lira_name: String,
+        host_name: String,
+        c_symbol: String,
+        span: Span,
+        func_id: Option<FuncId>,
+    },
+}
+
+/// A user function, method, or `extern fn`, resolved to its symbol and signature.
 struct FnInfo {
     symbol: String,
-    func_id: FuncId,
+    target: FnTarget,
     /// Declared parameters, `self` included when present.
     params: Vec<ParamInfo>,
     ret: Type,
     /// Set for methods, naming the type `self` belongs to.
     owner: Option<String>,
+}
+
+impl FnInfo {
+    fn is_extern(&self) -> bool {
+        matches!(self.target, FnTarget::Extern { .. })
+    }
+
+    fn local_func_id(&self) -> Option<FuncId> {
+        match self.target {
+            FnTarget::Local(id) => Some(id),
+            FnTarget::Extern { .. } => None,
+        }
+    }
 }
 
 struct ParamInfo {
@@ -216,6 +259,11 @@ pub struct Lowerer<'a> {
     funcs: HashMap<String, FnInfo>,
     globals: HashMap<String, GlobalInfo>,
     runtime_ids: HashMap<String, FuncId>,
+    /// Imported C symbols already declared for `extern fn` calls, keyed by
+    /// C symbol name so multiple Lira aliases share one module import.
+    extern_import_ids: HashMap<String, FuncId>,
+    /// Every `extern fn` actually referenced during lowering, in first-use order.
+    referenced_externs: Vec<ExternFnRef>,
     strings: HashMap<String, DataId>,
     spawns: Vec<PendingSpawn>,
     lambdas: Vec<PendingLambda>,
@@ -337,6 +385,8 @@ impl<'a> Lowerer<'a> {
             funcs: HashMap::new(),
             globals: HashMap::new(),
             runtime_ids: HashMap::new(),
+            extern_import_ids: HashMap::new(),
+            referenced_externs: Vec::new(),
             strings: HashMap::new(),
             spawns: Vec::new(),
             lambdas: Vec::new(),
@@ -413,24 +463,181 @@ impl<'a> Lowerer<'a> {
         Ok(entry_id)
     }
 
+    /// All `extern fn` symbols actually referenced by the lowered module.
+    ///
+    /// Drivers such as the JIT validate this list before finalization so
+    /// missing host symbols fail with a clean [`CodegenError`] instead of
+    /// panicking or falling back to process-wide `dlsym`.
+    pub fn referenced_externs(&self) -> &[ExternFnRef] {
+        &self.referenced_externs
+    }
+
+    /// Resolve a declared function or `extern fn` key to its Cranelift
+    /// [`FuncId`], lazily declaring `Linkage::Import` for `extern fn` targets
+    /// on first use and recording the reference in [`Self::referenced_externs`].
+    pub(super) fn resolve_func_id(&mut self, key: &str) -> CodegenResult<FuncId> {
+        let info = self
+            .funcs
+            .get(key)
+            .ok_or_else(|| CodegenError::internal(format!("unknown function `{}`", key)))?;
+        match &info.target {
+            FnTarget::Local(id) => Ok(*id),
+            FnTarget::Extern {
+                func_id: Some(id), ..
+            } => Ok(*id),
+            FnTarget::Extern {
+                lira_name,
+                host_name,
+                c_symbol,
+                span,
+                func_id: None,
+            } => {
+                let lira_name = lira_name.clone();
+                let host_name = host_name.clone();
+                let c_symbol = c_symbol.clone();
+                let span = span.clone();
+                let params = info.params.clone();
+                let ret = info.ret.clone();
+
+                let id = if let Some(&existing) = self.extern_import_ids.get(&c_symbol) {
+                    existing
+                } else {
+                    let sig = self.extern_signature_for(&params, &ret, &lira_name, &span)?;
+                    let id = self
+                        .module
+                        .declare_function(&c_symbol, Linkage::Import, &sig)
+                        .map_err(|e| CodegenError::internal(e.to_string()))?;
+                    self.extern_import_ids.insert(c_symbol.clone(), id);
+                    id
+                };
+
+                if let Some(info) = self.funcs.get_mut(key) {
+                    if let FnTarget::Extern { func_id, .. } = &mut info.target {
+                        *func_id = Some(id);
+                    }
+                }
+                if !self
+                    .referenced_externs
+                    .iter()
+                    .any(|entry| entry.c_symbol == c_symbol && entry.lira_name == lira_name)
+                {
+                    self.referenced_externs.push(ExternFnRef {
+                        lira_name,
+                        host_name,
+                        c_symbol,
+                        span,
+                    });
+                }
+                Ok(id)
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- //
     // Declaration passes                                                //
     // ---------------------------------------------------------------- //
 
     fn declare_functions(&mut self, program: &Program) -> CodegenResult<()> {
-        for stmt in &program.statements {
-            if let StatementKind::ExternFn {
-                name, host_name, ..
-            } = &stmt.kind
+        let mut seen_extern_c_symbols: HashMap<String, (String, Signature)> = HashMap::new();
+        for decl in collect_extern_decls(program) {
+            if self.funcs.contains_key(decl.name) {
+                return Err(CodegenError::unsupported_at(
+                    format!("`{}` is defined more than once", decl.name),
+                    decl.span,
+                ));
+            }
+
+            let mut params = Vec::with_capacity(decl.params.len());
+            for param in decl.params {
+                let ty = self.resolve_ann(&param.type_ann, &HashSet::new())?;
+                if matches!(ty, Type::Void) {
+                    return Err(CodegenError::unsupported_at(
+                        format!(
+                            "`extern fn {}`: parameter `{}` cannot have type `void`",
+                            decl.name, param.name
+                        ),
+                        &param.span,
+                    ));
+                }
+                extern_abi_type(&ty, self.pointer_ty).map_err(|_| {
+                    CodegenError::unsupported_at(
+                        format!(
+                            "`extern fn {}`: parameter `{}` has unsupported C-ABI type `{}` (supported types: int/sized ints, char, float, bool, string, and void return)",
+                            decl.name,
+                            param.name,
+                            ty.display_name()
+                        ),
+                        &param.span,
+                    )
+                })?;
+                params.push(ParamInfo {
+                    name: param.name.clone(),
+                    ty,
+                    default: param.default.clone(),
+                    is_mutable: param.is_mutable,
+                });
+            }
+
+            let ret = match decl.return_type {
+                Some(t) => self.resolve_ann(t, &HashSet::new())?,
+                // Unlike unannotated `fn`, the checker types an omitted return
+                // type on `extern fn` as `void`.
+                None => Type::Void,
+            };
+            let sig = self.extern_signature_for(&params, &ret, decl.name, decl.span)?;
+            let c_symbol = extern_c_symbol_name(decl.host_name);
+            if c_symbol == "main"
+                || c_symbol == ENTRY_SYMBOL
+                || c_symbol.starts_with("lira__")
+                || runtime::symbol_names().any(|sym| sym == c_symbol)
             {
                 return Err(CodegenError::unsupported_at(
                     format!(
-                        "`extern fn {}` (host symbol `{}`) uses VM host FFI, which is only supported by the bytecode VM",
-                        name, host_name
+                        "`extern fn {}` (host symbol `{}`) maps to reserved C symbol `{}`",
+                        decl.name, decl.host_name, c_symbol
                     ),
-                    &stmt.span,
+                    decl.span,
                 ));
             }
+            if let Some((existing_host, existing_sig)) = seen_extern_c_symbols.get(&c_symbol) {
+                if existing_host != decl.host_name {
+                    return Err(CodegenError::unsupported_at(
+                        format!(
+                            "`extern fn {}` (host symbol `{}`) maps to C symbol `{}`, which collides with host symbol `{}`",
+                            decl.name, decl.host_name, c_symbol, existing_host
+                        ),
+                        decl.span,
+                    ));
+                }
+                if existing_sig != &sig {
+                    return Err(CodegenError::unsupported_at(
+                        format!(
+                            "`extern fn {}` (host symbol `{}`) has a different C-ABI signature than an earlier declaration of `{}`",
+                            decl.name, decl.host_name, decl.host_name
+                        ),
+                        decl.span,
+                    ));
+                }
+            } else {
+                seen_extern_c_symbols.insert(c_symbol.clone(), (decl.host_name.to_owned(), sig));
+            }
+
+            self.funcs.insert(
+                decl.name.to_owned(),
+                FnInfo {
+                    symbol: c_symbol.clone(),
+                    target: FnTarget::Extern {
+                        lira_name: decl.name.to_owned(),
+                        host_name: decl.host_name.to_owned(),
+                        c_symbol,
+                        span: decl.span.clone(),
+                        func_id: None,
+                    },
+                    params,
+                    ret,
+                    owner: None,
+                },
+            );
         }
         for (owner, decl) in collect_function_decls(program) {
             let owner = owner.map(|name| self.layouts.canonical_impl_owner(&name));
@@ -512,7 +719,7 @@ impl<'a> Lowerer<'a> {
                 key,
                 FnInfo {
                     symbol,
-                    func_id,
+                    target: FnTarget::Local(func_id),
                     params,
                     ret,
                     owner: owner.clone(),
@@ -769,6 +976,55 @@ impl<'a> Lowerer<'a> {
         Ok(sig)
     }
 
+    /// Build the C-ABI Cranelift signature for an `extern fn` declaration.
+    fn extern_signature_for(
+        &self,
+        params: &[ParamInfo],
+        ret: &Type,
+        fn_name: &str,
+        span: &Span,
+    ) -> CodegenResult<Signature> {
+        let mut sig = Signature::new(self.call_conv);
+        for param in params {
+            let clif = extern_abi_type(&param.ty, self.pointer_ty)
+                .map_err(|_| {
+                    CodegenError::unsupported_at(
+                        format!(
+                            "`extern fn {}`: parameter `{}` has unsupported C-ABI type `{}` (supported types: int/sized ints, char, float, bool, string, and void return)",
+                            fn_name,
+                            param.name,
+                            param.ty.display_name()
+                        ),
+                        span,
+                    )
+                })?
+                .ok_or_else(|| {
+                    CodegenError::unsupported_at(
+                        format!(
+                            "`extern fn {}`: parameter `{}` cannot have type `void`",
+                            fn_name, param.name
+                        ),
+                        span,
+                    )
+                })?;
+            sig.params.push(AbiParam::new(clif));
+        }
+        let ret_clif = extern_abi_type(ret, self.pointer_ty).map_err(|_| {
+            CodegenError::unsupported_at(
+                format!(
+                    "`extern fn {}`: return type `{}` is not supported at the native C-ABI boundary (supported types: int/sized ints, char, float, bool, string, void)",
+                    fn_name,
+                    ret.display_name()
+                ),
+                span,
+            )
+        })?;
+        if let Some(clif) = ret_clif {
+            sig.returns.push(AbiParam::new(clif));
+        }
+        Ok(sig)
+    }
+
     /// Build a Cranelift [`Signature`] for an indirect or adapter call from
     /// parameter types and a return type.
     fn signature_for_types<'t>(
@@ -1011,12 +1267,51 @@ fn collect_decls_in<'p>(
     }
 }
 
+/// An `extern fn` declaration gathered from a program.
+struct ExternDeclRef<'p> {
+    name: &'p str,
+    host_name: &'p str,
+    params: &'p [Parameter],
+    return_type: Option<&'p lirac::ast::TypeExpr>,
+    span: &'p Span,
+}
+
+/// Gather every `extern fn` declaration in declaration order.
+fn collect_extern_decls(program: &Program) -> Vec<ExternDeclRef<'_>> {
+    let mut out = Vec::new();
+    collect_extern_decls_in(&program.statements, &mut out);
+    out
+}
+
+fn collect_extern_decls_in<'p>(statements: &'p [Statement], out: &mut Vec<ExternDeclRef<'p>>) {
+    for stmt in statements {
+        match &stmt.kind {
+            StatementKind::ExternFn {
+                name,
+                host_name,
+                params,
+                return_type,
+                ..
+            } => out.push(ExternDeclRef {
+                name,
+                host_name,
+                params,
+                return_type: return_type.as_ref(),
+                span: &stmt.span,
+            }),
+            StatementKind::Block(block) => collect_extern_decls_in(&block.statements, out),
+            _ => {}
+        }
+    }
+}
+
 /// True when a top-level statement is a declaration rather than something the
 /// entry point should execute.
 fn is_declaration(stmt: &Statement) -> bool {
     matches!(
         stmt.kind,
         StatementKind::FnDecl { .. }
+            | StatementKind::ExternFn { .. }
             | StatementKind::StructDecl { .. }
             | StatementKind::ClassDecl { .. }
             | StatementKind::EnumDecl { .. }
@@ -1046,7 +1341,9 @@ impl<'a> Lowerer<'a> {
             .funcs
             .get(key)
             .ok_or_else(|| CodegenError::internal(format!("`{}` was never declared", key)))?;
-        let func_id = info.func_id;
+        let func_id = info
+            .local_func_id()
+            .ok_or_else(|| CodegenError::internal(format!("`{}` is an extern function", key)))?;
         let symbol = info.symbol.clone();
         let ret_ty = info.ret.clone();
         let params: Vec<(String, Type)> = info
@@ -1151,7 +1448,7 @@ impl<'a> Lowerer<'a> {
             && self
                 .funcs
                 .get("main")
-                .is_some_and(|info| info.params.is_empty());
+                .is_some_and(|info| !info.is_extern() && info.params.is_empty());
 
         let frontend_config = self.module.target_config();
         let mut ctx = self.module.make_context();
@@ -1415,12 +1712,7 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
     }
 
     fn func_ref(&mut self, key: &str) -> CodegenResult<FuncRef> {
-        let func_id = self
-            .l
-            .funcs
-            .get(key)
-            .ok_or_else(|| CodegenError::internal(format!("unknown function `{}`", key)))?
-            .func_id;
+        let func_id = self.l.resolve_func_id(key)?;
         Ok(self.func_ref_by_id(func_id))
     }
 

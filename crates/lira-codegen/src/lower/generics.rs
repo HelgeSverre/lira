@@ -114,7 +114,7 @@ impl<'a> Lowerer<'a> {
             key.clone(),
             FnInfo {
                 symbol,
-                func_id,
+                target: FnTarget::Local(func_id),
                 params: param_infos,
                 ret,
                 owner: owner.clone(),
@@ -250,7 +250,7 @@ impl<'a> Lowerer<'a> {
             if let Some(info) = self.funcs.get(&instance) {
                 let cloned = FnInfo {
                     symbol: info.symbol.clone(),
-                    func_id: info.func_id,
+                    target: info.target.clone(),
                     params: info.params.clone(),
                     ret: info.ret.clone(),
                     owner: Some(mangled.clone()),

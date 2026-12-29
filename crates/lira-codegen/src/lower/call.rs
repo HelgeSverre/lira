@@ -576,17 +576,17 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         span: &Span,
     ) -> CodegenResult<Option<Value>> {
         let (call_args, ret) = self.build_user_call_args(key, self_value, args, span)?;
-        let func_id = self
-            .l
-            .funcs
-            .get(key)
-            .ok_or_else(|| CodegenError::internal(format!("`{}` disappeared", key)))?
-            .func_id;
-
-        let func_ref = self.func_ref_by_id(func_id);
+        let is_extern = self.l.funcs.get(key).is_some_and(FnInfo::is_extern);
+        let func_ref = self.func_ref(key)?;
         let call = self.builder.ins().call(func_ref, &call_args);
         let results = self.builder.inst_results(call);
-        let result = results.first().copied();
+        let result = results.first().copied().map(|value| {
+            if is_extern && matches!(ret, Type::Bool) {
+                self.builder.ins().icmp_imm_s(IntCC::NotEqual, value, 0)
+            } else {
+                value
+            }
+        });
         Ok(if matches!(ret, Type::Void) {
             None
         } else {

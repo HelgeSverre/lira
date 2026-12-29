@@ -36,15 +36,7 @@ impl<'a> Lowerer<'a> {
 
             match &pending.target {
                 SpawnTarget::Direct { key } => {
-                    let func_id = gen
-                        .l
-                        .funcs
-                        .get(key)
-                        .ok_or_else(|| {
-                            CodegenError::internal(format!("spawn target `{}` is missing", key))
-                        })?
-                        .func_id;
-                    let func_ref = gen.func_ref_by_id(func_id);
+                    let func_ref = gen.func_ref(key)?;
                     let call = gen.builder.ins().call(func_ref, &captured);
                     let _ = gen.builder.inst_results(call);
                 }

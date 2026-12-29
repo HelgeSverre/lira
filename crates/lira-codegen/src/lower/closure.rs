@@ -351,16 +351,20 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    /// Emit the `(env, args...)` wrapper that lets a named function be used as
-    /// a function value. The environment is ignored.
+    /// Emit the `(env, args...)` wrapper that lets a named function or
+    /// `extern fn` be used as a function value. The environment is ignored.
     pub(super) fn lower_fn_wrapper(&mut self, pending: &PendingFnWrapper) -> CodegenResult<()> {
-        let info = self
-            .funcs
-            .get(&pending.target)
-            .ok_or_else(|| CodegenError::internal(format!("`{}` is missing", pending.target)))?;
-        let target_id = info.func_id;
-        let param_types: Vec<Type> = info.params.iter().map(|p| p.ty.clone()).collect();
-        let ret = info.ret.clone();
+        let (param_types, ret, is_extern) = {
+            let info = self.funcs.get(&pending.target).ok_or_else(|| {
+                CodegenError::internal(format!("`{}` is missing", pending.target))
+            })?;
+            (
+                info.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(),
+                info.ret.clone(),
+                info.is_extern(),
+            )
+        };
+        let target_id = self.resolve_func_id(&pending.target)?;
         let sig = self.closure_signature(&param_types, &ret)?;
 
         let frontend_config = self.module.target_config();
@@ -376,7 +380,12 @@ impl<'a> Lowerer<'a> {
 
             let target_ref = self.module.declare_func_in_func(target_id, builder.func);
             let call = builder.ins().call(target_ref, &args);
-            let results = builder.inst_results(call).to_vec();
+            let mut results = builder.inst_results(call).to_vec();
+            if is_extern && matches!(ret, Type::Bool) {
+                if let Some(raw) = results.first_mut() {
+                    *raw = builder.ins().icmp_imm_s(IntCC::NotEqual, *raw, 0);
+                }
+            }
             builder.ins().return_(&results);
 
             builder.seal_all_blocks();

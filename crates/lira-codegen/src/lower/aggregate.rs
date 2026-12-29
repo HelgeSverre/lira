@@ -306,13 +306,7 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
     }
 
     pub(super) fn emit_reactive_alloc_id(&mut self) -> CodegenResult<Value> {
-        let func_id = self
-            .l
-            .funcs
-            .get(REACTIVE_ALLOC_FN)
-            .ok_or_else(|| CodegenError::internal("missing reactive alloc hook"))?
-            .func_id;
-        let callee = self.func_ref_by_id(func_id);
+        let callee = self.func_ref(REACTIVE_ALLOC_FN)?;
         let call = self.builder.ins().call(callee, &[]);
         Ok(self.builder.inst_results(call)[0])
     }
@@ -327,15 +321,9 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         let Some(id_field) = layout.field(REACTIVE_ID_FIELD) else {
             return Ok(());
         };
-        let func_id = self
-            .l
-            .funcs
-            .get(hook_name)
-            .ok_or_else(|| CodegenError::internal(format!("missing reactive hook `{hook_name}`")))?
-            .func_id;
         let reactive_id = self.load_at(base, id_field.offset, &Type::Int)?;
         let field_str = self.string_constant(field)?;
-        let callee = self.func_ref_by_id(func_id);
+        let callee = self.func_ref(hook_name)?;
         self.builder.ins().call(callee, &[reactive_id, field_str]);
         Ok(())
     }
@@ -1149,12 +1137,7 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
                 description.write_data_addr(0, descriptor_ref, 0);
                 for (slot, entry) in layout.vtable.iter().enumerate() {
                     let key = fn_key(Some(&entry.owner), &entry.method);
-                    let func_id = self
-                        .l
-                        .funcs
-                        .get(&key)
-                        .ok_or_else(|| CodegenError::internal(format!("`{}` is missing", key)))?
-                        .func_id;
+                    let func_id = self.l.resolve_func_id(&key)?;
                     let func_ref = self
                         .l
                         .module
