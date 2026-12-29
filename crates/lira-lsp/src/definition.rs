@@ -18,6 +18,10 @@ pub fn find_definition(
     position: Position,
     analysis: Option<&lirac::Analysis>,
 ) -> Option<Location> {
+    if crate::liui::is_liui_uri(uri) {
+        return crate::liui::get_definition(uri, content, position);
+    }
+
     // Prefer scope-aware resolution: jump to the binding's actual declaration
     // rather than the first textual match. Only value bindings and struct
     // members are tracked here; type names fall through to the regex search.

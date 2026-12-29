@@ -27,6 +27,19 @@ static CONST_RE: LazyLock<Regex> =
 static VAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:let|var)\s+([a-z_][a-zA-Z0-9_]*)\s*[=:]").unwrap());
 
+/// Get completions at a position, dispatching `.liui` buffers to the UI frontend.
+pub fn get_completions_for_uri(
+    uri: &Url,
+    content: &str,
+    position: Position,
+    analysis: Option<&lirac::Analysis>,
+) -> Vec<CompletionItem> {
+    if crate::liui::is_liui_uri(uri) {
+        return crate::liui::get_completions(uri, content, position);
+    }
+    get_completions(content, position, analysis)
+}
+
 /// Get completions at a position in the document, reusing a cached analysis
 /// when available.
 pub fn get_completions(

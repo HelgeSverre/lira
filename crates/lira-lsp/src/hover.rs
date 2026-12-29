@@ -13,6 +13,19 @@ use lirac::ast::{Expression, ExpressionKind};
 use lirac::sema::{CallResolution, SemanticTables, SymbolKind};
 use tower_lsp::lsp_types::*;
 
+/// Get hover information, dispatching `.liui` buffers to the UI frontend.
+pub fn get_hover_for_uri(
+    uri: &Url,
+    content: &str,
+    position: Position,
+    analysis: Option<&lirac::Analysis>,
+) -> Option<Hover> {
+    if crate::liui::is_liui_uri(uri) {
+        return crate::liui::get_hover(uri, content, position);
+    }
+    get_hover_with(content, position, analysis)
+}
+
 /// Get hover information using a precomputed (cached) analysis when available.
 ///
 /// Falls back to the static keyword/type/builtin documentation when no

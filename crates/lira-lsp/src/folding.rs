@@ -4,6 +4,14 @@
 
 use tower_lsp::lsp_types::*;
 
+/// Get folding ranges for a document, dispatching `.liui` buffers to the UI frontend.
+pub fn get_folding_ranges_for_uri(uri: &Url, content: &str) -> Vec<FoldingRange> {
+    if crate::liui::is_liui_uri(uri) {
+        return crate::liui::get_folding_ranges(content);
+    }
+    get_folding_ranges(content)
+}
+
 /// Get folding ranges for a document
 pub fn get_folding_ranges(content: &str) -> Vec<FoldingRange> {
     let mut ranges = Vec::new();

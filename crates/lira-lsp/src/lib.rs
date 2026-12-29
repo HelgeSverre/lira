@@ -25,6 +25,7 @@ mod document_links;
 mod folding;
 mod hover;
 mod inlay_hints;
+mod liui;
 mod references;
 mod rename;
 mod selection_range;
@@ -92,6 +93,11 @@ impl LiraLanguageServer {
             return Some((content, cached));
         }
 
+        // `.liui` buffers are analyzed by `crate::liui` rather than `lirac::analyze`.
+        if liui::is_liui_uri(uri) {
+            return Some((content, None));
+        }
+
         let analysis = lirac::analyze(&content).ok().map(Arc::new);
 
         if let Some(ref computed) = analysis {
@@ -130,7 +136,11 @@ impl LanguageServer for LiraLanguageServer {
                 )),
                 // Completion support
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec![".".to_string(), ":".to_string()]),
+                    trigger_characters: Some(vec![
+                        ".".to_string(),
+                        ":".to_string(),
+                        "@".to_string(),
+                    ]),
                     resolve_provider: Some(false),
                     ..Default::default()
                 }),
@@ -269,7 +279,8 @@ impl LanguageServer for LiraLanguageServer {
             return Ok(None);
         };
 
-        let completions = completion::get_completions(&content, position, analysis.as_deref());
+        let completions =
+            completion::get_completions_for_uri(&uri, &content, position, analysis.as_deref());
         Ok(Some(CompletionResponse::Array(completions)))
     }
 
@@ -281,7 +292,8 @@ impl LanguageServer for LiraLanguageServer {
             return Ok(None);
         };
 
-        Ok(hover::get_hover_with(
+        Ok(hover::get_hover_for_uri(
+            &uri,
             &content,
             position,
             analysis.as_deref(),
@@ -314,7 +326,7 @@ impl LanguageServer for LiraLanguageServer {
             None => return Ok(None),
         };
 
-        let symbols = symbols::get_document_symbols(&content);
+        let symbols = symbols::get_document_symbols_for_uri(&uri, &content);
         Ok(Some(DocumentSymbolResponse::Nested(symbols)))
     }
 
@@ -375,7 +387,7 @@ impl LanguageServer for LiraLanguageServer {
             None => return Ok(None),
         };
 
-        let ranges = folding::get_folding_ranges(&content);
+        let ranges = folding::get_folding_ranges_for_uri(&uri, &content);
         if ranges.is_empty() {
             Ok(None)
         } else {
