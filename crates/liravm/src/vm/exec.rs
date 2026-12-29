@@ -1052,7 +1052,12 @@ impl VM {
     ///
     /// Arguments are already on the operand stack in declaration order
     /// (`arg_count` slots) and are drained directly into `self.locals`.
-    fn enter_call(&mut self, callee: &Value, arg_count: usize, tail: bool) -> Result<(), String> {
+    pub(super) fn enter_call(
+        &mut self,
+        callee: &Value,
+        arg_count: usize,
+        tail: bool,
+    ) -> Result<(), String> {
         let context = if tail { "tail-call" } else { "call" };
         let (raw_offset, captures) = match callee {
             Value::Function(code_offset) => (*code_offset, None),
@@ -1231,6 +1236,12 @@ impl VM {
                     // Top-level return: the fiber body has run to completion.
                     if self.fiber_mode {
                         let finishing = self.scheduler.current;
+                        if finishing == Some(self.main_fiber_id) {
+                            // Preserve main's top-level locals/stack before
+                            // child fibers load their own state so they can be
+                            // restored once the scheduler finishes.
+                            self.save_fiber_state();
+                        }
                         self.scheduler.finish_current(return_value);
                         if finishing == Some(self.main_fiber_id) {
                             self.main_exit_code = 0;

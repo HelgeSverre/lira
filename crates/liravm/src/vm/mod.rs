@@ -3,6 +3,7 @@
 //! Stack-based bytecode interpreter with fiber support.
 //! See docs/lira/12-vm-runtime.md for the full specification.
 
+mod callback;
 mod debug;
 mod exec;
 mod select;
@@ -629,6 +630,7 @@ impl VM {
                 });
             }
             if !self.scheduler.has_runnable() {
+                self.restore_main_fiber_state();
                 return Some(StepOutcome::Finished {
                     exit_code: self.main_exit_code,
                 });
@@ -911,6 +913,7 @@ impl VM {
             }
 
             if self.ip >= self.program.code.len() {
+                self.restore_main_fiber_state();
                 return Ok(0);
             }
 
@@ -920,7 +923,10 @@ impl VM {
             let opcode = self.decode_next()?;
 
             match self.execute_opcode(opcode) {
-                Ok(Some(exit_code)) => return Ok(exit_code),
+                Ok(Some(exit_code)) => {
+                    self.restore_main_fiber_state();
+                    return Ok(exit_code);
+                }
                 Ok(None) => self.maybe_preempt_fiber(),
                 Err(message) => {
                     self.capture_error_context_at(opcode_ip);
@@ -958,6 +964,37 @@ impl VM {
                 .fiber_call_stacks
                 .remove(&current_id)
                 .unwrap_or_default();
+        }
+    }
+
+    /// Ensure the main fiber's top-level `locals`, `stack`, and `call_stack`
+    /// live in `self` once execution completes in fiber mode.
+    ///
+    /// When main exits via `Opcode::Halt`, its state is already live in `self`.
+    /// When main instead finishes via top-level `Opcode::Return` (so child
+    /// fibers can continue running) or yields before a child halts, main's
+    /// state was parked in `scheduler.fibers[main_fiber_id]`. Restoring it on
+    /// completion ensures post-`run()` [`VM::call_value`] invocations see the
+    /// same top-level state regardless of `fiber_mode`.
+    pub(super) fn restore_main_fiber_state(&mut self) {
+        if !self.fiber_runtime_started || self.scheduler.current == Some(self.main_fiber_id) {
+            return;
+        }
+        // Preserve any non-main active fiber's state before loading main's so
+        // `scheduler_snapshot()` remains accurate for every fiber.
+        if self.scheduler.current.is_some() {
+            self.save_fiber_state();
+            self.scheduler.current = None;
+        }
+        if let Some(main_fiber) = self.scheduler.fibers.get(&self.main_fiber_id) {
+            self.ip = main_fiber.ip;
+            self.stack = main_fiber.stack.clone();
+            self.locals = main_fiber.locals.clone();
+        }
+        if let Some(frames) = self.fiber_call_stacks.get(&self.main_fiber_id) {
+            self.call_stack = frames.clone();
+        } else {
+            self.call_stack.clear();
         }
     }
 

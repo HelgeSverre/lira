@@ -2864,3 +2864,667 @@ fn preemptive_scheduler_yields_cpu_bound_fiber_to_sibling() {
         "sibling fiber must be preemptively scheduled before CPU-bound fiber finishes"
     );
 }
+
+// ── Re-entrant VM::call_value / call_closure / lookup_function tests ──
+
+#[test]
+fn lookup_function_resolves_registered_symbols_and_returns_none_for_missing() {
+    let mut program = make_program(vec![], vec![Opcode::Halt as u8, Opcode::Return as u8]);
+    program
+        .debug_info
+        .add_function_symbol(1, "noop".to_string());
+
+    let vm = VM::new(program);
+    assert!(matches!(
+        vm.lookup_function("noop"),
+        Some(Value::Function(1))
+    ));
+    assert!(vm.lookup_function("missing").is_none());
+}
+
+#[test]
+fn call_value_rejects_non_callable_and_out_of_bounds_without_mutating_state() {
+    // @0: Halt; @1: LoadConst 0; Return
+    let mut program = make_program(
+        vec![Value::Int(7)],
+        vec![
+            Opcode::Halt as u8,
+            Opcode::LoadConst as u8,
+            0,
+            0,
+            Opcode::Return as u8,
+        ],
+    );
+    program
+        .debug_info
+        .add_function_symbol(1, "seven".to_string());
+
+    let mut vm = VM::new(program);
+    vm.ip = 1;
+    vm.stack.push(Value::Int(11));
+    vm.locals.push(Value::Int(22));
+    vm.fiber_mode = true;
+    vm.exit_requested = true;
+    vm.main_exit_code = 9;
+    vm.error_context = Some(ErrorContext {
+        location: Some((3, 4)),
+        stack: vec!["prev".to_string()],
+    });
+
+    let assert_unchanged = |vm: &VM| {
+        assert_eq!(vm.ip, 1);
+        assert_eq!(vm.stack.len(), 1);
+        assert!(matches!(vm.stack[0], Value::Int(11)));
+        assert_eq!(vm.locals.len(), 1);
+        assert!(matches!(vm.locals[0], Value::Int(22)));
+        assert!(vm.call_stack.is_empty());
+        assert!(vm.fiber_mode);
+        assert!(vm.exit_requested);
+        assert_eq!(vm.main_exit_code, 9);
+        assert_eq!(
+            vm.error_context.as_ref().and_then(|c| c.location),
+            Some((3, 4))
+        );
+    };
+
+    let err = vm
+        .call_value(Value::Int(42), &[Value::Int(1), Value::Int(2)])
+        .expect_err("int is not callable");
+    assert_eq!(err, "Cannot call int");
+    assert_unchanged(&vm);
+
+    let err = vm
+        .call_value_structured(Value::Null, &[Value::Int(1)])
+        .expect_err("null is not callable");
+    assert_eq!(err.message, "Cannot call null");
+    assert_eq!(err.line, None);
+    assert_eq!(err.column, None);
+    assert!(err.stack.is_empty());
+    assert_unchanged(&vm);
+
+    let err = vm
+        .call_value(Value::Function(9999), &[Value::Int(1), Value::Int(2)])
+        .expect_err("out-of-bounds function offset must fail");
+    assert!(
+        err.contains("out of bounds"),
+        "expected out of bounds error, got: {err}"
+    );
+    assert_unchanged(&vm);
+
+    let func = vm.lookup_function("seven").expect("seven exists");
+    let err = vm
+        .call_closure(func, &[])
+        .expect_err("call_closure must reject bare Value::Function");
+    assert_eq!(err, "Expected closure, got function");
+    assert_unchanged(&vm);
+
+    let err = vm
+        .call_closure(Value::Bool(true), &[])
+        .expect_err("call_closure must reject non-closure");
+    assert_eq!(err, "Expected closure, got bool");
+    assert_unchanged(&vm);
+
+    let err = vm
+        .call_function("missing", &[])
+        .expect_err("missing function must fail");
+    assert_eq!(err, "Function 'missing' not found");
+    assert_unchanged(&vm);
+}
+
+#[test]
+fn call_value_and_call_closure_mutate_captured_heap_and_preserve_vm_state() {
+    // Top-level (@0): locals[0] = 777; Halt
+    // Closure body (@7):
+    //   cell = LoadCapture 0 (a 1-element array)
+    //   next = cell[0] + local[0] (arg0)
+    //   cell[0] = next
+    //   return next
+    let mut code = Vec::new();
+    // Main:
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        0,
+        0, // 777
+        Opcode::StoreLocal as u8,
+        0,
+        0,
+        Opcode::Halt as u8,
+    ]);
+    let closure_offset = code.len();
+    code.extend_from_slice(&[
+        // temp local[1] = capture[0][0] + local[0]
+        Opcode::LoadCapture as u8,
+        0,
+        Opcode::LoadConst as u8,
+        1,
+        0, // index 0
+        Opcode::ArrayGet as u8,
+        Opcode::LoadLocal as u8,
+        0,
+        0, // delta arg
+        Opcode::Add as u8,
+        Opcode::StoreLocal as u8,
+        1,
+        0,
+        // capture[0][0] = local[1]
+        Opcode::LoadCapture as u8,
+        0,
+        Opcode::LoadConst as u8,
+        1,
+        0, // index 0
+        Opcode::LoadLocal as u8,
+        1,
+        0,
+        Opcode::ArraySet as u8,
+        // return local[1]
+        Opcode::LoadLocal as u8,
+        1,
+        0,
+        Opcode::Return as u8,
+    ]);
+
+    let program = make_program(vec![Value::Int(777), Value::Int(0)], code);
+    let mut vm = VM::new(program);
+    vm.set_fiber_mode(true);
+    assert_eq!(vm.run().expect("top-level init succeeds"), 0);
+
+    let cell = Value::Array(Gc::new(GcCell::new(vec![Value::Int(0)])));
+    let closure = Value::Closure(Gc::new(ClosureData {
+        code_offset: closure_offset,
+        captures: vec![cell],
+    }));
+
+    assert!(matches!(
+        vm.call_closure(closure.clone(), &[Value::Int(5)]).unwrap(),
+        Value::Int(5)
+    ));
+    assert!(matches!(
+        vm.call_value(closure.clone(), &[Value::Int(7)]).unwrap(),
+        Value::Int(12)
+    ));
+    assert!(matches!(
+        vm.call_closure(closure, &[Value::Int(3)]).unwrap(),
+        Value::Int(15)
+    ));
+
+    // Pre-existing VM state preserved across all calls
+    assert!(vm.fiber_mode);
+    assert!(vm.call_stack.is_empty());
+    assert!(vm.stack.is_empty());
+    assert_eq!(vm.locals.len(), 1);
+    assert!(matches!(vm.locals[0], Value::Int(777)));
+}
+
+#[test]
+fn call_value_unwinds_cleanly_on_error_halt_exit_and_eof() {
+    let mut code = Vec::new();
+    // Main @0: Halt
+    code.push(Opcode::Halt as u8);
+
+    // ok_fn(x) -> x + 1
+    let ok_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::LoadLocal as u8,
+        0,
+        0,
+        Opcode::LoadConst as u8,
+        0,
+        0, // 1
+        Opcode::Add as u8,
+        Opcode::Return as u8,
+    ]);
+
+    // div_zero_fn(x) -> x / 0
+    let div_zero_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::LoadLocal as u8,
+        0,
+        0,
+        Opcode::LoadConst as u8,
+        1,
+        0, // 0
+        Opcode::Div as u8,
+        Opcode::Return as u8,
+    ]);
+
+    // halt_fn() -> pushes junk then Halt
+    let halt_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        0,
+        0,
+        Opcode::StoreLocal as u8,
+        0,
+        0,
+        Opcode::LoadConst as u8,
+        0,
+        0,
+        Opcode::Halt as u8,
+    ]);
+
+    // exit_fn() -> sys_exit(42)
+    let exit_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        2,
+        0, // 42
+        Opcode::Syscall as u8,
+        0, // sys_exit
+        Opcode::Return as u8,
+    ]);
+
+    // eof_fn() -> falls off end of code section without returning
+    let eof_offset = code.len();
+    code.push(Opcode::Nop as u8);
+
+    let mut program = make_program(vec![Value::Int(1), Value::Int(0), Value::Int(42)], code);
+    program
+        .debug_info
+        .add_function_symbol(ok_offset as u32, "ok_fn".to_string());
+    program
+        .debug_info
+        .add_function_symbol(div_zero_offset as u32, "div_zero_fn".to_string());
+    program
+        .debug_info
+        .add_function_symbol(halt_offset as u32, "halt_fn".to_string());
+    program
+        .debug_info
+        .add_function_symbol(exit_offset as u32, "exit_fn".to_string());
+    program
+        .debug_info
+        .add_function_symbol(eof_offset as u32, "eof_fn".to_string());
+
+    let mut vm = VM::new(program);
+    vm.set_fiber_mode(true);
+    assert_eq!(vm.run().expect("init succeeds"), 0);
+    vm.stack.push(Value::Int(99));
+    vm.locals.push(Value::Int(88));
+    let saved_ip = vm.ip;
+
+    let check_clean = |vm: &mut VM| {
+        assert_eq!(vm.ip, saved_ip);
+        assert!(vm.call_stack.is_empty());
+        assert_eq!(vm.stack.len(), 1);
+        assert!(matches!(vm.stack[0], Value::Int(99)));
+        assert_eq!(vm.locals.len(), 1);
+        assert!(matches!(vm.locals[0], Value::Int(88)));
+        assert!(vm.fiber_mode);
+        assert!(!vm.exit_requested);
+        assert_eq!(vm.main_exit_code, 0);
+        assert!(vm.error_context.is_none());
+        let ok = vm
+            .call_function("ok_fn", &[Value::Int(41)])
+            .expect("VM must remain usable after callback error");
+        assert!(matches!(ok, Value::Int(42)));
+    };
+
+    let err = vm
+        .call_function("div_zero_fn", &[Value::Int(10)])
+        .expect_err("div by zero must fail");
+    assert!(err.contains("Division by zero"), "unexpected error: {err}");
+    assert!(err.contains("at div_zero_fn"), "missing stack frame: {err}");
+    check_clean(&mut vm);
+
+    let err = vm
+        .call_function("halt_fn", &[])
+        .expect_err("halt inside callback must fail");
+    assert!(
+        err.contains("halted unexpectedly"),
+        "unexpected error: {err}"
+    );
+    check_clean(&mut vm);
+
+    let err = vm
+        .call_function("exit_fn", &[])
+        .expect_err("sys_exit inside callback must fail");
+    assert!(
+        err.contains("exited with code 42"),
+        "unexpected error: {err}"
+    );
+    check_clean(&mut vm);
+
+    let err = vm
+        .call_function("eof_fn", &[])
+        .expect_err("falling off end of bytecode must fail");
+    assert!(err.contains("end of bytecode"), "unexpected error: {err}");
+    check_clean(&mut vm);
+}
+
+#[test]
+fn call_value_clears_stale_exit_requested_during_callback_and_restores_it() {
+    // Top-level @0: sys_exit(7) -> leaves exit_requested = true, main_exit_code = 7
+    // Callback @6: Syscall 4 (sys_time_ms); Pop; LoadConst 1 (123); Return
+    let mut code = Vec::new();
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        0,
+        0, // 7
+        Opcode::Syscall as u8,
+        0, // sys_exit
+        Opcode::Halt as u8,
+    ]);
+    let cb_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::Syscall as u8,
+        4, // sys_time_ms (must NOT trip stale exit_requested!)
+        Opcode::Pop as u8,
+        Opcode::LoadConst as u8,
+        1,
+        0, // 123
+        Opcode::Return as u8,
+    ]);
+
+    let mut program = make_program(vec![Value::Int(7), Value::Int(123)], code);
+    program
+        .debug_info
+        .add_function_symbol(cb_offset as u32, "cb".to_string());
+
+    let mut vm = VM::new(program);
+    assert_eq!(vm.run().expect("sys_exit(7) returns exit code 7"), 7);
+    assert!(vm.exit_requested);
+    assert_eq!(vm.main_exit_code, 7);
+
+    let res = vm
+        .call_function("cb", &[])
+        .expect("callback using syscalls must succeed even after prior sys_exit");
+    assert!(matches!(res, Value::Int(123)));
+    assert!(vm.exit_requested);
+    assert_eq!(vm.main_exit_code, 7);
+}
+
+#[test]
+fn fiber_mode_top_level_return_with_child_preserves_main_locals_for_callbacks() {
+    // Main @0:
+    //   locals[0] = 555
+    //   Spawn child 0
+    //   Pop (discard fiber handle)
+    //   LoadConst 0; Return (top-level Return — child runs AFTER main returns!)
+    // Child:
+    //   locals[0] = 999
+    //   LoadConst 1; Return
+    // Callback `add_one(x)`:
+    //   return x + 1
+    let mut code = Vec::new();
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        0,
+        0, // 555
+        Opcode::StoreLocal as u8,
+        0,
+        0,
+        Opcode::Spawn as u8,
+    ]);
+    let spawn_patch = code.len();
+    code.extend_from_slice(&0u16.to_le_bytes());
+    code.push(0); // 0 args
+    code.extend_from_slice(&[
+        Opcode::Pop as u8,
+        Opcode::LoadConst as u8,
+        0,
+        0,
+        Opcode::Return as u8,
+    ]);
+
+    let child_offset = code.len();
+    code[spawn_patch..spawn_patch + 2].copy_from_slice(&(child_offset as u16).to_le_bytes());
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        1,
+        0, // 999
+        Opcode::StoreLocal as u8,
+        0,
+        0,
+        Opcode::LoadConst as u8,
+        1,
+        0,
+        Opcode::Return as u8,
+    ]);
+
+    let cb_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::LoadLocal as u8,
+        0,
+        0,
+        Opcode::LoadConst as u8,
+        2,
+        0, // 1
+        Opcode::Add as u8,
+        Opcode::Return as u8,
+    ]);
+
+    let mut program = make_program(vec![Value::Int(555), Value::Int(999), Value::Int(1)], code);
+    program
+        .debug_info
+        .add_function_symbol(cb_offset as u32, "add_one".to_string());
+
+    let mut vm = VM::new(program);
+    vm.set_fiber_mode(true);
+    assert_eq!(vm.run().expect("fiber program should complete"), 0);
+
+    // Main's top-level local must be restored (not overwritten by child's 999
+    // and not left empty in self.locals while stranded in scheduler.fibers).
+    assert_eq!(vm.locals.len(), 1);
+    assert!(
+        matches!(vm.locals[0], Value::Int(555)),
+        "expected main's local 555, got {:?}",
+        vm.locals[0]
+    );
+
+    let res = vm
+        .call_function("add_one", &[Value::Int(41)])
+        .expect("callback must work after fiber-mode top-level Return");
+    assert!(matches!(res, Value::Int(42)));
+    assert_eq!(vm.locals.len(), 1);
+    assert!(matches!(vm.locals[0], Value::Int(555)));
+}
+
+#[test]
+fn fiber_mode_child_halt_restores_parked_main_locals_and_keeps_snapshot_accurate() {
+    // Main @0: locals[0] = 333; Spawn child; Pop; Yield; Halt
+    // Child: locals[0] = 888; Halt (halts while main is parked!)
+    let mut code = Vec::new();
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        0,
+        0, // 333
+        Opcode::StoreLocal as u8,
+        0,
+        0,
+        Opcode::Spawn as u8,
+    ]);
+    let spawn_patch = code.len();
+    code.extend_from_slice(&0u16.to_le_bytes());
+    code.push(0);
+    code.extend_from_slice(&[Opcode::Pop as u8, Opcode::Yield as u8, Opcode::Halt as u8]);
+
+    let child_offset = code.len();
+    code[spawn_patch..spawn_patch + 2].copy_from_slice(&(child_offset as u16).to_le_bytes());
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        1,
+        0, // 888
+        Opcode::StoreLocal as u8,
+        0,
+        0,
+        Opcode::Halt as u8,
+    ]);
+
+    let program = make_program(vec![Value::Int(333), Value::Int(888)], code);
+    let mut vm = VM::new(program);
+    vm.set_fiber_mode(true);
+    assert_eq!(vm.run().expect("run succeeds"), 0);
+
+    // Main's top-level local must be restored into vm.locals
+    assert_eq!(vm.locals.len(), 1);
+    assert!(
+        matches!(vm.locals[0], Value::Int(333)),
+        "expected main's local 333, got {:?}",
+        vm.locals[0]
+    );
+
+    // Scheduler snapshot must still reflect each fiber's own locals accurately
+    let snap = vm.scheduler_snapshot();
+    assert_eq!(snap.fibers.len(), 2);
+    assert_eq!(snap.fibers[0].locals.len(), 1);
+    assert_eq!(snap.fibers[1].locals.len(), 1);
+}
+
+#[test]
+fn call_value_reentrant_nested_frames_unwind_only_inner_frames() {
+    // Main @0: outer(10); Println; Halt
+    // outer(a): return mid(a) + 1
+    // mid(x): pushes 100 on operand stack, computes 100 + x, returns it
+    // inner_ok(v): returns v * 3
+    // inner_fail(): computes 1 / 0
+    let mut code = Vec::new();
+    // Main @0:
+    //   LoadConst 0 (10)
+    //   LoadConst 4 (outer fn)  -- patched below
+    //   Call 1
+    //   Println
+    //   Halt
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        0,
+        0, // 10
+        Opcode::LoadConst as u8,
+        4,
+        0, // outer fn
+        Opcode::Call as u8,
+        1,
+        Opcode::Println as u8,
+        Opcode::Halt as u8,
+    ]);
+
+    let outer_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::LoadLocal as u8,
+        0,
+        0, // a
+        Opcode::LoadConst as u8,
+        5,
+        0, // mid fn
+        Opcode::Call as u8,
+        1,
+        Opcode::LoadConst as u8,
+        2,
+        0, // 1
+        Opcode::Add as u8,
+        Opcode::Return as u8,
+    ]);
+
+    let mid_offset = code.len();
+    code.extend_from_slice(&[
+        // Push 100 onto mid's operand stack BEFORE loading local[0] so we can
+        // pause mid-expression with an intermediate value sitting on the stack.
+        Opcode::LoadConst as u8,
+        1,
+        0, // 100
+        Opcode::LoadLocal as u8,
+        0,
+        0, // x
+        Opcode::Add as u8,
+        Opcode::Return as u8,
+    ]);
+
+    let inner_ok_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::LoadLocal as u8,
+        0,
+        0, // v
+        Opcode::LoadConst as u8,
+        3,
+        0, // 3
+        Opcode::Mul as u8,
+        Opcode::Return as u8,
+    ]);
+
+    let inner_fail_offset = code.len();
+    code.extend_from_slice(&[
+        Opcode::LoadConst as u8,
+        2,
+        0, // 1
+        Opcode::LoadConst as u8,
+        6,
+        0, // 0
+        Opcode::Div as u8,
+        Opcode::Return as u8,
+    ]);
+
+    let mut program = make_program(
+        vec![
+            Value::Int(10),
+            Value::Int(100),
+            Value::Int(1),
+            Value::Int(3),
+            Value::Function(outer_offset),
+            Value::Function(mid_offset),
+            Value::Int(0),
+        ],
+        code,
+    );
+    program
+        .debug_info
+        .add_function_symbol(outer_offset as u32, "outer".to_string());
+    program
+        .debug_info
+        .add_function_symbol(mid_offset as u32, "mid".to_string());
+    program
+        .debug_info
+        .add_function_symbol(inner_ok_offset as u32, "inner_ok".to_string());
+    program
+        .debug_info
+        .add_function_symbol(inner_fail_offset as u32, "inner_fail".to_string());
+
+    let mut vm = VM::new(program);
+    vm.set_capture_output(true);
+    vm.prepare();
+
+    // Step until we are inside `mid` (call_stack depth 2) with 100 already on
+    // mid's operand stack (`stack.len() > stack_base()`).
+    let mut paused_in_mid = false;
+    for _ in 0..50 {
+        assert!(matches!(vm.step_instruction(), StepOutcome::Continue));
+        if vm.call_stack.len() == 2 && vm.stack.len() > vm.stack_base() {
+            paused_in_mid = true;
+            break;
+        }
+    }
+    assert!(paused_in_mid, "should pause inside mid with live stack");
+
+    let saved_ip = vm.ip;
+    let saved_depth = vm.call_stack.len();
+    let saved_locals_len = vm.locals.len();
+    let saved_stack_len = vm.stack.len();
+
+    // 1. Re-entrant succeeding call while outer + mid are live on call_stack
+    let ok = vm
+        .call_function("inner_ok", &[Value::Int(7)])
+        .expect("re-entrant inner_ok must succeed");
+    assert!(matches!(ok, Value::Int(21)));
+    assert_eq!(vm.ip, saved_ip);
+    assert_eq!(vm.call_stack.len(), saved_depth);
+    assert_eq!(vm.locals.len(), saved_locals_len);
+    assert_eq!(vm.stack.len(), saved_stack_len);
+
+    // 2. Re-entrant failing call must report full stack and unwind ONLY inner_fail
+    let fail_fn = vm.lookup_function("inner_fail").expect("inner_fail exists");
+    let err = vm
+        .call_value_structured(fail_fn, &[])
+        .expect_err("re-entrant inner_fail must fail");
+    assert_eq!(err.message, "Division by zero");
+    assert_eq!(err.stack, vec!["inner_fail", "mid", "outer"]);
+    assert_eq!(vm.ip, saved_ip);
+    assert_eq!(vm.call_stack.len(), saved_depth);
+    assert_eq!(vm.locals.len(), saved_locals_len);
+    assert_eq!(vm.stack.len(), saved_stack_len);
+
+    // 3. Continuing outer + mid completes cleanly with intact operand stack!
+    let outcome = vm.continue_execution();
+    assert!(
+        matches!(outcome, StepOutcome::Finished { exit_code: 0 }),
+        "outer execution must finish cleanly, got: {outcome:?}"
+    );
+    // outer(10) = mid(10) + 1 = (100 + 10) + 1 = 111
+    assert_eq!(vm.get_output(), &["111"]);
+}

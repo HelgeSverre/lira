@@ -63,7 +63,7 @@ impl VM {
         self.call_stack_names_for(&self.call_stack)
     }
 
-    fn call_stack_names_for(&self, frames: &[CallFrame]) -> Vec<String> {
+    pub(super) fn call_stack_names_for(&self, frames: &[CallFrame]) -> Vec<String> {
         frames
             .iter()
             .rev()
@@ -344,6 +344,7 @@ impl VM {
 
         // Check if at end of program
         if self.ip >= self.program.code.len() {
+            self.restore_main_fiber_state();
             self.execution_state = ExecutionState::Finished { exit_code: 0 };
             return StepOutcome::Finished { exit_code: 0 };
         }
@@ -354,6 +355,7 @@ impl VM {
         let opcode_ip = self.ip;
         match self.execute_one() {
             Ok(Some(exit_code)) => {
+                self.restore_main_fiber_state();
                 self.execution_state = ExecutionState::Finished { exit_code };
                 StepOutcome::Finished { exit_code }
             }
