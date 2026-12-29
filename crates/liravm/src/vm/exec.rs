@@ -296,6 +296,10 @@ impl VM {
             Opcode::CopyValue => {
                 let value = self.pop()?;
                 let (copied, allocations) = value.semantic_copy_with_allocations();
+                #[cfg(not(feature = "std"))]
+                if allocations > 0 {
+                    self.cycle_gc.track_value(&copied);
+                }
                 self.stack.push(copied);
                 self.allocations = self.allocations.wrapping_add(allocations);
             }
@@ -370,12 +374,16 @@ impl VM {
 
             Opcode::NewObject => {
                 let obj = Gc::new(GcCell::new(HashMap::new()));
+                #[cfg(not(feature = "std"))]
+                self.cycle_gc.track_object(&obj);
                 self.note_allocation();
                 self.stack.push(Value::Object(obj));
             }
 
             Opcode::NewStruct => {
                 let obj = Gc::new(GcCell::new(HashMap::new()));
+                #[cfg(not(feature = "std"))]
+                self.cycle_gc.track_struct(&obj);
                 self.note_allocation();
                 self.stack.push(Value::Struct(obj));
             }
@@ -492,16 +500,20 @@ impl VM {
                 } else {
                     let receiver = if flags & 1 != 0 {
                         let (receiver, allocations) = receiver.semantic_copy_with_allocations();
+                        #[cfg(not(feature = "std"))]
+                        if allocations > 0 {
+                            self.cycle_gc.track_value(&receiver);
+                        }
                         self.allocations = self.allocations.wrapping_add(allocations);
                         receiver
                     } else {
                         receiver
                     };
+                    let iface = Gc::new(InterfaceData { receiver, methods });
+                    #[cfg(not(feature = "std"))]
+                    self.cycle_gc.track_interface(&iface);
                     self.note_allocation();
-                    self.stack.push(Value::Interface(Gc::new(InterfaceData {
-                        receiver,
-                        methods,
-                    })));
+                    self.stack.push(Value::Interface(iface));
                 }
             }
 
@@ -509,6 +521,8 @@ impl VM {
             Opcode::NewArray => {
                 let elements = allocate_null_collection("Array", self.pop()?)?;
                 let arr = Gc::new(GcCell::new(elements));
+                #[cfg(not(feature = "std"))]
+                self.cycle_gc.track_array(&arr);
                 self.note_allocation();
                 self.stack.push(Value::Array(arr));
             }
@@ -516,6 +530,8 @@ impl VM {
             Opcode::NewTuple => {
                 let elements = allocate_null_collection("Tuple", self.pop()?)?;
                 let tuple = Gc::new(GcCell::new(TupleData::initializing(elements)));
+                #[cfg(not(feature = "std"))]
+                self.cycle_gc.track_tuple(&tuple);
                 self.note_allocation();
                 self.stack.push(Value::Tuple(tuple));
             }
@@ -689,12 +705,14 @@ impl VM {
                 let start = self.stack_top_start(capture_count)?;
                 let captures: Vec<Value> = self.stack.drain(start..).collect();
 
-                let closure = ClosureData {
+                let closure = Gc::new(ClosureData {
                     code_offset,
                     captures,
-                };
+                });
+                #[cfg(not(feature = "std"))]
+                self.cycle_gc.track_closure(&closure);
                 self.note_allocation();
-                self.stack.push(Value::Closure(Gc::new(closure)));
+                self.stack.push(Value::Closure(closure));
             }
 
             Opcode::LoadCapture => {
@@ -1239,7 +1257,7 @@ impl VM {
                     .get(&symbol_name)
                     .ok_or_else(|| format!("Unregistered host function: '{}'", symbol_name))?;
                 let result = handler.invoke(&symbol_name, self, &args)?;
-                self.stack.push(result);
+                self.push_tracked(result);
             }
 
             Opcode::Return => {
@@ -1431,7 +1449,7 @@ impl VM {
                 // returning, so no interior-mutability guard is alive here and it
                 // is sound to run a collection (see the "never collect while a
                 // GcCell is borrowed" invariant documented at the main loop).
-                crate::heap::force_collect();
+                self.collect_garbage();
                 self.stack.push(Value::Null);
             }
 

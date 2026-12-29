@@ -162,6 +162,15 @@ impl VM {
             });
         }
 
+        #[cfg(not(feature = "std"))]
+        {
+            let mut added = self.cycle_gc.track_value(&callable);
+            for arg in args {
+                added = added.saturating_add(self.cycle_gc.track_value(arg));
+            }
+            self.allocations = self.allocations.wrapping_add(added as u64);
+        }
+
         let saved = SavedCallbackState {
             ip: self.ip,
             call_depth: self.call_stack.len(),

@@ -17,6 +17,7 @@ extern crate alloc;
 
 pub mod bytecode;
 pub(crate) mod collections;
+pub mod cycle_gc;
 pub mod debug;
 #[cfg(feature = "std")]
 pub mod debug_session;
@@ -37,6 +38,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 // Re-export commonly used types
+pub use cycle_gc::CycleGcStats;
 pub use debug::{
     CallFrameInfo, DebugSnapshot, ExecutionState, LocalInfo, PauseFlag, RichValue, StepContext,
     StepMode, StepOutcome, ValueInfo,
