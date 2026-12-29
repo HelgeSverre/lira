@@ -267,7 +267,7 @@ impl CodeGenerator {
                 self.emit_opcode(Opcode::Eq);
                 self.emit_opcode(Opcode::JumpIfTrue);
                 failure_patches.push(self.current_offset());
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 // Check __variant field matches (same for all variants).
                 self.load_temp(subject_slot);
@@ -282,7 +282,7 @@ impl CodeGenerator {
                 self.emit_opcode(Opcode::Eq);
                 self.emit_opcode(Opcode::JumpIfFalse);
                 failure_patches.push(self.current_offset());
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 for (index, field) in fields.iter().enumerate() {
                     if !Self::pattern_needs_check(field) {
@@ -301,7 +301,7 @@ impl CodeGenerator {
                     self.generate_subpattern_test(field);
                     self.emit_opcode(Opcode::JumpIfFalse);
                     failure_patches.push(self.current_offset());
-                    self.emit_i16(0);
+                    self.emit_i32(0);
                 }
 
                 let matched = self.add_constant(Constant::Bool(true));
@@ -309,7 +309,7 @@ impl CodeGenerator {
                 self.emit_u16(matched);
                 self.emit_opcode(Opcode::Jump);
                 let end_patch = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 let failure_offset = self.current_offset();
                 for patch in failure_patches {

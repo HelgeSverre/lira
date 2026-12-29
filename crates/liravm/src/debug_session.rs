@@ -494,9 +494,16 @@ mod tests {
         use std::thread;
         use std::time::Duration;
 
-        // Infinite loop: Nop (@0); Jump -4 (@1..4 -> jumps back to @0)
-        let rel = (-4i16).to_le_bytes();
-        let code = [Opcode::Nop as u8, Opcode::Jump as u8, rel[0], rel[1]];
+        // Infinite loop: Nop (@0); Jump -6 (@1..6 -> jumps back to @0)
+        let rel = (-6i32).to_le_bytes();
+        let code = [
+            Opcode::Nop as u8,
+            Opcode::Jump as u8,
+            rel[0],
+            rel[1],
+            rel[2],
+            rel[3],
+        ];
         let bytecode = make_bytecode(&code);
 
         let session = DebugSession::new();

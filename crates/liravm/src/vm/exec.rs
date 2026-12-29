@@ -426,7 +426,7 @@ impl VM {
                                 InterfaceMethod::Value(value)
                             }
                         },
-                        1 => InterfaceMethod::Value(Value::Function(self.read_u16()? as usize)),
+                        1 => InterfaceMethod::Value(Value::Function(self.read_u32()? as usize)),
                         2 => InterfaceMethod::Intrinsic(match self.read_u8()? {
                             0 => InterfaceIntrinsic::StringLen,
                             1 => InterfaceIntrinsic::ArrayLen,
@@ -681,13 +681,7 @@ impl VM {
 
             // Closure operations
             Opcode::MakeClosure => {
-                // TODO: The closure code offset is encoded as u16, limiting
-                // function targets to offsets < 65536. If the code section
-                // exceeds 64 KiB, closures cannot reference functions in the
-                // later part. This is a bytecode format limitation; fixing it
-                // would require widening the instruction encoding (e.g. using
-                // a u32 operand or a constant-pool indirection).
-                let code_offset = self.read_u16()? as usize;
+                let code_offset = self.read_u32()? as usize;
                 let capture_count = self.read_u8()? as usize;
 
                 // The captured values are the top `capture_count` operand-stack
@@ -1112,12 +1106,12 @@ impl VM {
         match opcode {
             // Control flow
             Opcode::Jump => {
-                let offset = self.read_i16()?;
+                let offset = self.read_i32()?;
                 self.ip = self.compute_jump_target(offset)?;
             }
 
             Opcode::JumpIfTrue => {
-                let offset = self.read_i16()?;
+                let offset = self.read_i32()?;
                 let condition = self.pop()?;
                 if condition.is_truthy() {
                     self.ip = self.compute_jump_target(offset)?;
@@ -1125,7 +1119,7 @@ impl VM {
             }
 
             Opcode::JumpIfFalse => {
-                let offset = self.read_i16()?;
+                let offset = self.read_i32()?;
                 let condition = self.pop()?;
                 if !condition.is_truthy() {
                     self.ip = self.compute_jump_target(offset)?;
@@ -1463,7 +1457,7 @@ impl VM {
         match opcode {
             // Fiber operations
             Opcode::Spawn => {
-                let code_offset = self.read_u16()? as usize;
+                let code_offset = self.read_u32()? as usize;
                 let code_offset = self.validate_code_offset(code_offset, "spawn")?;
                 let arg_count = self.read_u8()? as usize;
 

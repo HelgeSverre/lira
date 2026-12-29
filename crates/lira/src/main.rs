@@ -333,14 +333,14 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
             Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
         }
 
-        fn i16(&mut self, what: &str) -> Result<i16, String> {
-            let bytes = self.take(2, what)?;
-            Ok(i16::from_le_bytes([bytes[0], bytes[1]]))
-        }
-
         fn u32(&mut self, what: &str) -> Result<u32, String> {
             let bytes = self.take(4, what)?;
             Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+
+        fn i32(&mut self, what: &str) -> Result<i32, String> {
+            let bytes = self.take(4, what)?;
+            Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
 
         fn i64(&mut self, what: &str) -> Result<i64, String> {
@@ -382,7 +382,7 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
                     0 => "existing".to_string(),
                     1 if has_function_offset => {
                         let function_offset =
-                            self.u16(&format!("{} function offset", opcode_name))?;
+                            self.u32(&format!("{} function offset", opcode_name))?;
                         format!("function@{}", function_offset)
                     }
                     1 => "function".to_string(),
@@ -390,6 +390,7 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
                         let intrinsic = self.u8(&format!("{} intrinsic", opcode_name))?;
                         format!("intrinsic#{}", intrinsic)
                     }
+                    3 => "erased".to_string(),
                     invalid => {
                         let code_offset = kind_offset.checked_sub(code_start).ok_or_else(|| {
                             format!("{} witness kind precedes code section", opcode_name)
@@ -417,19 +418,19 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
     let constant_count = reader.u32("header constant count")?;
     let function_count = reader.u32("header function count")?;
 
+    if magic != BYTECODE_MAGIC {
+        return Err(format!("Invalid magic number: 0x{:08X}", magic));
+    }
+    if version != BYTECODE_VERSION {
+        return Err(format!(
+            "Unsupported bytecode version: {} (expected {})",
+            version, BYTECODE_VERSION
+        ));
+    }
+
     output.push_str("=== BYTECODE HEADER ===\n");
-    output.push_str(&format!("Magic:          0x{:08X}", magic));
-    if magic == BYTECODE_MAGIC {
-        output.push_str(" (valid)\n");
-    } else {
-        output.push_str(" (INVALID!)\n");
-    }
-    output.push_str(&format!("Version:        {}", version));
-    if version == BYTECODE_VERSION {
-        output.push_str(" (current)\n");
-    } else {
-        output.push_str(" (mismatch!)\n");
-    }
+    output.push_str(&format!("Magic:          0x{:08X} (valid)\n", magic));
+    output.push_str(&format!("Version:        {} (current)\n", version));
     output.push_str(&format!("Flags:          0x{:08X}\n", flags));
     output.push_str(&format!("Entry point:    {}\n", entry_point));
     output.push_str(&format!("Constants:      {}\n", constant_count));
@@ -511,7 +512,7 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
                 format!(" {}", operand)
             }
             Opcode::Jump | Opcode::JumpIfTrue | Opcode::JumpIfFalse => {
-                let rel = reader.i16("jump offset")?;
+                let rel = reader.i32("jump offset")?;
                 let target = relative_target(code_start, reader.position(), rel, code_len)?;
                 format!(" -> {}", target)
             }
@@ -533,7 +534,7 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
                 }
             }
             Opcode::Spawn => {
-                let code_offset = reader.u16("spawn code offset")?;
+                let code_offset = reader.u32("spawn code offset")?;
                 let arg_count = reader.u8("spawn argument count")?;
                 format!(" fn:{} ({})", code_offset, arg_count)
             }
@@ -542,7 +543,7 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
                 format!(" .{}", field_idx)
             }
             Opcode::MakeClosure => {
-                let func_idx = reader.u16("closure code offset")?;
+                let func_idx = reader.u32("closure code offset")?;
                 let capture_count = reader.u8("closure capture count")?;
                 format!(" fn:{} captures:{}", func_idx, capture_count)
             }
@@ -577,7 +578,7 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
                 }
                 let mut targets = Vec::with_capacity(arm_count);
                 for _ in 0..arm_count {
-                    let rel = reader.i16("select body offset")?;
+                    let rel = reader.i32("select body offset")?;
                     targets.push(relative_target(
                         code_start,
                         reader.position(),
@@ -651,18 +652,18 @@ fn disassemble(bytecode: &[u8]) -> Result<String, String> {
 }
 
 /// Resolve a signed bytecode-relative target into a code-section offset.
-/// Jump and select offsets are relative to the byte after their i16 operand.
+/// Jump and select offsets are relative to the byte after their i32 operand.
 fn relative_target(
     code_start: usize,
     operand_end: usize,
-    relative: i16,
+    relative: i32,
     code_len: usize,
 ) -> Result<usize, String> {
     let operand_offset = operand_end
         .checked_sub(code_start)
         .ok_or_else(|| "Instruction offset precedes code section".to_string())?;
-    let target = operand_offset as isize + relative as isize;
-    if target < 0 || target as usize > code_len {
+    let target = (operand_offset as i64) + (relative as i64);
+    if target < 0 || target as u64 > code_len as u64 {
         return Err(format!(
             "Branch target {} is outside code section [0, {}]",
             target, code_len
@@ -847,6 +848,78 @@ set_text(7, "hello")
             "{error}"
         );
         assert!(error.contains("method 0"), "{error}");
+    }
+
+    #[test]
+    fn disassemble_rejects_legacy_v2_bytecode() {
+        let mut bytecode = bytecode_with_code(&[Opcode::Halt as u8]);
+        bytecode[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        let error = disassemble(&bytecode).expect_err("v2 bytecode must be rejected");
+        assert!(error.contains("Unsupported bytecode version"), "{error}");
+        assert!(error.contains('2'), "{error}");
+    }
+
+    #[test]
+    fn disassemble_handles_v3_32bit_offsets_past_u16_max_and_truncations() {
+        // Large offset (> 65,535) in MakeClosure, Spawn, InterfaceBox kind 1, Jump, and Select.
+        let big_offset: u32 = 70_000;
+        let mut code = Vec::new();
+        code.push(Opcode::MakeClosure as u8);
+        code.extend_from_slice(&big_offset.to_le_bytes());
+        code.push(2); // captures
+        code.push(Opcode::Spawn as u8);
+        code.extend_from_slice(&big_offset.to_le_bytes());
+        code.push(1); // args
+        code.push(Opcode::InterfaceBox as u8);
+        code.push(0); // flags
+        code.push(1); // method_count
+        code.extend_from_slice(&0_u16.to_le_bytes()); // name_const
+        code.push(1); // witness kind 1 (direct function offset)
+        code.extend_from_slice(&big_offset.to_le_bytes());
+        code.push(Opcode::Jump as u8);
+        code.extend_from_slice(&0_i32.to_le_bytes());
+        code.push(Opcode::Select as u8);
+        code.push(1); // arm_count
+        code.push(2); // default
+        code.extend_from_slice(&0_i32.to_le_bytes());
+        code.push(Opcode::Halt as u8);
+
+        let text = disassemble(&bytecode_with_code(&code)).expect("v3 bytecode should disassemble");
+        assert!(text.contains("Version:        3 (current)"), "{text}");
+        assert!(text.contains("MakeClosure fn:70000 captures:2"), "{text}");
+        assert!(text.contains("Spawn fn:70000 (1)"), "{text}");
+        assert!(text.contains("function@70000"), "{text}");
+        assert!(text.contains("Select arms:1 [default->"), "{text}");
+
+        // Truncated 32-bit operands must error cleanly with descriptive context.
+        for (name, truncated, expected) in [
+            ("Jump", vec![Opcode::Jump as u8, 0, 0], "jump offset"),
+            (
+                "MakeClosure",
+                vec![Opcode::MakeClosure as u8, 1, 2],
+                "closure code offset",
+            ),
+            (
+                "Spawn",
+                vec![Opcode::Spawn as u8, 1, 2],
+                "spawn code offset",
+            ),
+            (
+                "Select",
+                vec![Opcode::Select as u8, 1, 2, 0, 0],
+                "select body offset",
+            ),
+            (
+                "InterfaceBox kind 1",
+                vec![Opcode::InterfaceBox as u8, 0, 1, 0, 0, 1, 0, 0],
+                "InterfaceBox function offset",
+            ),
+        ] {
+            let err = disassemble(&bytecode_with_code(&truncated))
+                .expect_err(&format!("{name} truncation must error"));
+            assert!(err.contains("Unexpected end of bytecode"), "{name}: {err}");
+            assert!(err.contains(expected), "{name}: {err}");
+        }
     }
 
     #[test]

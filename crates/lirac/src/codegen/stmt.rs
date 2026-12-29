@@ -173,7 +173,7 @@ impl CodeGenerator {
                 // Jump to else if false
                 self.emit_opcode(Opcode::JumpIfFalse);
                 let else_jump = self.current_offset();
-                self.emit_i16(0); // Placeholder
+                self.emit_i32(0); // Placeholder
 
                 // Then branch
                 self.push_scope();
@@ -184,7 +184,7 @@ impl CodeGenerator {
                     // Jump over else
                     self.emit_opcode(Opcode::Jump);
                     let end_jump = self.current_offset();
-                    self.emit_i16(0);
+                    self.emit_i32(0);
 
                     // Patch else jump
                     self.patch_jump(else_jump, self.current_offset());
@@ -217,7 +217,7 @@ impl CodeGenerator {
                 // Jump to end if false
                 self.emit_opcode(Opcode::JumpIfFalse);
                 let end_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 // Body
                 self.push_scope();
@@ -302,7 +302,7 @@ impl CodeGenerator {
                         self.emit_u8(4); // string
                         self.emit_opcode(Opcode::JumpIfFalse);
                         let jump = self.current_offset();
-                        self.emit_i16(0);
+                        self.emit_i32(0);
                         Some(jump)
                     } else {
                         None
@@ -335,7 +335,7 @@ impl CodeGenerator {
 
                     self.emit_opcode(Opcode::JumpIfFalse);
                     let exit_jump = self.current_offset();
-                    self.emit_i16(0);
+                    self.emit_i32(0);
 
                     self.loop_stack.push(LoopContext {
                         start_offset: loop_start,
@@ -375,7 +375,7 @@ impl CodeGenerator {
                     dynamic_string_exit_jump = if iterates_any {
                         self.emit_opcode(Opcode::Jump);
                         let jump = self.current_offset();
-                        self.emit_i16(0);
+                        self.emit_i32(0);
                         Some(jump)
                     } else {
                         None
@@ -434,7 +434,7 @@ impl CodeGenerator {
                 // Jump to end if false
                 self.emit_opcode(Opcode::JumpIfFalse);
                 let exit_jump = self.current_offset();
-                self.emit_i16(0); // Placeholder
+                self.emit_i32(0); // Placeholder
 
                 // Get element: __arr[__idx]
                 self.emit_opcode(Opcode::LoadLocal);
@@ -538,7 +538,7 @@ impl CodeGenerator {
                 }
                 self.emit_opcode(Opcode::Jump);
                 let break_offset = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 if let Some(loop_ctx) = self.loop_stack.last_mut() {
                     loop_ctx.break_patches.push(break_offset);
@@ -548,7 +548,7 @@ impl CodeGenerator {
             StatementKind::Continue => {
                 self.emit_opcode(Opcode::Jump);
                 let jump_offset = self.current_offset();
-                self.emit_i16(0); // Placeholder
+                self.emit_i32(0); // Placeholder
 
                 if let Some(loop_ctx) = self.loop_stack.last_mut() {
                     if let Some(continue_target) = loop_ctx.continue_target {
@@ -1014,7 +1014,7 @@ impl CodeGenerator {
 
         self.emit_opcode(Opcode::JumpIfFalse);
         let exit_jump = self.current_offset();
-        self.emit_i16(0);
+        self.emit_i32(0);
 
         self.loop_stack.push(LoopContext {
             start_offset: loop_start,

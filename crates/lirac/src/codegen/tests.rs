@@ -1194,7 +1194,7 @@ fn test_lambda_reading_global_and_calling_fn_deduplicates_capture_slot() {
         i += 1;
         match op {
             Opcode::MakeClosure => {
-                i += 2; // u16 offset
+                i += 4; // u32 offset
                 let count = program.code[i];
                 i += 1;
                 closure_counts.push(count);
@@ -1203,17 +1203,15 @@ fn test_lambda_reading_global_and_calling_fn_deduplicates_capture_slot() {
             | Opcode::LoadLocal
             | Opcode::StoreLocal
             | Opcode::GetField
-            | Opcode::SetField
-            | Opcode::Jump
-            | Opcode::JumpIfFalse
-            | Opcode::JumpIfTrue => i += 2,
+            | Opcode::SetField => i += 2,
+            Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue => i += 4,
             Opcode::LoadCapture
             | Opcode::Call
             | Opcode::TailCall
             | Opcode::Syscall
             | Opcode::TypeIs
             | Opcode::Cast => i += 1,
-            Opcode::Spawn => i += 3,
+            Opcode::Spawn => i += 5,
             _ => {}
         }
     }
@@ -2068,30 +2066,55 @@ fn test_destructuring_var_mutable() {
 }
 
 #[test]
-fn test_patch_jump_overflow_records_error_instead_of_wrapping() {
+fn test_patch_jump_32bit_range_and_overflow_error() {
+    // Bytecode v3 widened jump offsets to i32, so 70,000-byte forward and
+    // backward jumps must succeed cleanly (beyond the old i16 ±32 KiB limit).
     let mut generator = CodeGenerator::new();
-    generator.code.resize(40_000, 0);
-    generator.patch_jump(0, 40_000);
+    generator.code.resize(70_010, 0);
+    generator.patch_jump(0, 70_000);
     assert!(
-        generator
-            .errors
-            .iter()
-            .any(|e| e.message().contains("Jump offset")),
-        "expected jump overflow error, got: {:?}",
+        generator.errors.is_empty(),
+        "70,000-byte forward jump should fit in i32, got: {:?}",
         generator.errors
     );
+    let encoded_fwd = i32::from_le_bytes(generator.code[0..4].try_into().unwrap());
+    assert_eq!(encoded_fwd, 70_000 - 4);
 
-    let mut generator_neg = CodeGenerator::new();
-    generator_neg.code.resize(40_000, 0);
-    generator_neg.patch_jump(39_990, 0);
+    generator.patch_jump(70_000, 0);
     assert!(
-        generator_neg
-            .errors
-            .iter()
-            .any(|e| e.message().contains("Jump offset")),
-        "expected negative jump overflow error, got: {:?}",
-        generator_neg.errors
+        generator.errors.is_empty(),
+        "70,000-byte backward jump should fit in i32, got: {:?}",
+        generator.errors
     );
+    let encoded_back = i32::from_le_bytes(generator.code[70_000..70_004].try_into().unwrap());
+    assert_eq!(encoded_back, -70_004);
+
+    // Offsets beyond i32 range must record a diagnostic instead of wrapping.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut gen_pos = CodeGenerator::new();
+        let over = (i32::MAX as usize) + 10;
+        assert_eq!(gen_pos.compute_jump_delta(0, over), 0);
+        assert!(
+            gen_pos
+                .errors
+                .iter()
+                .any(|e| e.message().contains("Jump offset")),
+            "expected positive jump overflow error, got: {:?}",
+            gen_pos.errors
+        );
+
+        let mut gen_neg = CodeGenerator::new();
+        assert_eq!(gen_neg.compute_jump_delta(over, 0), 0);
+        assert!(
+            gen_neg
+                .errors
+                .iter()
+                .any(|e| e.message().contains("Jump offset")),
+            "expected negative jump overflow error, got: {:?}",
+            gen_neg.errors
+        );
+    }
 }
 
 #[test]
@@ -2224,4 +2247,515 @@ println(g(41))
     });
     assert_eq!(vm.run().expect("VM execution"), 0);
     assert_eq!(vm.get_output(), &["2", "42"]);
+}
+
+// ==========================================================================
+// 26. BYTECODE V3 (>64 KiB 32-BIT OFFSETS) TESTS
+// ==========================================================================
+
+#[test]
+fn test_v3_bytecode_exceeding_u16_max_runs_closure_spawn_jump_select_and_interface_box() {
+    use alloc::format;
+
+    let mut source = String::new();
+    source.push_str("interface Scorable { fn score(self) -> int }\n");
+    // Emit 180 padded methods inside `impl int` BEFORE `score`, so Pass 2A
+    // pushes `int_score` (referenced by `InterfaceBox` witness kind 1) AND
+    // all of Pass 3 (capturing closure, conditional jump, spawn wrapper, and
+    // select arms) well past offset 65,535 (`u16::MAX`).
+    source.push_str("impl int {\n");
+    for i in 0..180 {
+        source.push_str(&format!("    fn pad_{i}(self) -> int {{\n"));
+        source.push_str("        var acc = self\n");
+        for step in 0..24 {
+            source.push_str(&format!("        acc = acc + {} + {}\n", step, i % 5));
+        }
+        source.push_str("        return acc\n    }\n");
+    }
+    source.push_str("    fn score(self) -> int { return self * 3 }\n");
+    source.push_str("}\n");
+    // Forward-referenced function capturing a root mutable whose body is emitted
+    // AFTER 20 padded free functions (well past 65,535 because `impl int` already
+    // spans > 70 KiB), exercising `pending_closure_patches` with a 32-bit u32 offset.
+    source.push_str(
+        r#"
+var shared_counter = 10
+fn call_late_mutator() -> int {
+    return late_mutator()
+}
+fn late_mutator() -> int {
+    shared_counter += 5
+    return shared_counter
+}
+let offset_val = 19
+let adder = |n: int| n + offset_val
+let boxed: Scorable = 7
+let branch_res = if adder(23) == 42 { boxed.score() } else { -1 }
+let ch = chan(1)
+spawn {
+    send(ch, branch_res + (0).pad_0())
+}
+let from_select = select {
+    v = <-ch => v
+}
+println(adder(23))
+println(branch_res)
+println(from_select)
+println(call_late_mutator())
+"#,
+    );
+
+    let bytecode = compile_source(&source).expect("compile >70 KiB v3 program");
+    let program = liravm::bytecode::load(&bytecode).expect("load >70 KiB v3 bytecode");
+    assert!(
+        program.code.len() > 70_000,
+        "expected code section > 70,000 bytes, got {}",
+        program.code.len()
+    );
+
+    // Verify `int_score` and `late_mutator` both sit past u16::MAX so both
+    // InterfaceBox kind 1 and pending_closure_patches exercise offsets > 65,535.
+    for sym_name in ["int_score", "late_mutator"] {
+        let off = program
+            .debug_info
+            .function_symbols
+            .iter()
+            .find(|s| s.name == sym_name)
+            .map(|s| s.code_offset as usize)
+            .unwrap_or_else(|| panic!("{sym_name} symbol must exist"));
+        assert!(
+            off > u16::MAX as usize,
+            "expected {sym_name} offset > u16::MAX, got {off}"
+        );
+    }
+
+    // Verify the initial jump skips > 65,535 bytes into main code.
+    assert_eq!(program.code[0], Opcode::Jump as u8);
+    let main_jump_delta = i32::from_le_bytes(program.code[1..5].try_into().unwrap());
+    let main_start = (5_i64 + i64::from(main_jump_delta)) as usize;
+    assert!(
+        main_start > u16::MAX as usize,
+        "expected main code to start past u16::MAX (65535), got {main_start}"
+    );
+
+    let (status, lines) = liravm::run_with_capture(&bytecode).expect("execute >70 KiB v3 program");
+    assert_eq!(status, 0);
+    // (0).pad_0() = sum_{step=0..24}(step) = 276; branch_res = 7 * 3 = 21 -> 297.
+    assert_eq!(lines, vec!["42", "21", "297", "15"]);
+}
+
+// ==========================================================================
+// 27. IMPORTED-MODULE REACHABILITY DCE TESTS
+// ==========================================================================
+
+#[test]
+fn test_dce_preserves_all_root_declarations_for_vm_lookup() {
+    use crate::module_loader::MemorySourceLoader;
+
+    let vfs = MemorySourceLoader::new().with_file(
+        "lib.li",
+        r#"
+pub fn used_helper(x: int) -> int { return x * 2 }
+pub fn dead_helper_a(x: int) -> int { return x + 100 }
+pub fn dead_helper_b(x: int) -> int { return dead_helper_a(x) + 200 }
+"#,
+    );
+    let main_src = r#"
+import lib
+let root_global = 99
+fn uncalled_root_callback(n: int) -> int {
+    return used_helper(n) + 1
+}
+println(used_helper(5))
+"#;
+
+    let bytecode = crate::compile_with_loader("main.li", main_src, "stdlib", Box::new(vfs))
+        .expect("compile with loader");
+    let program = liravm::bytecode::load(&bytecode).expect("load bytecode");
+
+    // Imported dead functions must be pruned; imported `used_helper` and
+    // uncalled root `uncalled_root_callback` must remain!
+    let fn_names: Vec<&str> = program
+        .debug_info
+        .function_symbols
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(
+        fn_names.contains(&"uncalled_root_callback"),
+        "root uncalled function must never be pruned: {fn_names:?}"
+    );
+    assert!(
+        fn_names.contains(&"used_helper"),
+        "referenced imported function must be kept: {fn_names:?}"
+    );
+    assert!(
+        !fn_names.contains(&"dead_helper_a") && !fn_names.contains(&"dead_helper_b"),
+        "unused imported functions must be pruned: {fn_names:?}"
+    );
+
+    let mut vm = liravm::VM::new(program);
+    vm.set_capture_output(true);
+    assert_eq!(vm.run().expect("run"), 0);
+    assert_eq!(vm.get_output(), &["10"]);
+
+    // Embedders can still inspect uncalled root globals and invoke uncalled root functions.
+    assert!(matches!(
+        vm.lookup_global("root_global"),
+        Some(liravm::Value::Int(99))
+    ));
+    let res = vm
+        .call_function("uncalled_root_callback", &[liravm::Value::Int(10)])
+        .expect("invoke uncalled root callback");
+    assert!(matches!(res, liravm::Value::Int(21)));
+}
+
+#[test]
+fn test_dce_transitive_imports_impls_defaults_inheritance_and_externs() {
+    use crate::module_loader::MemorySourceLoader;
+
+    let vfs = MemorySourceLoader::new()
+        .with_file(
+            "leaf.li",
+            r#"
+@host("host.used")
+pub extern fn host_used(x: int) -> int
+
+@host("host.unused")
+pub extern fn host_unused(x: int) -> int
+
+pub fn default_seed() -> int { return 7 }
+pub fn dead_leaf() -> int { return host_unused(1) }
+
+pub class GrandParent {
+    pub val: int
+    pub fn base_value(self) -> int { return self.val }
+}
+
+pub class DeadClass {
+    pub x: int
+    pub fn nope(self) -> int { return self.x }
+}
+
+pub struct Vec2 { pub x: int, pub y: int }
+impl Vec2 {
+    pub fn norm(self) -> int { return self.x + self.y }
+}
+
+pub type Num = int
+impl Num {
+    pub fn tripled(self) -> int { return self * 3 }
+}
+
+impl [int] {
+    pub fn array_sum(self) -> int {
+        var s = 0
+        for v in self { s += v }
+        return s
+    }
+}
+
+impl [string] {
+    pub fn unused_str_arr_method(self) -> int { return 0 }
+}
+"#,
+        )
+        .with_file(
+            "mid.li",
+            r#"
+import leaf
+
+pub class Parent extends GrandParent {
+    pub fn parent_value(self) -> int { return super.base_value() + 10 }
+}
+
+pub class Child extends Parent {
+    pub fn total(self) -> int { return super.parent_value() + host_used(3) }
+}
+
+pub fn with_default(x: int = default_seed()) -> int {
+    return x + 1
+}
+
+pub fn dead_mid() -> int {
+    return dead_leaf()
+}
+"#,
+        );
+
+    let main_src = r#"
+import mid
+import leaf
+
+let c = Child { val: 5 }
+let v = Vec2 { x: 2, y: 4 }
+let n: int = 4
+let xs = [1, 2, 3, 4]
+println(c.total())
+println(with_default())
+println(v.norm())
+println(n.tripled())
+println(xs.array_sum())
+"#;
+
+    let bytecode = crate::compile_with_loader("main.li", main_src, "stdlib", Box::new(vfs))
+        .expect("compile transitive imports");
+    let program = liravm::bytecode::load(&bytecode).expect("load bytecode");
+
+    let fn_names: Vec<&str> = program
+        .debug_info
+        .function_symbols
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(
+        !fn_names.contains(&"dead_leaf"),
+        "dead_leaf should be pruned: {fn_names:?}"
+    );
+    assert!(
+        !fn_names.contains(&"dead_mid"),
+        "dead_mid should be pruned: {fn_names:?}"
+    );
+    assert!(
+        !fn_names.iter().any(|n| n.starts_with("DeadClass_")),
+        "DeadClass methods should be pruned: {fn_names:?}"
+    );
+    assert!(
+        !fn_names.iter().any(|n| n.contains("unused_str_arr_method")),
+        "unused [string] impl should be pruned: {fn_names:?}"
+    );
+    // Unused extern host symbol string should not be emitted in constant pool.
+    assert!(
+        !program
+            .constants
+            .iter()
+            .any(|c| matches!(c, liravm::Value::String(s) if s.as_str() == "host.unused")),
+        "unused extern fn host symbol should not appear in bytecode"
+    );
+
+    let mut vm = liravm::VM::new(program);
+    vm.set_capture_output(true);
+    vm.register_host_fn("host.used", |_vm, args| match args {
+        [liravm::Value::Int(x)] => Ok(liravm::Value::Int(x * 10)),
+        _ => Err("expected int".to_string()),
+    });
+    assert_eq!(vm.run().expect("run transitive program"), 0);
+    // c.total() = (5 + 10) + 30 = 45
+    // with_default() = 7 + 1 = 8
+    // v.norm() = 6
+    // n.tripled() = 12
+    // xs.array_sum() = 10
+    assert_eq!(vm.get_output(), &["45", "8", "6", "12", "10"]);
+}
+
+#[test]
+fn test_dce_preserves_side_effecting_imported_var_and_prunes_pure_unused_var() {
+    use crate::module_loader::MemorySourceLoader;
+
+    let vfs = MemorySourceLoader::new().with_file(
+        "init_mod.li",
+        r#"
+pub fn emit_init() -> int {
+    println("side-effect-init")
+    return 1
+}
+pub let side_effect_binding = emit_init()
+pub let pure_unused_const = 123456789
+pub fn pure_unused_fn() -> int { return pure_unused_const }
+"#,
+    );
+    let main_src = r#"
+import init_mod
+println("main-ran")
+"#;
+
+    let bytecode = crate::compile_with_loader("main.li", main_src, "stdlib", Box::new(vfs))
+        .expect("compile side-effecting import");
+    let program = liravm::bytecode::load(&bytecode).expect("load bytecode");
+    assert!(
+        !program
+            .constants
+            .iter()
+            .any(|c| matches!(c, liravm::Value::Int(123456789))),
+        "pure unused imported binding must be pruned"
+    );
+    let (status, lines) = liravm::run_with_capture(&bytecode).expect("execute");
+    assert_eq!(status, 0);
+    assert_eq!(lines, vec!["side-effect-init", "main-ran"]);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn test_dce_gui_widgets_label_only_achieves_major_bytecode_reduction_and_runs() {
+    use alloc::rc::Rc;
+    use std::cell::RefCell;
+
+    let label_only_src = r#"
+import gui.widgets
+let l = label("Hello DCE")
+l.set_text("Updated")
+println(l.text())
+"#;
+
+    // A baseline program referencing every widget constructor in `gui.widgets`
+    // so DCE keeps the entire module (representing pre-DCE bytecode size).
+    let full_widgets_src = r#"
+import gui.widgets
+fn touch_all() {
+    let _1 = vbox()
+    let _2 = hbox()
+    let _3 = grid(2)
+    let _4 = scroll_view()
+    let _5 = panel()
+    let _6 = card()
+    let _7 = spacer()
+    let _8 = divider()
+    let _9 = overlay()
+    let _10 = modal()
+    let _11 = fragment()
+    let _12 = label("l")
+    let _13 = image("i")
+    let _14 = progress_bar()
+    let _15 = button("b")
+    let _16 = text_field()
+    let _17 = checkbox("c")
+    let _18 = slider(0.0, 1.0)
+}
+let l = label("Hello DCE")
+l.set_text("Updated")
+println(l.text())
+"#;
+
+    let repo_file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/dce_gui_test.li"
+    );
+    let label_bytecode =
+        crate::compile_with_imports(repo_file, label_only_src).expect("compile label-only");
+    let full_bytecode =
+        crate::compile_with_imports(repo_file, full_widgets_src).expect("compile full widgets");
+
+    let label_prog = liravm::bytecode::load(&label_bytecode).expect("load label bytecode");
+    let full_prog = liravm::bytecode::load(&full_bytecode).expect("load full widgets bytecode");
+
+    // Measurable, dramatic size reduction (> 60% smaller bytecode and code section).
+    assert!(
+        label_bytecode.len() * 2 < full_bytecode.len(),
+        "expected Label-only bytecode ({} B) to be < 50% of full gui.widgets bytecode ({} B)",
+        label_bytecode.len(),
+        full_bytecode.len()
+    );
+    assert!(
+        label_prog.code.len() * 2 < full_prog.code.len(),
+        "expected Label-only code ({} B) to be < 50% of full gui.widgets code ({} B)",
+        label_prog.code.len(),
+        full_prog.code.len()
+    );
+
+    // Unused widget classes must not appear in function symbols.
+    assert!(
+        !label_prog
+            .debug_info
+            .function_symbols
+            .iter()
+            .any(|s| s.name.starts_with("Slider_") || s.name.starts_with("Modal_")),
+        "unused Slider/Modal methods must be pruned from Label-only bytecode"
+    );
+
+    // Execute the Label-only bytecode against a minimal mock host to verify identical behavior.
+    let props: Rc<RefCell<HashMap<(i64, String), String>>> = Rc::new(RefCell::new(HashMap::new()));
+    let next_id: Rc<RefCell<i64>> = Rc::new(RefCell::new(1));
+
+    let mut vm = liravm::VM::new(label_prog);
+    vm.set_capture_output(true);
+    {
+        let next_id = Rc::clone(&next_id);
+        vm.register_host_fn("gui.widget_create", move |_vm, _args| {
+            let mut id = next_id.borrow_mut();
+            let current = *id;
+            *id += 1;
+            Ok(liravm::Value::Int(current))
+        });
+    }
+    {
+        let props = Rc::clone(&props);
+        vm.register_host_fn("gui.widget_set_str_prop", move |_vm, args| match args {
+            [liravm::Value::Int(id), liravm::Value::String(k), liravm::Value::String(v)] => {
+                props
+                    .borrow_mut()
+                    .insert((*id, (**k).clone()), (**v).clone());
+                Ok(liravm::Value::Null)
+            }
+            _ => Err("bad args".to_string()),
+        });
+    }
+    {
+        let props = Rc::clone(&props);
+        vm.register_host_fn("gui.widget_get_str_prop", move |_vm, args| match args {
+            [liravm::Value::Int(id), liravm::Value::String(k)] => {
+                let val = props
+                    .borrow()
+                    .get(&(*id, (**k).clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(liravm::Value::String(Rc::new(val)))
+            }
+            _ => Err("bad args".to_string()),
+        });
+    }
+    assert_eq!(vm.run().expect("run Label-only bytecode"), 0);
+    assert_eq!(vm.get_output(), &["Updated"]);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn test_dce_std_reactive_with_reactive_class_keeps_hooks_and_prunes_unused() {
+    let source = r#"
+import std.reactive.{effect}
+
+@reactive
+class Counter {
+    pub var count: int
+}
+
+let c = Counter { count: 0 }
+var seen: [int] = []
+let eff = effect(|| {
+    seen.push(c.count)
+})
+c.count = 1
+c.count = 2
+eff.dispose()
+c.count = 3
+println(seen)
+"#;
+
+    let repo_file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/dce_reactive_test.li"
+    );
+    let bytecode = crate::compile_with_imports(repo_file, source).expect("compile reactive source");
+    let program = liravm::bytecode::load(&bytecode).expect("load reactive bytecode");
+
+    // Compiler-injected reactive hooks must be retained, while unused Signal/Computed stay pruned.
+    let fn_names: Vec<&str> = program
+        .debug_info
+        .function_symbols
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(
+        fn_names.contains(&REACTIVE_ALLOC_FN)
+            && fn_names.contains(&REACTIVE_TRACK_FN)
+            && fn_names.contains(&REACTIVE_NOTIFY_FN),
+        "reactive runtime hooks must be retained: {fn_names:?}"
+    );
+    assert!(
+        !fn_names.contains(&"computed") && !fn_names.contains(&"signal"),
+        "unused reactive APIs should not be emitted: {fn_names:?}"
+    );
+
+    let (status, lines) = liravm::run_with_capture(&bytecode).expect("execute reactive program");
+    assert_eq!(status, 0);
+    assert_eq!(lines, vec!["[0, 1, 2]"]);
 }

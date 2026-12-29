@@ -114,7 +114,7 @@ impl CodeGenerator {
                     // If NOT null (comparison is false), jump to end
                     self.emit_opcode(Opcode::JumpIfFalse);
                     let end_jump = self.current_offset();
-                    self.emit_i16(0);
+                    self.emit_i32(0);
                     // Left was null - pop the null value.
                     self.emit_opcode(Opcode::Pop);
                     // Evaluate right side
@@ -1177,7 +1177,7 @@ impl CodeGenerator {
                         self.emit_opcode(Opcode::Ne);
                         self.emit_opcode(Opcode::JumpIfFalse);
                         let skip_notify = self.current_offset();
-                        self.emit_i16(0);
+                        self.emit_i32(0);
 
                         self.emit_reactive_hook_call(obj_slot, field, REACTIVE_NOTIFY_FN);
                         self.patch_jump(skip_notify, self.current_offset());
@@ -1337,7 +1337,7 @@ impl CodeGenerator {
                             self.emit_opcode(Opcode::Ne);
                             self.emit_opcode(Opcode::JumpIfFalse);
                             let skip_notify = self.current_offset();
-                            self.emit_i16(0);
+                            self.emit_i32(0);
 
                             self.emit_reactive_hook_call(obj_slot, field, REACTIVE_NOTIFY_FN);
                             self.patch_jump(skip_notify, self.current_offset());
@@ -1419,14 +1419,14 @@ impl CodeGenerator {
 
                 self.emit_opcode(Opcode::JumpIfFalse);
                 let else_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 let expected = self.expected_expression_type.clone();
                 self.generate_expression_as(then_expr, expected.as_ref());
 
                 self.emit_opcode(Opcode::Jump);
                 let end_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 self.patch_jump(else_jump, self.current_offset());
                 self.generate_expression_as(else_expr, expected.as_ref());
@@ -1503,7 +1503,7 @@ impl CodeGenerator {
                         } else {
                             self.emit_opcode(Opcode::JumpIfFalse);
                             let patch = self.current_offset();
-                            self.emit_i16(0);
+                            self.emit_i32(0);
                             Some(patch)
                         };
 
@@ -1516,7 +1516,7 @@ impl CodeGenerator {
                         if has_later_alternative {
                             self.emit_opcode(Opcode::Jump);
                             success_patches.push(self.current_offset());
-                            self.emit_i16(0);
+                            self.emit_i32(0);
                             pending_failure = failure_patch;
                         } else {
                             if let Some(patch) = failure_patch {
@@ -1535,7 +1535,7 @@ impl CodeGenerator {
                         self.generate_expression(guard);
                         self.emit_opcode(Opcode::JumpIfFalse);
                         next_arm_patches.push(self.current_offset());
-                        self.emit_i16(0);
+                        self.emit_i32(0);
                     }
 
                     // Generate arm body
@@ -1549,7 +1549,7 @@ impl CodeGenerator {
                     if i < arms.len() - 1 {
                         self.emit_opcode(Opcode::Jump);
                         end_jumps.push(self.current_offset());
-                        self.emit_i16(0);
+                        self.emit_i32(0);
                     }
                 }
 
@@ -1560,7 +1560,7 @@ impl CodeGenerator {
                     // Jump over the null push if we got here via normal flow (last arm succeeded)
                     self.emit_opcode(Opcode::Jump);
                     let skip_null = self.current_offset();
-                    self.emit_i16(0);
+                    self.emit_i32(0);
 
                     // Patch failed arm jumps to here (push null)
                     for patch in next_arm_patches {
@@ -1596,14 +1596,14 @@ impl CodeGenerator {
                 // try-all-arms-then-maybe-park decision; see vm::execute_select):
                 //
                 //   <push operands for every arm, in arm order>
-                //   Select arm_count [tag × arm_count] [i16 body_rel × arm_count]
+                //   Select arm_count [tag × arm_count] [i32 body_rel × arm_count]
                 //   <arm 0 body> Jump end
                 //   <arm 1 body> Jump end
                 //   ...
                 //
                 // Operands per arm: recv pushes the channel; send pushes channel
                 // then value; default pushes nothing. Tags: 0=recv, 1=send,
-                // 2=default. Each i16 body offset is patched to its body.
+                // 2=default. Each i32 body offset is patched to its body.
 
                 // 1. Push per-arm operands in arm order.
                 for arm in arms.iter() {
@@ -1635,7 +1635,7 @@ impl CodeGenerator {
                 let mut table_offsets = Vec::with_capacity(arms.len());
                 for _ in arms.iter() {
                     table_offsets.push(self.current_offset());
-                    self.emit_i16(0);
+                    self.emit_i32(0);
                 }
 
                 // 4. Emit each arm body in order, recording its offset.
@@ -1666,7 +1666,7 @@ impl CodeGenerator {
                     // Jump to end after body.
                     self.emit_opcode(Opcode::Jump);
                     end_jumps.push(self.current_offset());
-                    self.emit_i16(0);
+                    self.emit_i32(0);
                 }
 
                 // 5. Patch the body-offset table entries.
@@ -1867,7 +1867,7 @@ impl CodeGenerator {
                 // If null, jump to push null result
                 self.emit_opcode(Opcode::JumpIfTrue);
                 let null_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
                 // Not null - track if reactive, then get field
                 if self.is_reactive_optional_expr(object) {
                     let obj_slot = self.alloc_temp();
@@ -1882,7 +1882,7 @@ impl CodeGenerator {
                 // Jump over null case
                 self.emit_opcode(Opcode::Jump);
                 let end_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
                 // Null case - pop the null object, push null result
                 self.patch_jump(null_jump, self.current_offset());
                 self.emit_opcode(Opcode::Pop);
@@ -1979,7 +1979,7 @@ impl CodeGenerator {
 
                 self.emit_opcode(Opcode::JumpIfFalse);
                 let not_null_jump = self.current_offset();
-                self.emit_i16(0); // placeholder
+                self.emit_i32(0); // placeholder
 
                 // Value is null - return it
                 self.emit_opcode(Opcode::Return);
@@ -1995,7 +1995,7 @@ impl CodeGenerator {
 
                 self.emit_opcode(Opcode::JumpIfFalse);
                 let not_object_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 // It's an object - check if it's a Result by checking __enum field
                 self.emit_opcode(Opcode::Dup);
@@ -2012,7 +2012,7 @@ impl CodeGenerator {
 
                 self.emit_opcode(Opcode::JumpIfFalse);
                 let not_result_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 // It's a Result - check if it's Err
                 self.emit_opcode(Opcode::Dup);
@@ -2029,7 +2029,7 @@ impl CodeGenerator {
 
                 self.emit_opcode(Opcode::JumpIfFalse);
                 let not_err_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 // It's an Err - return the Result early
                 self.emit_opcode(Opcode::Return);
@@ -2044,7 +2044,7 @@ impl CodeGenerator {
 
                 self.emit_opcode(Opcode::Jump);
                 let end_jump = self.current_offset();
-                self.emit_i16(0);
+                self.emit_i32(0);
 
                 // Not a Result - just leave value as-is
                 self.patch_jump(not_result_jump, self.current_offset());
