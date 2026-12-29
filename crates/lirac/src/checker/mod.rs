@@ -8,6 +8,7 @@ mod expr;
 mod generics;
 mod patterns;
 mod stmt;
+mod suggest;
 mod types;
 
 #[cfg(test)]
