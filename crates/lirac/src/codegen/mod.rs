@@ -21,6 +21,11 @@ use lira_core::bytecode::{Constant, DebugInfo};
 use lira_core::opcode::Opcode;
 use std::collections::{HashMap, HashSet};
 
+pub(super) const REACTIVE_ALLOC_FN: &str = "__lira_reactive_alloc_id";
+pub(super) const REACTIVE_TRACK_FN: &str = "__lira_reactive_track";
+pub(super) const REACTIVE_NOTIFY_FN: &str = "__lira_reactive_notify";
+pub(super) const REACTIVE_ID_FIELD: &str = "__reactive_id";
+
 /// Table of syscall-based builtins: (function_name, syscall_number, required_arg_count).
 /// Special builtins (print, chan, send, recv, close, fiber_yield, fiber_id, len, push, pop)
 /// use custom opcodes and are handled as explicit match arms instead.
@@ -213,6 +218,11 @@ pub struct CodeGenerator {
     /// Also holds each class's OWN methods (inherited methods are resolved by
     /// walking `class_parents` at instance-construction time).
     struct_methods: HashMap<String, HashMap<String, usize>>,
+    /// Type method function names: owner_name -> method_name -> mangled_fn_name.
+    /// Populated during Pass 1 for all `struct`, `class`, and `impl` blocks so
+    /// capture analysis and `StructLiteral` method attachment know every method's
+    /// mangled function name before any bodies are emitted.
+    type_method_fns: HashMap<String, HashMap<String, String>>,
     /// Current class being compiled (None if not inside a class method)
     current_class_name: Option<String>,
     /// Class inheritance edges: class_name -> parent class name (if any). Used to
@@ -329,6 +339,7 @@ impl CodeGenerator {
             errors: Vec::new(),
             debug_info: DebugInfo::new(),
             struct_methods: HashMap::new(),
+            type_method_fns: HashMap::new(),
             current_class_name: None,
             class_parents: HashMap::new(),
             captures: Vec::new(),
@@ -492,6 +503,10 @@ impl CodeGenerator {
                             self.impl_methods
                                 .entry(owner.clone())
                                 .or_default()
+                                .insert(name.clone(), mangled_name.clone());
+                            self.type_method_fns
+                                .entry(owner.clone())
+                                .or_default()
                                 .insert(name.clone(), mangled_name);
                         }
                     }
@@ -504,8 +519,21 @@ impl CodeGenerator {
                             ..
                         } = &method.kind
                         {
+                            let mangled_name = format!("{}_{}", name, method_name);
                             self.method_params
-                                .insert(format!("{}_{}", name, method_name), params.clone());
+                                .insert(mangled_name.clone(), params.clone());
+                            if !self.functions.iter().any(|f| f.name == mangled_name) {
+                                self.functions.push(FunctionInfo {
+                                    name: mangled_name.clone(),
+                                    code_offset: 0,
+                                    param_count: params.len() as u8,
+                                    local_count: 0,
+                                });
+                            }
+                            self.type_method_fns
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(method_name.clone(), mangled_name);
                         }
                     }
                 }
@@ -527,8 +555,21 @@ impl CodeGenerator {
                             ..
                         } = &method.kind
                         {
+                            let mangled_name = format!("{}_{}", name, method_name);
                             self.method_params
-                                .insert(format!("{}_{}", name, method_name), params.clone());
+                                .insert(mangled_name.clone(), params.clone());
+                            if !self.functions.iter().any(|f| f.name == mangled_name) {
+                                self.functions.push(FunctionInfo {
+                                    name: mangled_name.clone(),
+                                    code_offset: 0,
+                                    param_count: params.len() as u8,
+                                    local_count: 0,
+                                });
+                            }
+                            self.type_method_fns
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(method_name.clone(), mangled_name);
                         }
                     }
                 }
@@ -548,15 +589,78 @@ impl CodeGenerator {
         self.function_global_captures.clear();
         let mut direct_function_refs: HashMap<String, Vec<String>> = HashMap::new();
         for stmt in &program.program.statements {
-            let StatementKind::FnDecl {
-                name, params, body, ..
-            } = &stmt.kind
-            else {
-                continue;
-            };
-            let (captures, function_refs) = self.collect_function_body_refs(params, body);
-            self.function_global_captures.insert(name.clone(), captures);
-            direct_function_refs.insert(name.clone(), function_refs);
+            match &stmt.kind {
+                StatementKind::FnDecl {
+                    name, params, body, ..
+                } => {
+                    let (captures, function_refs) =
+                        self.collect_function_body_refs(params, body, None);
+                    self.function_global_captures.insert(name.clone(), captures);
+                    direct_function_refs.insert(name.clone(), function_refs);
+                }
+                StatementKind::ImplDecl {
+                    type_name, methods, ..
+                } => {
+                    let owner = self.canonical_impl_owner(type_name);
+                    let current_class = self
+                        .class_parents
+                        .contains_key(&owner)
+                        .then_some(owner.as_str());
+                    for method in methods {
+                        if let StatementKind::FnDecl {
+                            name: method_name,
+                            params,
+                            body,
+                            ..
+                        } = &method.kind
+                        {
+                            let mangled_name = format!("{}_{}", owner, method_name);
+                            let (captures, function_refs) =
+                                self.collect_function_body_refs(params, body, current_class);
+                            self.function_global_captures
+                                .insert(mangled_name.clone(), captures);
+                            direct_function_refs.insert(mangled_name, function_refs);
+                        }
+                    }
+                }
+                StatementKind::StructDecl { name, methods, .. } => {
+                    for method in methods {
+                        if let StatementKind::FnDecl {
+                            name: method_name,
+                            params,
+                            body,
+                            ..
+                        } = &method.kind
+                        {
+                            let mangled_name = format!("{}_{}", name, method_name);
+                            let (captures, function_refs) =
+                                self.collect_function_body_refs(params, body, None);
+                            self.function_global_captures
+                                .insert(mangled_name.clone(), captures);
+                            direct_function_refs.insert(mangled_name, function_refs);
+                        }
+                    }
+                }
+                StatementKind::ClassDecl { name, methods, .. } => {
+                    for method in methods {
+                        if let StatementKind::FnDecl {
+                            name: method_name,
+                            params,
+                            body,
+                            ..
+                        } = &method.kind
+                        {
+                            let mangled_name = format!("{}_{}", name, method_name);
+                            let (captures, function_refs) =
+                                self.collect_function_body_refs(params, body, Some(name.as_str()));
+                            self.function_global_captures
+                                .insert(mangled_name.clone(), captures);
+                            direct_function_refs.insert(mangled_name, function_refs);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
 
         // A function may call a helper whose body reads a root mutable. The

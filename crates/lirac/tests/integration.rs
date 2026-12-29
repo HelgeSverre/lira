@@ -656,6 +656,9 @@ example_test!(test_sync_semaphore, "sync_semaphore.li");
 example_test!(test_sync_with_closure, "sync_with_closure.li");
 example_test!(test_sync_try_lock, "sync_try_lock.li");
 
+// std.reactive & @reactive/@state classes
+example_test!(test_reactive_state, "reactive_state.li");
+
 // Parser/lexer gaps: turbofish, free 'default' identifier, supertraits
 example_test!(test_turbofish, "turbofish.li");
 example_test!(test_default_identifier, "default_identifier.li");

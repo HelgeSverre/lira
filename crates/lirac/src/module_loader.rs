@@ -220,6 +220,39 @@ impl ModuleLoader {
                 self.loading.remove(&path_key);
                 recurse_result?;
 
+                // When importing from `std.reactive` (even selectively, e.g.
+                // `import std.reactive.{effect}` or `import std.reactive.{batch}`),
+                // always include the internal reactive runtime declarations
+                // (`__rx_*` and `__lira_reactive_*`) plus supporting structs for
+                // selected APIs so both the imported helpers and `@reactive`
+                // classes always have the full reactive runtime available.
+                let is_std_reactive = path.len() == 2 && path[0] == "std" && path[1] == "reactive";
+                let is_reactive_runtime_name = |name: &str| {
+                    name.starts_with("__rx_")
+                        || name.starts_with("__RX_")
+                        || name.starts_with("__lira_reactive_")
+                };
+                let reactive_support_type_needed = |type_name: &str| -> bool {
+                    if !is_std_reactive {
+                        return false;
+                    }
+                    let Some(selected) = items.as_ref() else {
+                        return true;
+                    };
+                    match type_name {
+                        "Effect" => selected.iter().any(|s| {
+                            matches!(s.as_str(), "Effect" | "effect" | "Signal" | "signal")
+                        }),
+                        "Signal" => selected
+                            .iter()
+                            .any(|s| matches!(s.as_str(), "Signal" | "signal")),
+                        "Computed" => selected
+                            .iter()
+                            .any(|s| matches!(s.as_str(), "Computed" | "computed")),
+                        _ => false,
+                    }
+                };
+
                 // Then add this module's statements (functions, types, constants, etc.)
                 for module_stmt in &module.statements {
                     match &module_stmt.kind {
@@ -233,8 +266,15 @@ impl ModuleLoader {
                         | StatementKind::TypeAlias { name, .. }
                         | StatementKind::ConstDecl { name, .. } => {
                             // Import specific items or all if items is None
-                            let should_import =
-                                items.as_ref().map(|i| i.contains(name)).unwrap_or(true);
+                            let should_import = items
+                                .as_ref()
+                                .map(|i| {
+                                    i.contains(name)
+                                        || (is_std_reactive
+                                            && (is_reactive_runtime_name(name)
+                                                || reactive_support_type_needed(name)))
+                                })
+                                .unwrap_or(true);
 
                             if should_import && imported_names.insert(name.clone()) {
                                 all_statements.push(module_stmt.clone());
@@ -246,7 +286,12 @@ impl ModuleLoader {
                             let should_import = !names.is_empty()
                                 && items
                                     .as_ref()
-                                    .map(|i| names.iter().any(|n| i.contains(n)))
+                                    .map(|i| {
+                                        names.iter().any(|n| {
+                                            i.contains(n)
+                                                || (is_std_reactive && is_reactive_runtime_name(n))
+                                        })
+                                    })
                                     .unwrap_or(true);
 
                             if should_import && names.iter().any(|n| !imported_names.contains(n)) {
@@ -261,6 +306,13 @@ impl ModuleLoader {
                             type_name,
                             ..
                         } => {
+                            if is_std_reactive
+                                && items.is_some()
+                                && !imported_names.contains(type_name)
+                                && !reactive_support_type_needed(type_name)
+                            {
+                                continue;
+                            }
                             // Impl blocks extend types - always import them when the module is imported.
                             // They can't be selectively imported by name since they don't have their own name.
                             // Use module path + trait name + type name as key to allow multiple impl blocks

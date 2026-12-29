@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Resolved storage location for a field access or write.
+pub(super) struct FieldTarget {
+    pub(super) base: Value,
+    pub(super) offset: i32,
+    pub(super) field_ty: Type,
+    pub(super) layout: layout::StructLayout,
+}
+
 // ====================================================================== //
 // Aggregates                                                              //
 // ====================================================================== //
@@ -40,6 +48,13 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
             self.builder
                 .ins()
                 .store(MemFlagsData::trusted(), vtable, object, CLASS_VTABLE_OFFSET);
+            if layout.is_reactive && self.reactive_hooks_available() {
+                if let Some(id_field) = layout.field(REACTIVE_ID_FIELD) {
+                    let id_offset = id_field.offset;
+                    let reactive_id = self.emit_reactive_alloc_id()?;
+                    self.store_at(object, id_offset, &Type::Int, reactive_id)?;
+                }
+            }
         }
         let mut initialised = HashSet::new();
         for (field_name, expr) in fields {
@@ -236,14 +251,15 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         }
     }
 
-    /// Resolve `object.field` to a base pointer, a byte offset and the field's
-    /// type.
-    pub(super) fn field_address(
+    /// Resolve `object.field` to a base pointer, byte offset, field type, and
+    /// owner `StructLayout` so `@reactive` reads and writes can locate
+    /// `__reactive_id` without re-evaluating `object`.
+    pub(super) fn field_address_with_layout(
         &mut self,
         object: &Expression,
         field: &str,
         span: &Span,
-    ) -> CodegenResult<(Value, i32, Type)> {
+    ) -> CodegenResult<FieldTarget> {
         let object_ty = self.ty_of(object)?;
         let (Type::Struct(name) | Type::Class(name)) = object_ty.clone() else {
             return Err(CodegenError::unsupported_at(
@@ -275,7 +291,237 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         })?;
         let offset = field_layout.offset;
         let field_ty = self.l.normalize(field_layout.ty.clone());
-        Ok((base, offset, field_ty))
+        Ok(FieldTarget {
+            base,
+            offset,
+            field_ty,
+            layout,
+        })
+    }
+
+    pub(super) fn reactive_hooks_available(&self) -> bool {
+        self.l.funcs.contains_key(REACTIVE_ALLOC_FN)
+            && self.l.funcs.contains_key(REACTIVE_TRACK_FN)
+            && self.l.funcs.contains_key(REACTIVE_NOTIFY_FN)
+    }
+
+    pub(super) fn emit_reactive_alloc_id(&mut self) -> CodegenResult<Value> {
+        let func_id = self
+            .l
+            .funcs
+            .get(REACTIVE_ALLOC_FN)
+            .ok_or_else(|| CodegenError::internal("missing reactive alloc hook"))?
+            .func_id;
+        let callee = self.func_ref_by_id(func_id);
+        let call = self.builder.ins().call(callee, &[]);
+        Ok(self.builder.inst_results(call)[0])
+    }
+
+    pub(super) fn emit_reactive_hook(
+        &mut self,
+        base: Value,
+        layout: &layout::StructLayout,
+        field: &str,
+        hook_name: &str,
+    ) -> CodegenResult<()> {
+        let Some(id_field) = layout.field(REACTIVE_ID_FIELD) else {
+            return Ok(());
+        };
+        let func_id = self
+            .l
+            .funcs
+            .get(hook_name)
+            .ok_or_else(|| CodegenError::internal(format!("missing reactive hook `{hook_name}`")))?
+            .func_id;
+        let reactive_id = self.load_at(base, id_field.offset, &Type::Int)?;
+        let field_str = self.string_constant(field)?;
+        let callee = self.func_ref_by_id(func_id);
+        self.builder.ins().call(callee, &[reactive_id, field_str]);
+        Ok(())
+    }
+
+    /// Emit an `i8` boolean (`1` if `old != new`, `0` if unchanged) matching
+    /// the bytecode VM's `Opcode::Ne` semantics so reactive change detection
+    /// behaves identically across both backends.
+    pub(super) fn emit_reactive_value_changed(
+        &mut self,
+        old: Value,
+        new: Value,
+        ty: &Type,
+    ) -> CodegenResult<Value> {
+        let ty = self.l.normalize(ty.clone());
+        match &ty {
+            Type::String => {
+                let eq = self.call_rt_value("lira_rt_str_eq", &[old, new])?;
+                Ok(self.builder.ins().icmp_imm_s(IntCC::Equal, eq, 0))
+            }
+            Type::Any => {
+                let op = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, dynamic_binary_opcode(BinaryOp::Ne));
+                self.call_rt_value("lira_rt_any_compare", &[op, old, new])
+            }
+            Type::Null | Type::Void => Ok(self.builder.ins().iconst(types::I8, 0)),
+            Type::Optional(inner) => {
+                let inner = self.l.normalize((**inner).clone());
+                let old_is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, old, 0);
+                let new_is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, new, 0);
+                let both_null = self.builder.ins().band(old_is_null, new_is_null);
+                let either_null = self.builder.ins().bor(old_is_null, new_is_null);
+
+                let merge = self.builder.create_block();
+                self.builder.append_block_param(merge, types::I8);
+                let check_one_null = self.builder.create_block();
+                let both_present = self.builder.create_block();
+
+                let zero = self.builder.ins().iconst(types::I8, 0);
+                self.builder
+                    .ins()
+                    .brif(both_null, merge, &[zero.into()], check_one_null, &[]);
+                self.terminated = true;
+
+                self.goto(check_one_null);
+                let one = self.builder.ins().iconst(types::I8, 1);
+                self.builder
+                    .ins()
+                    .brif(either_null, merge, &[one.into()], both_present, &[]);
+                self.terminated = true;
+
+                self.goto(both_present);
+                let (old_inner, new_inner) = if optional_is_boxed(&inner) {
+                    let old_slot = self.builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        old,
+                        OPTIONAL_SLOT_OFFSET,
+                    );
+                    let new_slot = self.builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        new,
+                        OPTIONAL_SLOT_OFFSET,
+                    );
+                    (
+                        self.slot_to_value(old_slot, &inner)?,
+                        self.slot_to_value(new_slot, &inner)?,
+                    )
+                } else {
+                    (old, new)
+                };
+                let inner_changed =
+                    self.emit_reactive_value_changed(old_inner, new_inner, &inner)?;
+                self.jump_to(merge, &[inner_changed]);
+
+                self.goto(merge);
+                Ok(self.builder.block_params(merge)[0])
+            }
+            _ => {
+                let repr = repr_of(&ty)?;
+                if matches!(repr, Repr::Ref) && vm_reference_equality_is_always_false(&ty) {
+                    return Ok(self.builder.ins().iconst(types::I8, 1));
+                }
+                Ok(match repr {
+                    Repr::Float => self.builder.ins().fcmp(FloatCC::NotEqual, old, new),
+                    Repr::Int | Repr::Bool | Repr::Ref => {
+                        self.builder.ins().icmp(IntCC::NotEqual, old, new)
+                    }
+                    Repr::Void => self.builder.ins().iconst(types::I8, 0),
+                })
+            }
+        }
+    }
+
+    /// Store `value` into `target`, applying the value-struct snapshot boundary
+    /// when needed, and notify reactive subscribers if `target.layout` is
+    /// reactive and the value changed.
+    pub(super) fn store_field_with_reactive_notify(
+        &mut self,
+        target: &FieldTarget,
+        field: &str,
+        old_for_notify: Option<Value>,
+        value: Value,
+    ) -> CodegenResult<()> {
+        let FieldTarget {
+            base,
+            offset,
+            field_ty,
+            layout,
+        } = target;
+        let base = *base;
+        let offset = *offset;
+        // Assignment lowering normally coerces the RHS before it reaches this
+        // method. Re-apply the semantic boundary here as well: a recursive
+        // field can be recorded as dynamic by the checker, but its resolved
+        // layout still requires a snapshot when stored in a value-struct field.
+        let value = match field_ty {
+            Type::Struct(name) | Type::Class(name)
+                if self
+                    .l
+                    .layouts
+                    .structs
+                    .get(name)
+                    .is_some_and(|layout| !layout.is_class) =>
+            {
+                let helper_id = self.l.ensure_copy_helper(name)?;
+                let copy_ctx = self.call_rt_value("lira_rt_copy_ctx_new", &[])?;
+                let helper = self.func_ref_by_id(helper_id);
+                let call = self.builder.ins().call(helper, &[value, copy_ctx]);
+                let copied = self.builder.inst_results(call)[0];
+                self.call_rt("lira_rt_copy_ctx_free", &[copy_ctx])?;
+                copied
+            }
+            Type::Optional(inner) => match inner.as_ref() {
+                Type::Struct(name) | Type::Class(name)
+                    if self
+                        .l
+                        .layouts
+                        .structs
+                        .get(name)
+                        .is_some_and(|layout| !layout.is_class) =>
+                {
+                    let helper_id = self.l.ensure_copy_helper(name)?;
+                    let copy_ctx = self.call_rt_value("lira_rt_copy_ctx_new", &[])?;
+                    let helper = self.func_ref_by_id(helper_id);
+                    let call = self.builder.ins().call(helper, &[value, copy_ctx]);
+                    let copied = self.builder.inst_results(call)[0];
+                    self.call_rt("lira_rt_copy_ctx_free", &[copy_ctx])?;
+                    copied
+                }
+                _ => value,
+            },
+            _ => value,
+        };
+
+        let should_notify =
+            layout.is_reactive && field != REACTIVE_ID_FIELD && self.reactive_hooks_available();
+        let old = if should_notify {
+            Some(match old_for_notify {
+                Some(old) => old,
+                None => self.load_at(base, offset, field_ty)?,
+            })
+        } else {
+            None
+        };
+
+        self.store_at(base, offset, field_ty, value)?;
+
+        if let Some(old) = old {
+            let changed = self.emit_reactive_value_changed(old, value, field_ty)?;
+            let notify_block = self.builder.create_block();
+            let done_block = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(changed, notify_block, &[], done_block, &[]);
+            self.terminated = true;
+
+            self.goto(notify_block);
+            self.emit_reactive_hook(base, layout, field, REACTIVE_NOTIFY_FN)?;
+            self.jump_to(done_block, &[]);
+
+            self.goto(done_block);
+        }
+        Ok(())
     }
 
     pub(super) fn lower_enum_construction(
@@ -495,51 +741,8 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
                     self.call_rt("lira_rt_any_set", &[object, key, value])?;
                     return Ok(());
                 }
-                let (base, offset, field_ty) = self.field_address(object, field, span)?;
-                // Assignment lowering normally coerces the RHS before it
-                // reaches this method. Re-apply the semantic boundary here as
-                // well: a recursive field can be recorded as dynamic by the
-                // checker, but its resolved layout still requires a snapshot
-                // when stored in a value-struct field.
-                let value = match &field_ty {
-                    Type::Struct(name) | Type::Class(name)
-                        if self
-                            .l
-                            .layouts
-                            .structs
-                            .get(name)
-                            .is_some_and(|layout| !layout.is_class) =>
-                    {
-                        let helper_id = self.l.ensure_copy_helper(name)?;
-                        let copy_ctx = self.call_rt_value("lira_rt_copy_ctx_new", &[])?;
-                        let helper = self.func_ref_by_id(helper_id);
-                        let call = self.builder.ins().call(helper, &[value, copy_ctx]);
-                        let copied = self.builder.inst_results(call)[0];
-                        self.call_rt("lira_rt_copy_ctx_free", &[copy_ctx])?;
-                        copied
-                    }
-                    Type::Optional(inner) => match inner.as_ref() {
-                        Type::Struct(name) | Type::Class(name)
-                            if self
-                                .l
-                                .layouts
-                                .structs
-                                .get(name)
-                                .is_some_and(|layout| !layout.is_class) =>
-                        {
-                            let helper_id = self.l.ensure_copy_helper(name)?;
-                            let copy_ctx = self.call_rt_value("lira_rt_copy_ctx_new", &[])?;
-                            let helper = self.func_ref_by_id(helper_id);
-                            let call = self.builder.ins().call(helper, &[value, copy_ctx]);
-                            let copied = self.builder.inst_results(call)[0];
-                            self.call_rt("lira_rt_copy_ctx_free", &[copy_ctx])?;
-                            copied
-                        }
-                        _ => value,
-                    },
-                    _ => value,
-                };
-                self.store_at(base, offset, &field_ty, value)
+                let target = self.field_address_with_layout(object, field, span)?;
+                self.store_field_with_reactive_notify(&target, field, None, value)
             }
             ExpressionKind::Index { object, index } => {
                 let object_ty = self.ty_of(object)?;

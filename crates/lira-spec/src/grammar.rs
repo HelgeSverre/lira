@@ -294,6 +294,26 @@ impl GrammarValidator {
                     should_accept: true,
                     description: "class with inheritance".to_string(),
                 },
+                TestCase {
+                    input: "@reactive class CounterState { pub var count: int }".to_string(),
+                    should_accept: true,
+                    description: "reactive class".to_string(),
+                },
+                TestCase {
+                    input: "@state pub class AppState { pub var title: string }".to_string(),
+                    should_accept: true,
+                    description: "state-annotated public class".to_string(),
+                },
+                TestCase {
+                    input: r#"@reactive("x") class Bad { count: int }"#.to_string(),
+                    should_accept: false,
+                    description: "reactive attribute with argument rejected".to_string(),
+                },
+                TestCase {
+                    input: "@reactive struct Bad { count: int }".to_string(),
+                    should_accept: false,
+                    description: "reactive attribute on struct rejected".to_string(),
+                },
             ],
         );
 

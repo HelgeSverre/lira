@@ -3,7 +3,7 @@
 //! Captures all type checker facts in side tables for later use by codegen.
 //! The checker already computes these facts — we just store them here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::checker::Type;
 use crate::ids::{NodeId, SymbolId};
@@ -67,6 +67,10 @@ pub struct SemanticTables {
     /// bounded witnesses and dynamic membership checks without reconstructing
     /// checker rules from source spellings.
     pub interface_implementations: HashMap<String, Vec<Type>>,
+
+    /// Class names marked `@reactive` / `@state`, including subclasses that
+    /// inherit reactivity from a reactive ancestor.
+    pub reactive_classes: BTreeSet<String>,
 }
 
 impl SemanticTables {
@@ -85,6 +89,7 @@ impl SemanticTables {
             generic_type_instances: HashMap::new(),
             type_members: HashMap::new(),
             interface_implementations: HashMap::new(),
+            reactive_classes: BTreeSet::new(),
         }
     }
 }

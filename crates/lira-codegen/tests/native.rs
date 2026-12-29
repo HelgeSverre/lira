@@ -4645,3 +4645,211 @@ set_text(1, "hello")
         "expected clear VM-only diagnostic, got: {err}"
     );
 }
+
+#[test]
+fn reactive_state_example_matches_vm_parity() {
+    let example =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/reactive_state.li");
+    let source = std::fs::read_to_string(&example).expect("read reactive_state.li");
+    let native = run_native_file(&example).expect("native execution of reactive_state.li");
+    let bytecode = lirac::compile_with_imports(example.to_str().unwrap(), &source)
+        .expect("bytecode compile reactive_state.li");
+    let (status, vm_lines) = liravm::run_with_capture(&bytecode).expect("VM run");
+    assert_eq!(status, 0);
+    let expected = vm_lines.join("\n");
+    assert_eq!(native.trim_end(), expected.trim_end());
+    assert_eq!(
+        vm_lines,
+        vec![
+            "lazy_before:0,0,true",
+            "diamond_init:27,runs=1,evals=1,1",
+            "diamond_after:38,runs=2,evals=2,2",
+            "noop_runs:2",
+            "dynamic:R3,runs=3",
+            "batch_untrack:30,runs=2",
+            "reactive_class:count=7,runs=4,ver_delta=4",
+            "dirty_count:4,label,count,count,ready",
+        ]
+    );
+}
+
+#[test]
+fn reactive_class_single_eval_inheritance_and_selective_import_parity() {
+    let source = r#"
+import std.reactive.{effect, batch, reactive_version, on_reactive_dirty, off_reactive_dirty}
+
+@reactive
+class BaseState {
+    pub var count: int
+    pub var ignored: string
+
+    pub fn inc(self) {
+        self.count += 1
+    }
+}
+
+class ChildState extends BaseState {
+    pub var factor: int
+
+    pub fn scale(self) {
+        self.count *= self.factor
+    }
+}
+
+@state
+pub class FlagState {
+    pub var enabled: bool
+}
+
+var state = ChildState { count: 1, ignored: "a", factor: 3 }
+let flag = FlagState { enabled: false }
+var eval_count = 0
+
+fn get_state() -> ChildState {
+    eval_count += 1
+    return state
+}
+
+var dirty_fields: [string] = []
+let lid = on_reactive_dirty(|_id: int, field: string| {
+    dirty_fields.push(field)
+})
+
+var runs = 0
+var observed = 0
+let eff = effect(|| {
+    runs += 1
+    observed = get_state().count
+})
+
+let v0 = reactive_version()
+state.ignored = "b"
+get_state().count = 1 // same value: no rerun, single eval
+get_state().count += 2
+state.inc()
+state.scale()
+batch(|| {
+    state.count += 1
+    state.count += 1
+})
+flag.enabled = true
+let v1 = reactive_version()
+
+off_reactive_dirty(lid)
+eff.dispose()
+state.count += 100
+
+println("observed:" + observed + ",runs=" + runs + ",evals=" + eval_count)
+println("ver_delta:" + (v1 - v0) + ",dirty=" + dirty_fields.len())
+"#;
+
+    // Run from repo root so `std.reactive` resolves cleanly in both native & VM.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp_reactive_native");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let source_path = dir.join("reactive_native_parity.li");
+    std::fs::write(&source_path, source).expect("write source");
+
+    let native = run_native_file(&source_path).expect("native execution");
+    let bytecode = lirac::compile_with_imports(source_path.to_str().unwrap(), source)
+        .expect("bytecode compile");
+    let (status, vm_lines) = liravm::run_with_capture(&bytecode).expect("VM run");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(status, 0);
+    assert_eq!(native.trim_end(), vm_lines.join("\n").trim_end());
+    assert_eq!(
+        vm_lines,
+        vec!["observed:14,runs=5,evals=7", "ver_delta:7,dirty=7"]
+    );
+}
+
+#[test]
+fn reactive_standalone_class_without_std_reactive_runs_natively() {
+    assert_lines(
+        r#"
+@reactive
+class LocalCounter {
+    pub var count: int
+
+    pub fn inc(self) {
+        self.count += 1
+    }
+}
+
+let c = LocalCounter { count: 40 }
+c.inc()
+c.count += 1
+println(c.count)
+"#,
+        &["42"],
+    );
+}
+
+#[test]
+fn reactive_subscribe_update_optional_access_and_cycle_guard_parity() {
+    let source = r#"
+import std.reactive.{signal, computed, effect}
+
+@reactive
+class OptBox {
+    pub var value: int
+}
+
+let n = signal(10)
+var sub_log: [int] = []
+let sub = n.subscribe(|v: int| {
+    sub_log.push(v)
+})
+n.update(|v: int| v * 3)
+sub.dispose()
+n.set(99)
+
+let comp = computed(|| n.get() + 1)
+let first = comp.get()
+comp.dispose()
+n.set(200)
+let after_dispose = comp.get()
+
+let b = OptBox { value: 5 }
+let maybe: OptBox? = b
+var opt_runs = 0
+let opt_eff = effect(|| {
+    let _ = maybe?.value
+    opt_runs += 1
+})
+b.value = 6
+opt_eff.dispose()
+
+// Cycle guard halts cleanly on both VM and native
+let cyc = signal(0)
+var cyc_runs = 0
+let cyc_eff = effect(|| {
+    cyc_runs += 1
+    cyc.set(cyc.get() + 1)
+})
+cyc_eff.dispose()
+
+println("sub:" + sub_log.len() + "," + sub_log[0] + "," + sub_log[1])
+println("comp:" + first + "," + after_dispose)
+println("opt:" + opt_runs)
+println("cyc_bounded:" + (cyc_runs > 1 && cyc_runs <= 105))
+"#;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp_reactive_native_2");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let source_path = dir.join("reactive_extras.li");
+    std::fs::write(&source_path, source).expect("write source");
+
+    let native = run_native_file(&source_path).expect("native execution");
+    let bytecode = lirac::compile_with_imports(source_path.to_str().unwrap(), source)
+        .expect("bytecode compile");
+    let (status, vm_lines) = liravm::run_with_capture(&bytecode).expect("VM run");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(status, 0);
+    assert_eq!(native.trim_end(), vm_lines.join("\n").trim_end());
+    assert_eq!(
+        vm_lines,
+        vec!["sub:2,10,30", "comp:100,100", "opt:2", "cyc_bounded:true",]
+    );
+}

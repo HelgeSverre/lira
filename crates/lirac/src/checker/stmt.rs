@@ -266,7 +266,17 @@ impl TypeChecker {
                 })
                 .unwrap_or_default();
             let mut declared = HashSet::new();
+            let is_reactive = self.sema.reactive_classes.contains(name);
             for field in fields {
+                if is_reactive && field.name == "__reactive_id" {
+                    self.env.error(
+                        &field.span,
+                        format!(
+                            "Field '__reactive_id' in reactive class '{}' is reserved by the compiler",
+                            name
+                        ),
+                    );
+                }
                 if !declared.insert(field.name.clone()) {
                     self.env.error(
                         &field.span,
@@ -496,6 +506,49 @@ impl TypeChecker {
             .collect()
     }
 
+    /// Record `@reactive` / `@state` classes in `SemanticTables::reactive_classes`
+    /// and propagate reactivity down the inheritance chain so subclasses of a
+    /// reactive class automatically inherit fine-grained field tracking.
+    pub(super) fn collect_reactive_classes(&mut self, program: &Program) {
+        let mut direct_reactive = HashSet::new();
+        let mut class_parents: HashMap<String, Option<String>> = HashMap::new();
+
+        for stmt in &program.statements {
+            if let StatementKind::ClassDecl {
+                name,
+                parent,
+                is_reactive,
+                ..
+            } = &stmt.kind
+            {
+                class_parents.insert(name.clone(), parent.clone());
+                if *is_reactive {
+                    direct_reactive.insert(name.clone());
+                }
+            }
+        }
+
+        self.sema.reactive_classes.clear();
+        for class_name in class_parents.keys() {
+            let mut visited = HashSet::new();
+            let mut current = Some(class_name.as_str());
+            let mut reactive = false;
+            while let Some(name) = current {
+                if !visited.insert(name) {
+                    break;
+                }
+                if direct_reactive.contains(name) {
+                    reactive = true;
+                    break;
+                }
+                current = class_parents.get(name).and_then(|parent| parent.as_deref());
+            }
+            if reactive {
+                self.sema.reactive_classes.insert(class_name.clone());
+            }
+        }
+    }
+
     pub(super) fn collect_type_def(&mut self, stmt: &Statement) {
         match &stmt.kind {
             StatementKind::ClassDecl {
@@ -504,6 +557,7 @@ impl TypeChecker {
                 interfaces,
                 fields,
                 methods,
+                ..
             } => {
                 // Set current type name for Self resolution
                 let old_type_name = self.current_type_name.clone();

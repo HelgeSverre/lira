@@ -91,6 +91,7 @@ const PARITY_EXAMPLES: &[&str] = &[
     "power_operator.li",
     "prime_checker.li",
     "range_expressions.li",
+    "reactive_state.li",
     "result_propagation.li",
     "select_basic.li",
     "static_method_params.li",

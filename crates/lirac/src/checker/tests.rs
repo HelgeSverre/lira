@@ -4303,3 +4303,96 @@ fn wrapper() {
         "duplicate parameter name on extern fn must fail"
     );
 }
+
+#[test]
+fn reactive_classes_propagate_to_subclasses_and_reject_reserved_field() {
+    let checked = check_source_checked(
+        r#"
+@reactive
+class Base {
+    pub var count: int
+}
+
+class Child extends Base {
+    pub var step: int
+}
+
+class GrandChild extends Child {
+    pub var label: string
+}
+
+@state
+pub class StateOnly {
+    pub var ready: bool
+}
+
+class PlainParent {
+    pub var x: int
+}
+
+@reactive
+class ReactiveChild extends PlainParent {
+    pub var y: int
+}
+
+class Plain {
+    pub var z: int
+}
+"#,
+    )
+    .expect("valid reactive class hierarchy should check");
+
+    let reactive = &checked.sema.reactive_classes;
+    assert!(reactive.contains("Base"));
+    assert!(reactive.contains("Child"));
+    assert!(reactive.contains("GrandChild"));
+    assert!(reactive.contains("StateOnly"));
+    assert!(reactive.contains("ReactiveChild"));
+    assert!(!reactive.contains("PlainParent"));
+    assert!(!reactive.contains("Plain"));
+
+    // Type safety is unchanged: mismatched field assignment still fails
+    assert!(
+        check_source(
+            r#"
+@reactive
+class Counter {
+    pub var count: int
+}
+let c = Counter { count: 0 }
+c.count = "not_an_int"
+"#
+        )
+        .is_err(),
+        "type mismatch on @reactive class field must be rejected"
+    );
+
+    // Reserved __reactive_id field on reactive class or its subclass is rejected
+    assert!(
+        check_source(
+            r#"
+@reactive
+class Bad {
+    pub var __reactive_id: int
+}
+"#
+        )
+        .is_err(),
+        "__reactive_id field on @reactive class must be rejected"
+    );
+    assert!(
+        check_source(
+            r#"
+@reactive
+class Base {
+    pub var count: int
+}
+class BadChild extends Base {
+    pub var __reactive_id: int
+}
+"#
+        )
+        .is_err(),
+        "__reactive_id field on subclass of @reactive class must be rejected"
+    );
+}

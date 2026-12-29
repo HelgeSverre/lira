@@ -373,4 +373,106 @@ impl CodeGenerator {
         }
         resolved
     }
+
+    /// Resolve every method attached to instances of `type_name` to its
+    /// mangled bytecode function name, applying ancestors root-first so
+    /// subclass overrides win. Available from Pass 1 onward.
+    pub(super) fn resolve_type_method_names(&self, type_name: &str) -> HashMap<String, String> {
+        let owner = self.canonical_impl_owner(type_name);
+        let mut chain = Vec::new();
+        let mut current = Some(owner);
+        let mut guard = 0;
+        while let Some(name) = current {
+            if chain.contains(&name) {
+                break;
+            }
+            current = self.class_parents.get(&name).cloned().flatten();
+            chain.push(name);
+            guard += 1;
+            if guard > 1000 {
+                break;
+            }
+        }
+
+        let mut resolved = HashMap::new();
+        for name in chain.iter().rev() {
+            if let Some(methods) = self.type_method_fns.get(name) {
+                for (method_name, mangled) in methods {
+                    resolved.insert(method_name.clone(), mangled.clone());
+                }
+            }
+        }
+        resolved
+    }
+
+    /// Find the nearest ancestor class of `current_class` that defines `method`.
+    pub(super) fn resolve_parent_method_owner(
+        &self,
+        current_class: &str,
+        method: &str,
+    ) -> Option<String> {
+        let mut current = self.class_parents.get(current_class).cloned().flatten();
+        let mut guard = 0;
+        while let Some(parent_class) = current {
+            if self
+                .type_method_fns
+                .get(&parent_class)
+                .is_some_and(|methods| methods.contains_key(method))
+            {
+                return Some(parent_class);
+            }
+            current = self.class_parents.get(&parent_class).cloned().flatten();
+            guard += 1;
+            if guard > 1000 {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Resolve a `receiver.method(...)` call to its mangled bytecode function
+    /// name when dispatched statically (static method, `super.method()`,
+    /// struct method, or `impl` method). Classes return `None` for virtual
+    /// instance calls because those load a pre-bound closure from the instance.
+    pub(super) fn resolve_static_or_impl_method_fn(
+        &self,
+        receiver: &Expression,
+        method: &str,
+        current_class: Option<&str>,
+    ) -> Option<String> {
+        if let ExpressionKind::Identifier(name) = &receiver.kind {
+            if name == "super" {
+                let class_name = current_class?;
+                let parent = self.resolve_parent_method_owner(class_name, method)?;
+                return Some(format!("{}_{}", parent, method));
+            }
+            let owner = self.canonical_impl_owner(name);
+            if let Some(mangled) = self
+                .type_method_fns
+                .get(&owner)
+                .and_then(|methods| methods.get(method))
+            {
+                return Some(mangled.clone());
+            }
+        }
+
+        let receiver_type = self.expr_type_name(receiver)?;
+        let owner = self.canonical_impl_owner(&receiver_type);
+        if !self.class_parents.contains_key(&owner) {
+            if let Some(mangled) = self
+                .type_method_fns
+                .get(&owner)
+                .and_then(|methods| methods.get(method))
+            {
+                return Some(mangled.clone());
+            }
+        }
+        if let Some(mangled) = self
+            .impl_methods_for(&receiver_type)
+            .and_then(|methods| methods.get(method))
+        {
+            return Some(mangled.clone());
+        }
+        None
+    }
 }

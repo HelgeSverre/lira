@@ -103,6 +103,8 @@ pub enum StatementKind {
         interfaces: Vec<String>,
         fields: Vec<Field>,
         methods: Vec<Statement>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        is_reactive: bool,
     },
     /// Struct declaration
     StructDecl {
