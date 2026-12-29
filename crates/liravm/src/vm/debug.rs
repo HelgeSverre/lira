@@ -12,6 +12,8 @@ use crate::value::FiberId;
 use crate::vm_snapshot::{
     ChannelStateSnapshot, FiberFrameSnapshot, FiberStateSnapshot, SchedulerSnapshot,
 };
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 impl VM {
     /// Set breakpoint line numbers (1-based)

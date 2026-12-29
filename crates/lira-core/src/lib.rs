@@ -3,6 +3,10 @@
 //! Shared types between the compiler (lirac) and virtual machine (liravm).
 //! This includes bytecode format definitions, opcodes, and other shared structures.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
 pub mod bytecode;
 pub mod opcode;
 

@@ -7,6 +7,8 @@
 use crate::debug::RichValue;
 use crate::fiber::FiberState;
 use crate::value::{ChannelId, FiberId};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Detailed, value-carrying snapshot of the fiber scheduler.
 ///

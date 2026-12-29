@@ -7,10 +7,13 @@
 
 use crate::value::Value;
 use crate::vm::VM;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::fmt;
-use std::rc::Rc;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::fmt;
 
 /// Stateful (`FnMut`) host callback invoked by `Opcode::CallHost`.
 pub type HostCallback = Rc<RefCell<dyn FnMut(&mut VM, &[Value]) -> Result<Value, String>>>;
@@ -138,8 +141,10 @@ impl fmt::Debug for HostRegistry {
 mod tests {
     use super::*;
     use crate::bytecode::Program;
+    use alloc::string::ToString;
+    use alloc::vec;
+    use core::cell::Cell;
     use lira_core::bytecode::DebugInfo;
-    use std::cell::Cell;
 
     fn empty_vm() -> VM {
         VM::new(Program {

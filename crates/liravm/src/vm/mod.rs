@@ -12,17 +12,29 @@ mod syscall;
 mod tests;
 
 use crate::bytecode::Program;
+use crate::collections::{HashMap, HashSet};
 use crate::debug::{ExecutionState, PauseFlag, StepContext, StepOutcome};
-use crate::fiber::{FiberEvent, Scheduler};
+use crate::fiber::{FiberEvent, FiberEventQueue, Scheduler};
+use crate::heap::Gc;
+#[cfg(feature = "std")]
+use crate::heap::GcCell;
 use crate::host::HostRegistry;
+use crate::platform::Platform;
 use crate::runtime::{Runtime, SandboxPolicy};
-use crate::value::{ClosureData, FiberId, TupleData, Value};
-use gc::{Gc, GcCell};
+#[cfg(feature = "std")]
+use crate::value::TupleData;
+use crate::value::{ClosureData, FiberId, Value};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+#[cfg(feature = "std")]
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::fmt::{self, Write as _};
 use lira_core::opcode::Opcode;
-use std::collections::{HashMap, HashSet};
-use std::fmt::{self, Write as _};
-use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver};
 
 /// Maximum backing storage allocated by one array or tuple construction.
 ///
@@ -31,7 +43,7 @@ use std::sync::mpsc::{channel, Receiver};
 /// address space. Mutable array growth observes the same per-collection cap.
 const MAX_COLLECTION_ALLOCATION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COLLECTION_ELEMENTS: usize =
-    MAX_COLLECTION_ALLOCATION_BYTES / std::mem::size_of::<Value>();
+    MAX_COLLECTION_ALLOCATION_BYTES / core::mem::size_of::<Value>();
 
 /// Captured output is retained in both raw-stream and logical-line form for
 /// compatibility with the public test/debug APIs. Bound both representations
@@ -245,8 +257,8 @@ pub struct VM {
     step_context: StepContext,
     /// Pause request flag (thread-safe)
     pause_flag: PauseFlag,
-    /// Receiver for fiber/channel events
-    fiber_event_rx: Option<Receiver<FiberEvent>>,
+    /// Shared queue for fiber/channel monitoring events
+    fiber_events: Option<FiberEventQueue>,
     /// Fiber id of the main program (when running in fiber mode)
     main_fiber_id: FiberId,
     /// Whether the fiber runtime has been bootstrapped (main registered as a
@@ -256,6 +268,7 @@ pub struct VM {
     /// Thread pool for offloading blocking syscalls (HTTP) so they run in
     /// parallel instead of stalling the single VM thread. Created lazily on the
     /// first offloaded call; programs without blocking I/O spawn no threads.
+    #[cfg(feature = "std")]
     io_pool: Option<crate::io_pool::IoPool>,
     /// Exit code captured when the main fiber finishes
     main_exit_code: i32,
@@ -300,12 +313,23 @@ impl VM {
         self.allocations = self.allocations.wrapping_add(1);
     }
 
-    /// Create a new VM with the given program
+    /// Create a new VM with the given program using the default platform
+    /// ([`crate::StdPlatform`] under `feature = "std"`, [`crate::NoopPlatform`]
+    /// under `not(feature = "std")`).
     pub fn new(program: Program) -> Self {
+        Self::with_runtime(program, Runtime::new())
+    }
+
+    /// Create a new VM backed by an embedder-supplied [`Platform`].
+    pub fn with_platform(program: Program, platform: Box<dyn Platform>) -> Self {
+        Self::with_runtime(program, Runtime::with_platform(platform))
+    }
+
+    fn with_runtime(program: Program, runtime: Runtime) -> Self {
         let scheduler = Scheduler::new();
 
-        let select_rng = std::env::var("LIRA_SELECT_SEED")
-            .ok()
+        let select_rng = runtime
+            .env_get("LIRA_SELECT_SEED")
             .and_then(|seed| seed.parse::<u64>().ok())
             .filter(|seed| *seed != 0)
             .unwrap_or(Self::DEFAULT_SELECT_SEED);
@@ -320,8 +344,9 @@ impl VM {
             scheduler,
             fiber_mode: false,
             fiber_runtime_started: false,
+            #[cfg(feature = "std")]
             io_pool: None,
-            runtime: Runtime::new(),
+            runtime,
             host_registry: HostRegistry::new(),
             output: Vec::new(),
             output_raw: String::new(),
@@ -334,7 +359,7 @@ impl VM {
             execution_state: ExecutionState::Ready,
             step_context: StepContext::new(),
             pause_flag: PauseFlag::new(),
-            fiber_event_rx: None,
+            fiber_events: None,
             main_fiber_id: 0,
             main_exit_code: 0,
             select_rng,
@@ -349,10 +374,10 @@ impl VM {
     /// Normal runs leave events disabled so unbounded events are not buffered
     /// when nothing is draining them.
     pub fn enable_fiber_events(&mut self) {
-        if self.fiber_event_rx.is_none() {
-            let (tx, rx) = channel();
-            self.scheduler.set_event_sender(tx);
-            self.fiber_event_rx = Some(rx);
+        if self.fiber_events.is_none() {
+            let queue = Rc::new(RefCell::new(VecDeque::new()));
+            self.scheduler.set_event_queue(Rc::clone(&queue));
+            self.fiber_events = Some(queue);
         }
     }
 
@@ -580,13 +605,10 @@ impl VM {
 
     /// Drain all pending fiber/channel events
     pub fn drain_fiber_events(&self) -> Vec<FiberEvent> {
-        let mut events = Vec::new();
-        if let Some(ref rx) = self.fiber_event_rx {
-            while let Ok(event) = rx.try_recv() {
-                events.push(event);
-            }
+        match self.fiber_events {
+            Some(ref queue) => queue.borrow_mut().drain(..).collect(),
+            None => Vec::new(),
         }
-        events
     }
 
     /// Bootstrap the fiber runtime exactly once: register the main program as a
@@ -611,7 +633,7 @@ impl VM {
     pub(super) fn maybe_collect_gc(&mut self) {
         if self.allocations >= Self::AUTO_COLLECT_INTERVAL {
             self.allocations = 0;
-            gc::force_collect();
+            crate::heap::force_collect();
         }
     }
 
@@ -620,6 +642,7 @@ impl VM {
     #[inline]
     pub(super) fn maybe_preempt_fiber(&mut self) {
         if self.fiber_mode && self.scheduler.current.is_some() && self.scheduler.tick() {
+            #[cfg(feature = "std")]
             if self.io_pending() > 0 {
                 self.harvest_io();
             }
@@ -648,6 +671,7 @@ impl VM {
 
         if self.fiber_mode && self.scheduler.current.is_none() {
             // Wake fibers whose offloaded I/O completed, then pick one.
+            #[cfg(feature = "std")]
             self.harvest_io();
             if self.scheduler.schedule().is_some() {
                 self.load_fiber_state();
@@ -655,6 +679,7 @@ impl VM {
             }
             // Nothing ready. If blocking I/O is in flight, wait for it (fibers
             // parked on I/O are not deadlocked), then schedule the woken fiber.
+            #[cfg(feature = "std")]
             if self.io_pending() > 0 {
                 match self.io_pool.as_mut().and_then(|p| p.wait_one()) {
                     Some(comp) => self.deliver_io(comp),
@@ -704,6 +729,7 @@ impl VM {
 
         if self.debug {
             let stack_repr: Vec<String> = self.stack.iter().map(Value::debug_summary).collect();
+            #[cfg(feature = "std")]
             eprintln!(
                 "[VM] ip={:04} {:?} stack=[{}] locals={}",
                 self.ip - 1,
@@ -711,6 +737,17 @@ impl VM {
                 stack_repr.join(", "),
                 self.locals.len()
             );
+            #[cfg(not(feature = "std"))]
+            {
+                let trace = format!(
+                    "[VM] ip={:04} {:?} stack=[{}] locals={}",
+                    self.ip - 1,
+                    opcode,
+                    stack_repr.join(", "),
+                    self.locals.len()
+                );
+                self.runtime.println_str(&trace);
+            }
         }
 
         Ok(opcode)
@@ -773,6 +810,7 @@ impl VM {
     /// carries the current fiber's id so the result routes back to it. `ip` is
     /// past the syscall, so the fiber resumes just after it with the result on
     /// its stack (pushed by [`Self::deliver_io`] when the pool completes).
+    #[cfg(feature = "std")]
     fn offload_io(&mut self, job: crate::io_pool::IoJob) {
         self.save_fiber_state();
         let submit_result = self
@@ -794,15 +832,18 @@ impl VM {
     }
 
     /// Jobs submitted to the I/O pool but not yet harvested.
+    #[cfg(feature = "std")]
     fn io_pending(&self) -> usize {
         self.io_pool.as_ref().map_or(0, |p| p.pending())
     }
 
     /// The fiber to park if a blocking syscall should be offloaded — `Some`
-    /// only in fiber mode with a running fiber. `None` runs the syscall inline
-    /// (sequential programs, where there is no scheduler to hand control to).
+    /// only in fiber mode with a running fiber AND when backed by the default
+    /// host `StdPlatform`. Custom `Platform` embedders and sequential programs
+    /// execute syscalls inline through `self.runtime`.
+    #[cfg(feature = "std")]
     fn io_offload_target(&self) -> Option<FiberId> {
-        if self.fiber_mode {
+        if self.fiber_mode && self.runtime.supports_io_offload() {
             self.scheduler.current
         } else {
             None
@@ -813,6 +854,7 @@ impl VM {
     /// so a pool thread is unaffected by a concurrent `chdir` (cwd is
     /// process-global). Unlike `canonicalize`, this does not require the path to
     /// exist (needed for `mkdir`/`copy` destinations). Absolute paths pass through.
+    #[cfg(feature = "std")]
     fn absolutize(&self, path: &str) -> String {
         let p = std::path::Path::new(path);
         if p.is_absolute() {
@@ -825,6 +867,7 @@ impl VM {
     }
 
     /// Wake every fiber whose offloaded I/O has already completed.
+    #[cfg(feature = "std")]
     fn harvest_io(&mut self) {
         let completed = match self.io_pool.as_mut() {
             Some(pool) => pool.drain_completed(),
@@ -838,11 +881,13 @@ impl VM {
     /// Convert an offloaded syscall's completion into the `Value` it should
     /// yield, then wake the fiber. Runs on the VM thread, so it is the only
     /// place `Rc`/`Gc` values are built and handle registries are touched.
+    #[cfg(feature = "std")]
     fn deliver_io(&mut self, comp: crate::io_pool::IoCompletion) {
         let value = self.io_outcome_to_value(comp.outcome);
         self.scheduler.wake_io(comp.fiber, value);
     }
 
+    #[cfg(feature = "std")]
     fn io_outcome_to_value(&mut self, outcome: Result<crate::io_pool::IoValue, String>) -> Value {
         match outcome {
             Ok(v) => self.io_value_to_value(v),
@@ -856,6 +901,7 @@ impl VM {
     /// variants re-insert their checked-out `File`/`TcpStream` first (so a
     /// following syscall on the same handle checks out cleanly), then convert
     /// their inner result.
+    #[cfg(feature = "std")]
     fn io_value_to_value(&mut self, v: crate::io_pool::IoValue) -> Value {
         use crate::io_pool::IoValue;
         match v {
@@ -987,13 +1033,13 @@ impl VM {
         if let Some(current_id) = self.scheduler.current {
             if let Some(fiber) = self.scheduler.fibers.get_mut(&current_id) {
                 fiber.ip = self.ip;
-                fiber.stack = std::mem::take(&mut self.stack);
-                fiber.locals = std::mem::take(&mut self.locals);
+                fiber.stack = core::mem::take(&mut self.stack);
+                fiber.locals = core::mem::take(&mut self.locals);
             }
             // The native call stack lives outside the scheduler's Fiber, so
             // stash it here so the next fiber starts with its own frames.
             self.fiber_call_stacks
-                .insert(current_id, std::mem::take(&mut self.call_stack));
+                .insert(current_id, core::mem::take(&mut self.call_stack));
         }
     }
 
@@ -1002,8 +1048,8 @@ impl VM {
         if let Some(current_id) = self.scheduler.current {
             if let Some(fiber) = self.scheduler.fibers.get_mut(&current_id) {
                 self.ip = fiber.ip;
-                self.stack = std::mem::take(&mut fiber.stack);
-                self.locals = std::mem::take(&mut fiber.locals);
+                self.stack = core::mem::take(&mut fiber.stack);
+                self.locals = core::mem::take(&mut fiber.locals);
             }
             self.call_stack = self
                 .fiber_call_stacks

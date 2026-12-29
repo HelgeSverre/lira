@@ -3,13 +3,21 @@
 //! Implements cooperative multitasking for Lira's concurrency model.
 //! See docs/lira/04-concurrency.md for the full specification.
 
+use crate::collections::HashMap;
 use crate::value::{ChannelId, FiberId, Value};
-use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::Sender;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+/// Shared single-threaded queue for fiber/channel monitoring events.
+pub type FiberEventQueue = Rc<RefCell<VecDeque<FiberEvent>>>;
 
 const MAX_CHANNEL_ALLOCATION_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_CHANNEL_CAPACITY: usize =
-    MAX_CHANNEL_ALLOCATION_BYTES / std::mem::size_of::<Value>();
+    MAX_CHANNEL_ALLOCATION_BYTES / core::mem::size_of::<Value>();
 
 /// Events emitted by the scheduler for fiber/channel monitoring
 #[derive(Debug, Clone)]
@@ -239,8 +247,8 @@ pub struct Scheduler {
     time_slice: usize,
     /// Default time slice
     default_time_slice: usize,
-    /// Optional event sender for monitoring
-    event_sender: Option<Sender<FiberEvent>>,
+    /// Optional event queue for monitoring
+    event_queue: Option<FiberEventQueue>,
     /// First unhandled fiber failure, in deterministic scheduler order.
     ///
     /// Failures are retained until the VM observes them so a child that is
@@ -265,27 +273,27 @@ impl Scheduler {
             next_channel_id: 1,
             time_slice: 1000,
             default_time_slice: 1000,
-            event_sender: None,
+            event_queue: None,
             first_failure: None,
         }
     }
 
-    /// Set the event sender for fiber/channel monitoring
-    pub fn set_event_sender(&mut self, sender: Sender<FiberEvent>) {
-        self.event_sender = Some(sender);
+    /// Set the event queue for fiber/channel monitoring
+    pub fn set_event_queue(&mut self, queue: FiberEventQueue) {
+        self.event_queue = Some(queue);
     }
 
-    /// Emit an event if the event sender is set
+    /// Emit an event if the event queue is attached
     fn emit_event(&self, event: FiberEvent) {
-        if let Some(ref sender) = self.event_sender {
-            let _ = sender.send(event);
+        if let Some(ref queue) = self.event_queue {
+            queue.borrow_mut().push_back(event);
         }
     }
 
     /// Format a value for a `FiberEvent` only when an observer is attached,
     /// using cycle-safe shallow formatting.
     fn format_event_value(&self, value: &Value) -> Option<String> {
-        self.event_sender.as_ref().map(|_| value.debug_summary())
+        self.event_queue.as_ref().map(|_| value.debug_summary())
     }
 
     /// Deterministically wake `BlockedSelect` fibers in ascending `FiberId`
@@ -1443,7 +1451,7 @@ impl Scheduler {
     /// fiber from all channels it registered on so only its chosen arm commits.
     pub fn deregister_select_waiter(&mut self, fiber_id: FiberId) {
         let Some(channels) = self.fibers.get_mut(&fiber_id).map(|fiber| {
-            let channels = std::mem::take(&mut fiber.select_channels);
+            let channels = core::mem::take(&mut fiber.select_channels);
             fiber.select_parked = false;
             fiber.select_offers.clear();
             channels
@@ -1508,6 +1516,7 @@ pub struct ChannelRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn test_spawn_fiber() {
@@ -1730,8 +1739,7 @@ mod tests {
 
     #[test]
     fn cyclic_value_channel_send_receive_does_not_stack_overflow() {
-        use gc::{Gc, GcCell};
-        use std::sync::mpsc::channel;
+        use crate::heap::{Gc, GcCell};
 
         let arr = Gc::new(GcCell::new(Vec::<Value>::new()));
         arr.borrow_mut().push(Value::Array(arr.clone()));
@@ -1739,8 +1747,8 @@ mod tests {
 
         // With an event observer attached, formatting must use cycle-safe summary.
         let mut sched = Scheduler::new();
-        let (tx, rx) = channel();
-        sched.set_event_sender(tx);
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        sched.set_event_queue(Rc::clone(&queue));
         let ch = sched.create_channel(1).expect("create channel");
         sched.spawn(0);
         sched.schedule();
@@ -1752,7 +1760,7 @@ mod tests {
             .expect("buffered value");
         assert!(received.1);
 
-        let events: Vec<FiberEvent> = rx.try_iter().collect();
+        let events: Vec<FiberEvent> = queue.borrow_mut().drain(..).collect();
         let send_msg = events.iter().find_map(|e| match e {
             FiberEvent::ChannelMessage {
                 operation, value, ..

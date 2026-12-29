@@ -2,11 +2,15 @@
 //!
 //! Types for debugging execution: stepping, state inspection, and pause/resume.
 
+use crate::collections::{HashMap, HashSet};
+use crate::heap::Gc;
 use crate::value::Value;
-use gc::Gc;
-use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use alloc::collections::BinaryHeap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Execution state of the VM during debugging
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -516,8 +520,9 @@ impl RichValueBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::heap::GcCell;
     use crate::value::{ClosureData, TupleData};
-    use gc::GcCell;
+    use alloc::vec;
 
     #[test]
     fn test_step_context_line() {

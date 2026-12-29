@@ -4,6 +4,15 @@
 //! See docs/lira/10-bytecode-format.md for the full specification.
 
 use crate::{BYTECODE_MAGIC, BYTECODE_VERSION};
+use alloc::string::String;
+use alloc::vec::Vec;
+#[cfg(not(feature = "std"))]
+use hashbrown::HashMap;
+// `hashbrown` backs `DebugInfo::get_local_names_at` when `feature = "std"` is disabled.
+#[cfg(feature = "std")]
+use hashbrown as _;
+#[cfg(feature = "std")]
+use std::collections::HashMap;
 
 /// Bytecode file header
 #[derive(Debug, Clone)]
@@ -187,13 +196,63 @@ impl DebugInfo {
     }
 
     /// Get all local names valid at a given offset, returning a map of slot -> name
-    pub fn get_local_names_at(&self, offset: u32) -> std::collections::HashMap<u16, &str> {
-        let mut names = std::collections::HashMap::new();
+    pub fn get_local_names_at(&self, offset: u32) -> HashMap<u16, &str> {
+        let mut names = HashMap::new();
         for sym in &self.local_symbols {
             if offset >= sym.start_offset && (sym.end_offset == 0 || offset < sym.end_offset) {
                 names.insert(sym.slot, sym.name.as_str());
             }
         }
         names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn header_validates_magic_and_version() {
+        let header = BytecodeHeader::new(0, 2, 1);
+        assert!(header.validate().is_ok());
+
+        let mut bad_magic = header.clone();
+        bad_magic.magic = 0;
+        assert!(bad_magic.validate().is_err());
+
+        let mut bad_version = header;
+        bad_version.version = BYTECODE_VERSION + 1;
+        assert!(bad_version.validate().is_err());
+    }
+
+    #[test]
+    fn debug_info_tracks_lines_functions_and_scoped_locals() {
+        let mut info = DebugInfo::new();
+        info.add_line(0, 10, 1, 1);
+        info.add_line(10, 20, 2, 5);
+        info.add_function_symbol(0, "main".to_string());
+        info.add_local_symbol(0, "outer".to_string(), 0, 0);
+        info.add_local_symbol(1, "inner".to_string(), 1, 5);
+        info.local_symbols[1].end_offset = 15;
+
+        assert_eq!(info.lookup(4), Some((1, 1)));
+        assert_eq!(info.lookup(12), Some((2, 5)));
+        assert_eq!(info.lookup(20), None);
+        assert_eq!(info.function_name_at(0), Some("main"));
+        assert_eq!(info.function_name_at(4), None);
+
+        assert_eq!(info.lookup_local_name(0, 2), Some("outer"));
+        assert_eq!(info.lookup_local_name(1, 2), None);
+        assert_eq!(info.lookup_local_name(1, 10), Some("inner"));
+        assert_eq!(info.lookup_local_name(1, 15), None);
+
+        let at_10 = info.get_local_names_at(10);
+        assert_eq!(at_10.get(&0), Some(&"outer"));
+        assert_eq!(at_10.get(&1), Some(&"inner"));
+
+        let at_16 = info.get_local_names_at(16);
+        assert_eq!(at_16.get(&0), Some(&"outer"));
+        assert_eq!(at_16.get(&1), None);
     }
 }

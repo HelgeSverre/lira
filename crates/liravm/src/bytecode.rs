@@ -3,9 +3,12 @@
 //! Loads .lic bytecode files into memory for execution.
 
 use crate::value::Value;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use lira_core::bytecode::DebugInfo;
 use lira_core::{BYTECODE_MAGIC, BYTECODE_VERSION};
-use std::rc::Rc;
 
 const MAX_CONSTANT_COUNT: u32 = 65536;
 const MAX_CODE_LENGTH: u32 = 10_000_000;
