@@ -609,6 +609,37 @@ fn child_memory_bytes_once(pid: u32) -> io::Result<Option<u64>> {
     Ok(Some(total))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_pgrp_and_rss(
+    member_pid: u32,
+    stat: &str,
+) -> io::Result<(libc::pid_t, u64)> {
+    // `comm` is parenthesized and may itself contain spaces and `)`.
+    // Searching from the right leaves the stable fields after it intact.
+    let Some(comm_end) = stat.rfind(')') else {
+        return Err(io::Error::other(format!(
+            "malformed /proc/{member_pid}/stat: missing comm terminator"
+        )));
+    };
+    let fields = stat[comm_end + 1..].split_whitespace().collect::<Vec<_>>();
+    if fields.len() <= 21 {
+        return Err(io::Error::other(format!(
+            "malformed /proc/{member_pid}/stat: missing RSS field"
+        )));
+    }
+    // Linux writes `pgrp` as a signed `pid_t` (which can be `-1` or `0` for an
+    // exiting or cross-namespace task), so parse as `libc::pid_t` rather than `u32`.
+    let process_group = fields[2].parse::<libc::pid_t>().map_err(|error| {
+        io::Error::other(format!(
+            "invalid process group in /proc/{member_pid}/stat: {error}"
+        ))
+    })?;
+    let rss_pages = fields[21].parse::<u64>().map_err(|error| {
+        io::Error::other(format!("invalid RSS in /proc/{member_pid}/stat: {error}"))
+    })?;
+    Ok((process_group, rss_pages))
+}
+
 #[cfg(target_os = "linux")]
 fn child_memory_bytes_once(pid: u32) -> io::Result<Option<u64>> {
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -644,30 +675,10 @@ fn child_memory_bytes_once(pid: u32) -> io::Result<Option<u64>> {
             }
             Err(error) => return Err(error),
         };
-        // `comm` is parenthesized and may itself contain spaces and `)`.
-        // Searching from the right leaves the stable fields after it intact.
-        let Some(comm_end) = stat.rfind(')') else {
-            return Err(io::Error::other(format!(
-                "malformed /proc/{member_pid}/stat: missing comm terminator"
-            )));
-        };
-        let fields = stat[comm_end + 1..].split_whitespace().collect::<Vec<_>>();
-        if fields.len() <= 21 {
-            return Err(io::Error::other(format!(
-                "malformed /proc/{member_pid}/stat: missing RSS field"
-            )));
-        }
-        let process_group = fields[2].parse::<u32>().map_err(|error| {
-            io::Error::other(format!(
-                "invalid process group in /proc/{member_pid}/stat: {error}"
-            ))
-        })?;
-        if process_group != pid {
+        let (process_group, rss_pages) = parse_linux_proc_stat_pgrp_and_rss(member_pid, &stat)?;
+        if process_group <= 0 || process_group as u32 != pid {
             continue;
         }
-        let rss_pages = fields[21].parse::<u64>().map_err(|error| {
-            io::Error::other(format!("invalid RSS in /proc/{member_pid}/stat: {error}"))
-        })?;
         members += 1;
         total_pages = total_pages.saturating_add(rss_pages);
     }
@@ -2227,6 +2238,16 @@ fn bounded_output_rejects_invalid_utf8() {
         stderr_truncated: false,
     };
     assert!(output.assert_complete_output().is_err());
+}
+
+#[test]
+fn linux_proc_stat_accepts_negative_pgrp_for_exiting_tasks() {
+    // 22 fields after `)` so index 0 is state, 2 is pgrp (-1), 21 is rss (42).
+    let exiting = "20041 (a ) tricky comm) Z 1 -1 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 42 0\n";
+    let (pgrp, rss) =
+        parse_linux_proc_stat_pgrp_and_rss(20041, exiting).expect("signed pgrp must parse");
+    assert_eq!(pgrp, -1);
+    assert_eq!(rss, 42);
 }
 
 #[test]
