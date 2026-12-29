@@ -1,0 +1,13 @@
+[package]
+name = "lira-ui"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Declarative .liui UI format lexer, AST, and parser for the Lira programming language"
+license = "MIT"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

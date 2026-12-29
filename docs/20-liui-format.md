@@ -63,7 +63,7 @@ my_app/
 
 ```liui
 // ui/counter.liui
-import state from "../src/counter_state.li"
+import counter_state.{state}
 
 Window {
     title: "Counter"
@@ -88,13 +88,13 @@ Window {
 
             Button {
                 text: "-"
-                onClick: () => state.count -= 1
+                onClick: || state.count -= 1
             }
 
             Button {
                 text: "+"
                 primary: true
-                onClick: () => state.count += 1
+                onClick: || state.count += 1
             }
         }
     }
@@ -111,15 +111,23 @@ A Lira UI file consists of:
 
 ```liui
 // 1. Imports (optional)
-import state from "./state.li"
-import { CustomButton } from "./components/button.liui"
+import counter_state.{state}
+import components.button.{CustomButton}
 
-// 2. Component definitions (optional)
+// 2. Inline Lira script blocks (optional, for single-file apps)
+script {
+    let defaultPadding = 16
+}
+
+// 3. Constants (optional)
+const primaryColor = "#007AFF"
+
+// 4. Component definitions (optional)
 component MyButton {
     // ...
 }
 
-// 3. Root element (required)
+// 5. Root element (optional for component/theme libraries; required for views)
 Window {
     // ...
 }
@@ -127,38 +135,43 @@ Window {
 
 ### 2.2 Import Statements
 
+`.liui` uses Lira's dotted module-path import syntax (`import path.to.module.{Item}`), with optional `as Alias` renaming on imported items. Module paths resolve to `.li` or `.liui` files relative to the project source/UI roots (and `std.*` / `gui.*` resolve to standard/GUI libraries).
+
 #### Import Lira Module
 
 ```liui
 // Import entire module
-import myModule from "./module.li"
+import my_module
 
 // Import specific items
-import { counter, increment } from "./state.li"
+import counter_state.{state, increment}
 
 // Import with alias
-import counter as myCounter from "./state.li"
+import counter_state.{counter as myCounter}
+
+// Standard library module
+import std.strings.{trim}
 ```
 
 #### Import Lira UI Components
 
 ```liui
-// Import component
-import { CustomButton } from "./components/button.liui"
+// Import component from components/user_card.liui
+import components.user_card.{UserCard}
 
-// Import multiple components
-import { Button, TextField, Card } from "./ui_kit.liui"
+// Import multiple components from ui_kit.liui
+import ui_kit.{Button, TextField, Card}
 
 // Import with alias
-import { Button as PrimaryButton } from "./buttons.liui"
+import components.buttons.{Button as PrimaryButton}
 ```
 
-#### Import Built-in Components
+#### Import Built-in Widgets
 
 ```liui
-// Built-in widgets are available without import
-// But can be explicitly imported:
-import { VBox, HBox, Label } from "liui:widgets"
+// Built-in widgets are available without import,
+// or can be explicitly imported from gui.widgets:
+import gui.widgets.{VBox, HBox, Label}
 ```
 
 ### 2.3 Comments
@@ -174,6 +187,39 @@ import { VBox, HBox, Label } from "liui:widgets"
 /// Documentation comment for component
 component MyWidget {
     // ...
+}
+```
+
+### 2.4 Inline Script Blocks
+
+For self-contained single-file apps or small views, a `.liui` file may include one or more top-level `script { ... }` blocks containing ordinary Lira code (state classes, helper functions, and variables) alongside the declarative UI tree:
+
+```liui
+script {
+    @reactive
+    class CounterState {
+        pub var count: int
+
+        pub fn increment(self) {
+            self.count += 1
+        }
+    }
+
+    let state = CounterState { count: 0 }
+}
+
+Window {
+    title: "Counter"
+    width: 300
+    height: 180
+
+    VBox {
+        Label { text: ${"Count: " + state.count} }
+        Button {
+            text: "+"
+            onClick: || state.increment()
+        }
+    }
 }
 ```
 
@@ -224,8 +270,8 @@ Label {
     // Two-way binding
     value: <=> state.inputText
 
-    // Function/callback
-    onClick: () => doSomething()
+    // Function/callback (Lira pipe-lambda syntax)
+    onClick: || doSomething()
 }
 ```
 
@@ -342,21 +388,17 @@ VBox {
 }
 ```
 
-### 4.5 Property Shorthand
+### 4.5 Constant References
+
+Properties can reference file-level `const` bindings or imported values directly by identifier or dotted path:
 
 ```liui
-// When property name matches variable name
-let buttonText = "Submit"
-let buttonEnabled = true
+const buttonText = "Submit"
+const buttonEnabled = true
 
 Button {
-    // Shorthand
-    :text: buttonText
-    :enabled: buttonEnabled
-
-    // Equivalent to:
-    // text: buttonText
-    // enabled: buttonEnabled
+    text: buttonText
+    enabled: buttonEnabled
 }
 ```
 
@@ -374,11 +416,16 @@ Label {
     text: ${state.userName}
 }
 
-// Complex expressions
+// Complex expressions (Lira syntax)
 Label {
     text: ${"Hello, " + state.userName + "!"}
-    visible: ${state.items.length > 0}
-    opacity: ${state.isActive ? 1.0 : 0.5}
+    visible: ${state.items.len() > 0}
+    opacity: ${if state.isActive { 1.0 } else { 0.5 }}
+}
+
+// Template string interpolation
+Label {
+    text: ${"${state.items.len()} items remaining"}
 }
 
 // Computed values
@@ -386,6 +433,8 @@ ProgressBar {
     value: ${state.completed / state.total * 100}
 }
 ```
+
+> **Note on String Concatenation & Interpolation:** In `lirac`, the `+` operator performs string concatenation only when the **left-hand operand** has type `string` (for example, `"Count: " + state.count` is valid and evaluates to `string`). Placing a non-string on the left of `+` (such as `n + " items"` or `(index + 1) + ". " + item.name`) is a type error. Use Lira template strings (`"${n} items"`, `"${index + 1}. ${item.name}"`) or start with a string literal (`"" + n + " items"`) instead.
 
 ### 5.2 Two-Way Binding
 
@@ -400,7 +449,7 @@ TextField {
 // Equivalent to:
 TextField {
     value: ${state.inputText}
-    onInput: (v) => state.inputText = v
+    onInput: |v| state.inputText = v
 }
 
 // Works with nested properties
@@ -452,11 +501,11 @@ Label {
     text: ${formatDate(state.createdAt)}
 }
 
-// Ternary expressions
+// Conditional expressions (Lira if-else expressions)
 Button {
-    text: ${state.isEditing ? "Save" : "Edit"}
+    text: ${if state.isEditing { "Save" } else { "Edit" }}
     style: {
-        backgroundColor: ${state.isValid ? "#4CAF50" : "#F44336"}
+        backgroundColor: ${if state.isValid { "#4CAF50" } else { "#F44336" }}
     }
 }
 ```
@@ -467,19 +516,21 @@ Button {
 
 ### 6.1 Event Handlers
 
+Event handlers use Lira's pipe-lambda syntax (`|| ...` for zero arguments, `|param| ...` for parameters) or reference an existing function/method:
+
 ```liui
 Button {
     text: "Click Me"
 
     // Inline handler
-    onClick: () => state.count += 1
+    onClick: || state.count += 1
 
     // Reference function
     onClick: handleClick
 
     // Handler with event parameter
-    onClick: (event) => {
-        console.log("Clicked at", event.x, event.y)
+    onClick: |event| {
+        println("Clicked at ${event.x}, ${event.y}")
         doSomething()
     }
 }
@@ -489,28 +540,28 @@ Button {
 
 ```liui
 Button {
-    onClick: () => {}        // Click/tap
-    onDoubleClick: () => {}  // Double click
-    onLongPress: () => {}    // Long press/hold
+    onClick: || {}          // Click/tap
+    onDoubleClick: || {}    // Double click
+    onLongPress: || {}      // Long press/hold
 }
 
 TextField {
-    onInput: (value) => {}   // Input changed
-    onFocus: () => {}        // Gained focus
-    onBlur: () => {}         // Lost focus
-    onSubmit: () => {}       // Enter pressed
+    onInput: |value| {}     // Input changed
+    onFocus: || {}          // Gained focus
+    onBlur: || {}           // Lost focus
+    onSubmit: || {}         // Enter pressed
 }
 
 Slider {
-    onChange: (value) => {}  // Value changed
-    onDragStart: () => {}    // Started dragging
-    onDragEnd: () => {}      // Stopped dragging
+    onChange: |value| {}    // Value changed
+    onDragStart: || {}      // Started dragging
+    onDragEnd: || {}        // Stopped dragging
 }
 
 Window {
-    onClose: () => {}        // Window closing
-    onResize: (w, h) => {}   // Window resized
-    onKeyDown: (key) => {}   // Key pressed
+    onClose: || {}          // Window closing
+    onResize: |w, h| {}     // Window resized
+    onKeyDown: |key| {}     // Key pressed
 }
 ```
 
@@ -519,37 +570,37 @@ Window {
 ```liui
 // Stop propagation
 Button {
-    onClick.stop: () => doSomething()
+    onClick.stop: || doSomething()
 }
 
 // Prevent default
 Link {
-    onClick.prevent: () => navigate("/about")
+    onClick.prevent: || navigate("/about")
 }
 
 // Capture phase
 Panel {
-    onClick.capture: () => logClick()
+    onClick.capture: || logClick()
 }
 
 // Self only (only when event.target == this element)
 Container {
-    onClick.self: () => closePanel()
+    onClick.self: || closePanel()
 }
 
 // Once (remove handler after first trigger)
 Button {
-    onClick.once: () => initialize()
+    onClick.once: || initialize()
 }
 
 // Passive (for scroll performance)
 ScrollView {
-    onScroll.passive: () => updatePosition()
+    onScroll.passive: || updatePosition()
 }
 
 // Combine modifiers
 Link {
-    onClick.stop.prevent: () => handleClick()
+    onClick.stop.prevent: || handleClick()
 }
 ```
 
@@ -558,14 +609,14 @@ Link {
 ```liui
 TextField {
     // Specific key handlers
-    onKeyDown.enter: () => submit()
-    onKeyDown.escape: () => cancel()
-    onKeyDown.tab: () => nextField()
+    onKeyDown.enter: || submit()
+    onKeyDown.escape: || cancel()
+    onKeyDown.tab: || nextField()
 
     // Modifiers
-    onKeyDown.ctrl.s: () => save()
-    onKeyDown.cmd.z: () => undo()
-    onKeyDown.shift.tab: () => prevField()
+    onKeyDown.ctrl.s: || save()
+    onKeyDown.cmd.z: || undo()
+    onKeyDown.shift.tab: || prevField()
 }
 ```
 
@@ -618,7 +669,7 @@ Pattern-matching style conditional:
 @when (state.count) {
     0 => Label { text: "None" }
     1 => Label { text: "One item" }
-    n if n < 10 => Label { text: ${n + " items"} }
+    n if n < 10 => Label { text: ${"${n} items"} }
     _ => Label { text: "Many items" }
 }
 ```
@@ -662,7 +713,7 @@ VBox {
     @for (item, index in state.items) {
         ListItem {
             key: ${item.id}
-            text: ${(index + 1) + ". " + item.name}
+            text: ${"${index + 1}. ${item.name}"}
         }
     }
 }
@@ -694,12 +745,12 @@ Keys help the framework efficiently update lists:
 
 ```liui
 // Filter in expression
-@for (item in state.items.filter(i => i.active)) {
+@for (item in state.items.filter(|i| i.active)) {
     ActiveItem { data: ${item} }
 }
 
 // Sort
-@for (item in state.items.sortBy(i => i.name)) {
+@for (item in state.items.sortBy(|i| i.name)) {
     ListItem { text: ${item.name} }
 }
 
@@ -710,8 +761,8 @@ Keys help the framework efficiently update lists:
 
 // Complex transformation
 @for (item in state.items
-    .filter(i => i.category == state.filter)
-    .sortBy(i => i.date)
+    .filter(|i| i.category == state.filter)
+    .sortBy(|i| i.date)
     .reverse()) {
     ItemCard { data: ${item} }
 }
@@ -783,7 +834,7 @@ component UserCard {
 ### 9.2 Using Components
 
 ```liui
-import { UserCard } from "./components/user_card.liui"
+import components.user_card.{UserCard}
 
 VBox {
     @for (user in state.users) {
@@ -857,7 +908,7 @@ component DataFetcher {
 
     // Called when props change
     onUpdate(prev) {
-        if (prev.url != props.url) {
+        if prev.url != props.url {
             fetchData()
         }
     }
@@ -893,22 +944,20 @@ component DataFetcher {
 ```liui
 component ShoppingCart {
     props {
-        items: List<CartItem>
+        items: [CartItem]
     }
 
     // Computed properties (cached, updated reactively)
     computed {
-        total: float => {
-            props.items.sum(item => item.price * item.quantity)
+        total: float = {
+            props.items.sum(|item| item.price * item.quantity)
         }
 
-        itemCount: int => {
-            props.items.sum(item => item.quantity)
+        itemCount: int = {
+            props.items.sum(|item| item.quantity)
         }
 
-        isEmpty: bool => {
-            props.items.length == 0
-        }
+        isEmpty: bool = props.items.len() == 0
     }
 
     VBox {
@@ -1022,7 +1071,7 @@ Dialog {
         HBox {
             Label { text: "Confirm Action", style: { fontWeight: "bold" } }
             Spacer { }
-            IconButton { icon: "close", onClick: () => state.showDialog = false }
+            IconButton { icon: "close", onClick: || state.showDialog = false }
         }
     }
 
@@ -1030,7 +1079,7 @@ Dialog {
     Label { text: "Are you sure you want to proceed?" }
 
     @slot (name: "footer") {
-        Button { text: "Cancel", onClick: () => state.showDialog = false }
+        Button { text: "Cancel", onClick: || state.showDialog = false }
         Button { text: "Confirm", primary: true, onClick: confirm }
     }
 }
@@ -1044,7 +1093,7 @@ Pass data to slot content:
 // Define component with scoped slot
 component DataList {
     props {
-        items: List<T>
+        items: [T]
         renderItem: fn(T, int) -> Element  // Slot as prop
     }
 
@@ -1060,7 +1109,7 @@ component DataList {
 DataList {
     items: ${state.users}
 
-    renderItem: (user, index) => {
+    renderItem: |user, index| {
         UserCard {
             key: ${user.id}
             name: ${user.name}
@@ -1124,9 +1173,9 @@ VBox {
 Button {
     text: "Dynamic Button"
     style: {
-        backgroundColor: ${state.isActive ? "#4CAF50" : "#9E9E9E"}
-        opacity: ${state.isEnabled ? 1.0 : 0.5}
-        transform: ${"scale(" + (state.isPressed ? 0.95 : 1.0) + ")"}
+        backgroundColor: ${if state.isActive { "#4CAF50" } else { "#9E9E9E" }}
+        opacity: ${if state.isEnabled { 1.0 } else { 0.5 }}
+        transform: ${"scale(${if state.isPressed { 0.95 } else { 1.0 }})"}
     }
 }
 
@@ -1134,7 +1183,7 @@ Button {
 Label {
     style: {
         ...baseStyle
-        ...${state.isHighlighted ? highlightStyle : {}}
+        ...${if state.isHighlighted { highlightStyle } else { {} }}
     }
 }
 ```
@@ -1234,7 +1283,7 @@ export const theme = {
 }
 
 // Usage
-import { theme } from "./theme.liui"
+import theme.{theme}
 
 Button {
     style: {
@@ -1254,7 +1303,7 @@ Button {
 ```liui
 Button {
     style: {
-        backgroundColor: ${state.isHovered ? "#0056b3" : "#007AFF"}
+        backgroundColor: ${if state.isHovered { "#0056b3" } else { "#007AFF" }}
 
         // Transition definition
         transition: {
@@ -1264,15 +1313,15 @@ Button {
         }
     }
 
-    onMouseEnter: () => state.isHovered = true
-    onMouseLeave: () => state.isHovered = false
+    onMouseEnter: || state.isHovered = true
+    onMouseLeave: || state.isHovered = false
 }
 
 // Multiple transitions
 Panel {
     style: {
-        opacity: ${state.visible ? 1 : 0}
-        transform: ${state.visible ? "translateY(0)" : "translateY(-20px)"}
+        opacity: ${if state.visible { 1 } else { 0 }}
+        transform: ${if state.visible { "translateY(0)" } else { "translateY(-20px)" }}
 
         transition: [
             { property: "opacity", duration: 300 }
@@ -1306,7 +1355,7 @@ Panel {
 }
 
 // List item animations
-@for (item in state.items) {
+@for (item, index in state.items) {
     ListItem {
         key: ${item.id}
 
@@ -1340,9 +1389,11 @@ const pulseAnimation = {
 // Use animation
 Button {
     text: "Pulsing Button"
-    animation: ${state.isPulsing ? pulseAnimation : null}
+    animation: ${if state.isPulsing { pulseAnimation } else { null }}
 }
+```
 
+```liui
 // Built-in animations
 Spinner {
     animation: "spin"  // Built-in rotate animation
@@ -1355,7 +1406,7 @@ Spinner {
 // Physics-based spring animation
 Panel {
     style: {
-        transform: ${state.isOpen ? "translateX(0)" : "translateX(-100%)"}
+        transform: ${if state.isOpen { "translateX(0)" } else { "translateX(-100%)" }}
     }
 
     transition: {
@@ -1375,36 +1426,43 @@ Panel {
 
 ### 13.1 State Management
 
+Annotate state classes with `@reactive` so mutations to their mutable fields (`var`) automatically notify dependent `.liui` bindings and trigger incremental UI updates:
+
 ```li
 // src/app_state.li
 
-pub class AppState {
-    pub var count: int = 0
-    pub var items: List<Item> = []
-    pub var user: User? = null
+@reactive
+class AppState {
+    pub var count: int
+    pub var items: [Item]
+    pub var user: User?
 
-    pub fn increment() {
-        count += 1
+    pub fn increment(self) {
+        self.count += 1
     }
 
-    pub fn addItem(item: Item) {
-        items.push(item)
+    pub fn add_item(self, item: Item) {
+        self.items.push(item)
     }
 }
 
-pub let state = AppState()
+pub let state = AppState {
+    count: 0,
+    items: [],
+    user: null,
+}
 ```
 
 ```liui
 // ui/app.liui
-import { state } from "../src/app_state.li"
+import app_state.{state}
 
 Window {
     VBox {
-        Label { text: ${state.count} }
+        Label { text: ${"Count: " + state.count} }
         Button {
             text: "Increment"
-            onClick: state.increment
+            onClick: || state.increment()
         }
     }
 }
@@ -1414,8 +1472,10 @@ Window {
 
 ```li
 // src/utils.li
+import std.strings
+
 pub fn formatCurrency(amount: float, currency: string) -> string {
-    return currency + " " + amount.toFixed(2)
+    return "${currency} ${amount}"
 }
 
 pub fn validateEmail(email: string) -> bool {
@@ -1424,7 +1484,7 @@ pub fn validateEmail(email: string) -> bool {
 ```
 
 ```liui
-import { formatCurrency, validateEmail } from "../src/utils.li"
+import utils.{formatCurrency, validateEmail}
 
 VBox {
     Label {
@@ -1433,7 +1493,7 @@ VBox {
 
     TextField {
         value: <=> state.email
-        error: ${!validateEmail(state.email) ? "Invalid email" : null}
+        error: ${if !validateEmail(state.email) { "Invalid email" } else { null }}
     }
 }
 ```
@@ -1444,26 +1504,27 @@ VBox {
 // src/components/chart.li
 import gui.canvas.{Canvas, Context2D}
 
-pub class ChartComponent {
-    pub var data: List<float> = []
-    pub var width: int = 200
-    pub var height: int = 100
+class ChartComponent {
+    pub var data: [float]
+    pub var width: int
+    pub var height: int
 
-    pub fn render(ctx: Context2D) {
+    pub fn render(self, ctx: Context2D) {
         // Custom drawing logic
-        ctx.clearRect(0, 0, width, height)
+        ctx.clearRect(0, 0, self.width, self.height)
 
-        let barWidth = width / data.length
-        for (i, value) in data.enumerate() {
-            let barHeight = value / 100.0 * height
-            ctx.fillRect(i * barWidth, height - barHeight, barWidth - 2, barHeight)
+        let barWidth = self.width / self.data.len()
+        for i in 0..self.data.len() {
+            let value = self.data[i]
+            let barHeight = value / 100.0 * self.height
+            ctx.fillRect(i * barWidth, self.height - barHeight, barWidth - 2, barHeight)
         }
     }
 }
 ```
 
 ```liui
-import { ChartComponent } from "../src/components/chart.li"
+import components.chart.{ChartComponent}
 
 // Use custom component
 Canvas {
@@ -1479,14 +1540,14 @@ Canvas {
 
 ```li
 // src/main.li
-import gui.core.App
-import gui.window.Window
+import gui.core.{App}
+import gui.window.{Window}
 
 fn main() {
     let app = App.new("MyApp")
 
     // Load and run Lira UI file
-    let window = Window.fromLiui("ui/main.liui")
+    let window = Window.from_liui("ui/main.liui")
     window.show()
 
     app.run()
@@ -1497,47 +1558,78 @@ fn main() {
 
 ## Appendix A: Lira UI Grammar
 
-```
-LiuiFile     ::= Import* ComponentDef* RootElement
+```ebnf
+LiuiFile          ::= Import* (ScriptBlock | ConstDecl | ComponentDef)* RootElement?
 
-Import       ::= 'import' ImportPath 'from' StringLiteral
-             | 'import' '{' ImportList '}' 'from' StringLiteral
+Import            ::= 'import' ModulePath ('.' '{' ImportList '}')?
+ModulePath        ::= Identifier ('.' Identifier)*
+ImportList        ::= ImportItem (',' ImportItem)* ','?
+ImportItem        ::= Identifier ('as' Identifier)?
 
-ComponentDef ::= 'component' Identifier '{' ComponentBody '}'
-ComponentBody::= PropsBlock? StateBlock? ComputedBlock? LifecycleHook* Element
+ScriptBlock       ::= 'script' '{' LiraCode '}'
+ConstDecl         ::= 'export'? 'const' Identifier '=' Value
 
-PropsBlock   ::= 'props' '{' PropDef* '}'
-PropDef      ::= Identifier ':' Type ('=' Expression)?
+ComponentDef      ::= DocComment* 'component' Identifier '{' ComponentBody '}'
+ComponentBody     ::= (PropsBlock | StateBlock | ComputedBlock | MethodDecl | LifecycleHook)* Node*
 
-StateBlock   ::= 'state' '{' StateDef* '}'
-StateDef     ::= Identifier ':' Type '=' Expression
+PropsBlock        ::= 'props' '{' PropDef* '}'
+PropDef           ::= Identifier ':' Type ('=' Expression)?
 
-Element      ::= Identifier '{' ElementBody '}'
-ElementBody  ::= (Property | Element | Directive)*
+StateBlock        ::= 'state' '{' StateDef* '}'
+StateDef          ::= Identifier ':' Type '=' Expression
 
-Property     ::= Identifier ':' Value
-             | Identifier '.' Identifier ':' Value
+ComputedBlock     ::= 'computed' '{' ComputedDef* '}'
+ComputedDef       ::= Identifier ':' Type '=' Expression
 
-Value        ::= Literal
-             | ObjectLiteral
-             | ArrayLiteral
-             | BindExpr
-             | TwoWayBind
-             | Lambda
+MethodDecl        ::= 'fn' Identifier '(' ParamList? ')' ('->' Type)? Block
+LifecycleHook     ::= ('onMount' | 'onUnmount') Block
+                    | 'onUpdate' ('(' Identifier ')')? Block
 
-BindExpr     ::= '${' Expression '}'
-TwoWayBind   ::= '<=>' Expression ('|' Modifier)*
+RootElement       ::= Element
+Element           ::= Identifier '{' ElementBody '}'
+ElementBody       ::= (Property | Spread | AnimationDirective | Node)*
 
-Directive    ::= '@if' '(' Expression ')' '{' Element* '}'
-                 ('@else' 'if' '(' Expression ')' '{' Element* '}')*
-                 ('@else' '{' Element* '}')?
-             | '@for' '(' Pattern 'in' Expression ')' '{' Element* '}'
-             | '@when' '(' Expression ')' '{' WhenCase* '}'
-             | '@slot' ('(' SlotArgs ')')? ('{' Element* '}')?
-             | '@fragment' '(' FragmentArgs ')' '{' Element* '}'
+Node              ::= Element | Directive | BindExpr
 
-WhenCase     ::= Pattern (Guard)? '=>' Element
-Guard        ::= 'if' Expression
+Property          ::= Identifier ('.' Identifier)* ':' Value
+Spread            ::= '...' (BindExpr | Reference)
+AnimationDirective::= ('@enter' | '@exit') ':' Value
+
+Value             ::= Literal
+                    | ObjectLiteral
+                    | ArrayLiteral
+                    | BindExpr
+                    | TwoWayBind
+                    | Lambda
+                    | Element
+                    | Reference
+
+ObjectLiteral     ::= '{' (ObjectEntry (','? ObjectEntry)* ','?)? '}'
+ObjectEntry       ::= (Identifier | StringLiteral) ':' Value | Spread
+ArrayLiteral      ::= '[' (Value (','? Value)* ','?)? ']'
+
+BindExpr          ::= '${' Expression '}'
+TwoWayBind        ::= '<=>' Expression ('|' Modifier)*
+Modifier          ::= Identifier ('(' ArgList? ')')?
+
+Lambda            ::= '||' Expression
+                    | '|' LambdaParams '|' Expression
+LambdaParams      ::= LambdaParam (',' LambdaParam)*
+LambdaParam       ::= Identifier (':' Type)?
+
+Reference         ::= Identifier ('.' Identifier)*
+
+Directive         ::= '@if' '(' Expression ')' '{' Node* '}'
+                      ('@else' 'if' '(' Expression ')' '{' Node* '}')*
+                      ('@else' '{' Node* '}')?
+                    | '@for' '(' Identifier (',' Identifier)? 'in' Expression ')' '{' Node* '}'
+                    | '@when' '(' Expression ')' '{' WhenCase* '}'
+                    | '@slot' ('(' SlotArgs ')')? ('{' Node* '}')?
+                    | '@fragment' ('(' FragmentArgs ')')? '{' Node* '}'
+
+WhenCase          ::= Pattern ('if' Expression)? '=>' Node ','?
+SlotArgs          ::= 'name' ':' StringLiteral ','?
+FragmentArgs      ::= 'key' ':' Value ','?
 ```
 
 ---
@@ -1556,19 +1648,27 @@ Guard        ::= 'if' Expression
 
 ---
 
-## Appendix C: Property Modifier Reference
+## Appendix C: Modifier Reference
 
-| Modifier        | Description                    |
-| --------------- | ------------------------------ |
-| `.stop`         | Stop event propagation         |
-| `.prevent`      | Prevent default behavior       |
-| `.capture`      | Use capture phase              |
-| `.self`         | Only trigger if target is self |
-| `.once`         | Trigger once then remove       |
-| `.passive`      | Passive event listener         |
-| `.debounce(ms)` | Debounce value changes         |
-| `.throttle(ms)` | Throttle value changes         |
-| `.lazy`         | Update on blur/submit          |
+### Event Modifiers (dot syntax on event properties)
+
+| Modifier   | Description                    |
+| ---------- | ------------------------------ |
+| `.stop`    | Stop event propagation         |
+| `.prevent` | Prevent default behavior       |
+| `.capture` | Use capture phase              |
+| `.self`    | Only trigger if target is self |
+| `.once`    | Trigger once then remove       |
+| `.passive` | Passive event listener         |
+
+### Binding Modifiers (pipe syntax on `<=>` bindings)
+
+| Modifier          | Description               |
+| ----------------- | ------------------------- |
+| `\| debounce(ms)` | Debounce value changes    |
+| `\| throttle(ms)` | Throttle value changes    |
+| `\| lazy`         | Update on blur/submit     |
+| `\| number`       | Coerce input to numeric   |
 
 ---
 
