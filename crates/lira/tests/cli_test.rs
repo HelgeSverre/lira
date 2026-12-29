@@ -387,3 +387,96 @@ fn test_marker_fail() {
         "{empty_stdout}"
     );
 }
+
+#[test]
+fn cli_ui_check_compile_disasm_supports_multifile_liui_imports() {
+    let dir = TempDir::new("multifile_liui");
+    dir.write(
+        "components/badge.liui",
+        r#"
+component Badge {
+    props {
+        text: string
+    }
+
+    Label {
+        text: ${props.text}
+    }
+}
+"#,
+    );
+    let app = dir.write(
+        "app.liui",
+        r#"
+import components.badge.{Badge as StatusBadge}
+
+Window {
+    title: "Multi-file App"
+    width: 320
+    height: 200
+
+    VBox {
+        StatusBadge {
+            text: "Ready"
+        }
+    }
+}
+"#,
+    );
+    let lic = dir.path().join("app.lic");
+
+    let ui_out = Command::new(env!("CARGO_BIN_EXE_lira"))
+        .current_dir(&repo_root())
+        .args(["ui", app.to_str().unwrap()])
+        .output()
+        .expect("run lira ui");
+    assert!(
+        ui_out.status.success(),
+        "lira ui failed: {}",
+        String::from_utf8_lossy(&ui_out.stderr)
+    );
+    let lowered = String::from_utf8_lossy(&ui_out.stdout);
+    assert!(lowered.contains("Multi-file App"), "{lowered}");
+    assert!(lowered.contains("Ready"), "{lowered}");
+
+    let check_out = Command::new(env!("CARGO_BIN_EXE_lira"))
+        .current_dir(&repo_root())
+        .args(["check", app.to_str().unwrap()])
+        .output()
+        .expect("run lira check");
+    assert!(
+        check_out.status.success(),
+        "lira check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    let compile_out = Command::new(env!("CARGO_BIN_EXE_lira"))
+        .current_dir(&repo_root())
+        .args([
+            "compile",
+            app.to_str().unwrap(),
+            "-o",
+            lic.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lira compile");
+    assert!(
+        compile_out.status.success(),
+        "lira compile failed: {}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let disasm_out = Command::new(env!("CARGO_BIN_EXE_lira"))
+        .current_dir(&repo_root())
+        .args(["disasm", lic.to_str().unwrap()])
+        .output()
+        .expect("run lira disasm");
+    assert!(
+        disasm_out.status.success(),
+        "lira disasm failed: {}",
+        String::from_utf8_lossy(&disasm_out.stderr)
+    );
+    let disasm = String::from_utf8_lossy(&disasm_out.stdout);
+    assert!(disasm.contains("Version:        3 (current)"), "{disasm}");
+    assert!(disasm.contains("CallHost const:"), "{disasm}");
+}

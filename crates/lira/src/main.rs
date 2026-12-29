@@ -208,11 +208,12 @@ fn jit_worker_command(args: &[String]) -> ! {
     process::exit(0);
 }
 
-/// Lower a `.liui` file into Lira source code.
+/// Lower a `.liui` file (resolving any relative `.liui` component imports) into Lira source code.
 fn lower_liui_file(input: &str) -> Result<String, String> {
     let source =
         fs::read_to_string(input).map_err(|e| format!("Failed to read {}: {}", input, e))?;
-    lira_ui::compile_to_lira(&source).map_err(|e| format!("{}:{}", input, e))
+    lira_ui::compile_file_to_lira(input, &source, &lira_ui::LowerOptions::default())
+        .map_err(|e| format!("{}:{}", input, e))
 }
 
 /// Lower a `.liui` file to Lira source, writing to `output` or stdout.
