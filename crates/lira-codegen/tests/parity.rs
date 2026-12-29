@@ -670,6 +670,9 @@ fn validate_backend_result(
 fn validate_local_crawler_report(
     name: &str,
     report: Result<common::LocalCrawlerReport, String>,
+    vm: &Result<String, String>,
+    aot: &Result<String, String>,
+    jit: &Result<String, String>,
     failures: &mut Vec<String>,
 ) {
     match report {
@@ -695,8 +698,8 @@ fn validate_local_crawler_report(
                 || report.paths.len() != 12
             {
                 failures.push(format!(
-                    "{}: local crawler request report invalid: {:?}, counts: {:?}",
-                    name, report, counts
+                    "{}: local crawler request report invalid: {:?}, counts: {:?}\n  VM: {:?}\n  AOT: {:?}\n  JIT: {:?}",
+                    name, report, counts, vm, aot, jit
                 ));
             }
         }
@@ -717,25 +720,32 @@ fn concurrent_crawler_is_hermetic_across_vm_aot_and_jit() {
     validate_backend_result(
         "examples/concurrent_crawler.li",
         "VM",
-        vm,
+        vm.clone(),
         &directives,
         &mut failures,
     );
     validate_backend_result(
         "examples/concurrent_crawler.li",
         "AOT",
-        aot,
+        aot.clone(),
         &directives,
         &mut failures,
     );
     validate_backend_result(
         "examples/concurrent_crawler.li",
         "JIT",
-        jit,
+        jit.clone(),
         &directives,
         &mut failures,
     );
-    validate_local_crawler_report("examples/concurrent_crawler.li", report, &mut failures);
+    validate_local_crawler_report(
+        "examples/concurrent_crawler.li",
+        report,
+        &vm,
+        &aot,
+        &jit,
+        &mut failures,
+    );
     assert!(
         failures.is_empty(),
         "hermetic crawler parity failed:\n{}",
@@ -806,22 +816,28 @@ fn every_frontend_valid_example_executes_on_vm_aot_and_jit_and_matches_directive
         if example.directives.local_crawler {
             let (vm, aot, jit, report) = run_local_crawler(&example.path, &example.source);
             let mut failures = Vec::new();
-            validate_backend_result(&example.name, "VM", vm, &example.directives, &mut failures);
+            validate_backend_result(
+                &example.name,
+                "VM",
+                vm.clone(),
+                &example.directives,
+                &mut failures,
+            );
             validate_backend_result(
                 &example.name,
                 "AOT",
-                aot,
+                aot.clone(),
                 &example.directives,
                 &mut failures,
             );
             validate_backend_result(
                 &example.name,
                 "JIT",
-                jit,
+                jit.clone(),
                 &example.directives,
                 &mut failures,
             );
-            validate_local_crawler_report(&example.name, report, &mut failures);
+            validate_local_crawler_report(&example.name, report, &vm, &aot, &jit, &mut failures);
             return failures;
         }
 

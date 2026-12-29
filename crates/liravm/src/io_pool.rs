@@ -20,14 +20,21 @@
 //! them — so the registry stays single-threaded and lock-free.
 
 use crate::value::FiberId;
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-/// Worker thread count — the ceiling on concurrent in-flight blocking calls.
-/// I/O-bound, so independent of CPU count.
+/// Maximum worker thread count — the ceiling on concurrent in-flight blocking
+/// calls. Workers are spawned lazily on demand up to this limit so light I/O
+/// programs do not reserve dozens of idle thread stacks.
 const POOL_SIZE: usize = 32;
+
+/// Explicit stack size per I/O worker (1 MiB). Large enough for blocking
+/// syscalls and TLS handshakes in debug builds while avoiding Linux's 8 MiB
+/// default stack reservation under tight `RLIMIT_AS` sandboxes.
+const WORKER_STACK_SIZE: usize = 1024 * 1024;
 
 /// Plain, `Send` result data produced on a pool thread; the VM thread converts
 /// it to a `Value`. Handle-carrying variants ferry a checked-out `File`/
@@ -104,11 +111,22 @@ fn run_job(job: IoJob) -> IoCompletion {
     IoCompletion { fiber, outcome }
 }
 
-/// A fixed pool of worker threads plus the channels to feed them jobs and
-/// collect completions. Created lazily on first use, so programs that never do
-/// blocking I/O spawn no threads.
+struct PoolState {
+    queue: VecDeque<IoJob>,
+    workers: usize,
+    /// Workers spawned but not yet inside the dequeue loop.
+    starting: usize,
+    idle: usize,
+    shutting_down: bool,
+}
+
+/// A bounded pool of lazily spawned worker threads plus the channels to feed
+/// them jobs and collect completions. Created lazily on first use, so programs
+/// that never do blocking I/O spawn no threads, and programs with modest I/O
+/// spawn only as many workers as they have concurrent blocking calls.
 pub struct IoPool {
-    job_tx: Sender<IoJob>,
+    shared: Arc<(Mutex<PoolState>, Condvar)>,
+    comp_tx: Sender<IoCompletion>,
     completion_rx: Receiver<IoCompletion>,
     /// Jobs submitted but not yet harvested; drives the scheduler's decision to
     /// wait for I/O vs. declare a deadlock / finish.
@@ -117,50 +135,115 @@ pub struct IoPool {
 
 impl IoPool {
     pub fn new() -> Self {
-        let (job_tx, job_rx) = channel::<IoJob>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
         let (comp_tx, completion_rx) = channel::<IoCompletion>();
-
-        for _ in 0..POOL_SIZE {
-            let job_rx = Arc::clone(&job_rx);
-            let comp_tx = comp_tx.clone();
-            thread::spawn(move || loop {
-                // Hold the lock only to dequeue; the blocking work runs outside
-                // it so all workers can be in-flight simultaneously.
-                let job = {
-                    let guard = match job_rx.lock() {
-                        Ok(g) => g,
-                        Err(_) => break,
-                    };
-                    match guard.recv() {
-                        Ok(job) => job,
-                        Err(_) => break, // pool dropped
-                    }
-                };
-                if comp_tx.send(run_job(job)).is_err() {
-                    break; // VM gone
-                }
-            });
-        }
+        let shared = Arc::new((
+            Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                workers: 0,
+                starting: 0,
+                idle: 0,
+                shutting_down: false,
+            }),
+            Condvar::new(),
+        ));
 
         IoPool {
-            job_tx,
+            shared,
+            comp_tx,
             completion_rx,
             pending: 0,
         }
     }
 
-    /// Submit a job. On success the pending count is bumped. On failure (the
-    /// pool's workers are all gone) the job is handed back so the caller can run
-    /// it inline rather than parking a fiber that would never be woken.
+    fn spawn_worker(&self) -> bool {
+        let shared = Arc::clone(&self.shared);
+        let comp_tx = self.comp_tx.clone();
+        thread::Builder::new()
+            .name("lira-io-worker".to_string())
+            .stack_size(WORKER_STACK_SIZE)
+            .spawn(move || {
+                let (lock, condvar) = &*shared;
+                let mut first_iteration = true;
+                loop {
+                    // Hold the lock only to dequeue; the blocking work runs
+                    // outside it so all workers can be in-flight simultaneously.
+                    let job = {
+                        let mut state = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        if first_iteration {
+                            state.starting = state.starting.saturating_sub(1);
+                            first_iteration = false;
+                        }
+                        loop {
+                            if let Some(job) = state.queue.pop_front() {
+                                break job;
+                            }
+                            if state.shutting_down {
+                                state.workers = state.workers.saturating_sub(1);
+                                return;
+                            }
+                            state.idle += 1;
+                            state = match condvar.wait(state) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                            state.idle = state.idle.saturating_sub(1);
+                        }
+                    };
+                    if comp_tx.send(run_job(job)).is_err() {
+                        if let Ok(mut state) = lock.lock() {
+                            state.workers = state.workers.saturating_sub(1);
+                        }
+                        return; // VM gone
+                    }
+                }
+            })
+            .is_ok()
+    }
+
+    /// Submit a job. Spawns a worker lazily if queued work exceeds the number
+    /// of currently idle/starting workers and the pool has not reached
+    /// `POOL_SIZE`. On failure (zero workers available and thread creation
+    /// refused), hands the job back so the caller can run it inline rather than
+    /// parking a fiber that would never be woken.
     pub fn submit(&mut self, job: IoJob) -> Result<(), IoJob> {
-        match self.job_tx.send(job) {
-            Ok(()) => {
-                self.pending += 1;
-                Ok(())
-            }
-            Err(err) => Err(err.0),
+        let (lock, condvar) = &*self.shared;
+        let mut state = match lock.lock() {
+            Ok(g) => g,
+            Err(_) => return Err(job),
+        };
+        if state.shutting_down {
+            return Err(job);
         }
+
+        state.queue.push_back(job);
+        let available = state.idle.saturating_add(state.starting);
+        let need_worker = state.queue.len() > available && state.workers < POOL_SIZE;
+        if need_worker {
+            state.workers += 1;
+            state.starting += 1;
+        }
+        drop(state);
+
+        if need_worker && !self.spawn_worker() {
+            if let Ok(mut state) = lock.lock() {
+                state.workers = state.workers.saturating_sub(1);
+                state.starting = state.starting.saturating_sub(1);
+                if state.workers == 0 {
+                    // No live workers exist to service the queue; return the
+                    // job so the VM executes it inline instead of deadlocking.
+                    if let Some(job) = state.queue.pop_back() {
+                        return Err(job);
+                    }
+                }
+            }
+        }
+
+        self.pending += 1;
+        condvar.notify_one();
+        Ok(())
     }
 
     pub fn pending(&self) -> usize {
@@ -188,10 +271,100 @@ impl IoPool {
             Err(_) => None,
         }
     }
+
+    #[cfg(test)]
+    fn worker_count(&self) -> usize {
+        self.shared.0.lock().map(|s| s.workers).unwrap_or(0)
+    }
+}
+
+impl Drop for IoPool {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutting_down = true;
+        }
+        condvar.notify_all();
+    }
 }
 
 impl Default for IoPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn spawns_workers_lazily_and_reuses_idle_workers() {
+        let mut pool = IoPool::new();
+        assert_eq!(pool.worker_count(), 0);
+
+        assert!(pool.submit(IoJob::new(1, || Ok(IoValue::Int(42)))).is_ok());
+        let comp = pool.wait_one().expect("first completion");
+        assert_eq!(comp.fiber, 1);
+        assert!(matches!(comp.outcome, Ok(IoValue::Int(42))));
+        assert_eq!(pool.worker_count(), 1);
+        assert_eq!(pool.pending(), 0);
+
+        // Sequential jobs reuse the already-spawned worker instead of growing
+        // the pool for non-overlapping work.
+        for i in 2..=6 {
+            assert!(pool
+                .submit(IoJob::new(i, move || Ok(IoValue::Int(i as i64))))
+                .is_ok());
+            let comp = pool.wait_one().expect("sequential completion");
+            assert_eq!(comp.fiber, i);
+        }
+        assert!(
+            pool.worker_count() <= 2,
+            "sequential jobs should reuse existing workers, got {}",
+            pool.worker_count()
+        );
+    }
+
+    #[test]
+    fn runs_concurrent_jobs_in_parallel_and_catches_panics() {
+        let mut pool = IoPool::new();
+        // Prime one idle worker first so the burst below also exercises growing
+        // past an existing idle worker without serializing queued jobs.
+        assert!(pool.submit(IoJob::new(0, || Ok(IoValue::Unit))).is_ok());
+        let _ = pool.wait_one().expect("primer completion");
+        assert_eq!(pool.worker_count(), 1);
+
+        let barrier = Arc::new(Barrier::new(4));
+        for fiber in 1..=4 {
+            let b = Arc::clone(&barrier);
+            assert!(pool
+                .submit(IoJob::new(fiber, move || {
+                    b.wait();
+                    if fiber == 4 {
+                        panic!("simulated worker panic");
+                    }
+                    Ok(IoValue::Int(fiber as i64))
+                }))
+                .is_ok());
+        }
+        assert_eq!(pool.worker_count(), 4);
+
+        let mut ok_count = 0;
+        let mut err_count = 0;
+        while pool.pending() > 0 {
+            let comp = pool.wait_one().expect("completion");
+            match comp.outcome {
+                Ok(IoValue::Int(_)) => ok_count += 1,
+                Err(msg) => {
+                    assert!(msg.contains("panicked"), "unexpected error: {msg}");
+                    err_count += 1;
+                }
+                _ => panic!("unexpected io value"),
+            }
+        }
+        assert_eq!(ok_count, 3);
+        assert_eq!(err_count, 1);
     }
 }
