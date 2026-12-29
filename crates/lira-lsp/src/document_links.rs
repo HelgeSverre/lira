@@ -16,6 +16,10 @@ static USE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Get document links for import statements
 pub fn get_document_links(uri: &Url, content: &str) -> Vec<DocumentLink> {
+    if crate::liui::is_liui_uri(uri) {
+        return crate::liui::get_document_links(uri, content);
+    }
+
     let mut links = Vec::new();
 
     // Get the directory of the current file

@@ -8,6 +8,10 @@ use tower_lsp::lsp_types::*;
 
 /// Check a document and return diagnostics
 pub fn check_document(uri: &Url, content: &str) -> Vec<Diagnostic> {
+    if crate::liui::is_liui_uri(uri) {
+        return crate::liui::check_liui_document(uri, content);
+    }
+
     let file_path = uri
         .to_file_path()
         .ok()

@@ -24,6 +24,14 @@ static IMPL_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CONST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:pub\s+)?const\s+([A-Z][A-Z0-9_]*)\s*[=:]").unwrap());
 
+/// Get all symbols in a document, dispatching `.liui` buffers to the UI frontend.
+pub fn get_document_symbols_for_uri(uri: &Url, content: &str) -> Vec<DocumentSymbol> {
+    if crate::liui::is_liui_uri(uri) {
+        return crate::liui::get_document_symbols(content);
+    }
+    get_document_symbols(content)
+}
+
 /// Get all symbols in a document
 pub fn get_document_symbols(content: &str) -> Vec<DocumentSymbol> {
     let mut symbols = Vec::new();

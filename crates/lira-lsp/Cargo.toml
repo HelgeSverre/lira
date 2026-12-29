@@ -17,6 +17,7 @@ path = "src/lib.rs"
 [dependencies]
 lirac = { path = "../lirac" }
 lira-core = { path = "../lira-core" }
+lira-ui = { path = "../lira-ui" }
 tower-lsp = "0.20"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
