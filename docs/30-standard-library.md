@@ -1170,104 +1170,140 @@ pub fn available_memory() -> int
 
 ---
 
-## 11. gui.core
+## 11. gui.core & gui.events
+
+The GUI standard library is backend-agnostic: `stdlib/gui/core.li` and
+`stdlib/gui/widgets.li` bind to the `@host("gui.*")` extern FFI surface so
+desktop backends, headless test hosts, and HelgeOS (`libgui`) can share the same
+Lira API.
+
+Both `import gui.*` and `import std.gui.*` resolve to `stdlib/gui/`.
 
 ### 11.1 Application
 
 ```li
-/// GUI application
+/// GUI application (`stdlib/gui/core.li`)
 pub class App {
-    pub static fn new(name: string) -> App
+    pub raw_handle: int
 
-    /// Set application icon
-    pub fn set_icon(path: string)
-
-    /// Run the event loop
-    pub fn run()
-
-    /// Quit the application
-    pub fn quit()
-
-    /// Get shared app instance
-    pub static fn current() -> App
+    pub fn new(name: string) -> App
+    pub fn handle(self) -> int
+    pub fn set_icon(self, path: string)
+    pub fn run(self)
+    pub fn quit(self)
 }
+
+pub fn new_app(name: string) -> App
 ```
 
 ### 11.2 Window
 
 ```li
-/// Application window
+/// Application window (`stdlib/gui/core.li`)
 pub class Window {
-    pub static fn new(title: string, width: int, height: int) -> Window
+    pub raw_handle: int
 
-    /// Load from Lira UI file
-    pub static fn from_liui(path: string) -> Window
+    pub fn new(title: string, width: int, height: int) -> Window
+    pub fn handle(self) -> int
 
     // Properties
-    pub fn title() -> string
-    pub fn set_title(title: string)
-    pub fn size() -> (int, int)
-    pub fn set_size(width: int, height: int)
-    pub fn position() -> (int, int)
-    pub fn set_position(x: int, y: int)
+    pub fn title(self) -> string
+    pub fn set_title(self, title: string)
+    pub fn width(self) -> int
+    pub fn height(self) -> int
+    pub fn size(self) -> (int, int)
+    pub fn set_size(self, width: int, height: int)
+    pub fn set_position(self, x: int, y: int)
 
     // State
-    pub fn show()
-    pub fn hide()
-    pub fn close()
-    pub fn is_visible() -> bool
-    pub fn minimize()
-    pub fn maximize()
-    pub fn restore()
+    pub fn show(self)
+    pub fn hide(self)
+    pub fn close(self)
+    pub fn is_visible(self) -> bool
 
     // Content
-    pub fn set_content(widget: Widget)
+    pub fn set_content(self, widget_handle: int)
+    pub fn set_content_widget(self, widget: Widget)
 
     // Events
-    pub fn on_close(handler: fn())
-    pub fn on_resize(handler: fn(int, int))
+    pub fn on_close(self, handler: fn() -> void)
+    pub fn on_resize(self, handler: fn(int, int) -> void)
 }
+
+pub fn new_window(title: string, width: int, height: int) -> Window
 ```
 
-### 11.3 Events
+### 11.3 Color
 
 ```li
-/// Mouse event
-pub struct MouseEvent {
-    x: int,
-    y: int,
-    button: MouseButton,
-    modifiers: Modifiers,
+/// RGBA color with 8-bit integer channels (0..=255) (`stdlib/gui/core.li`)
+pub struct Color {
+    pub r: int,
+    pub g: int,
+    pub b: int,
+    pub a: int
+
+    pub fn rgb(r: int, g: int, b: int) -> Color
+    pub fn rgba(r: int, g: int, b: int, a: int) -> Color
+    pub fn to_hex(self) -> string
+    pub fn to_css(self) -> string
+    pub fn with_alpha(self, a: int) -> Color
 }
 
+pub fn color_rgb(r: int, g: int, b: int) -> Color
+pub fn color_rgba(r: int, g: int, b: int, a: int) -> Color
+
+pub const COLOR_WHITE: Color
+pub const COLOR_BLACK: Color
+pub const COLOR_RED: Color
+pub const COLOR_GREEN: Color
+pub const COLOR_BLUE: Color
+pub const COLOR_TRANSPARENT: Color
+```
+
+### 11.4 Events (`gui.events`)
+
+`stdlib/gui/events.li` defines input event payloads (also re-imported by `gui.core`):
+
+```li
 pub enum MouseButton {
-    Left, Right, Middle,
-}
-
-/// Keyboard event
-pub struct KeyEvent {
-    key: Key,
-    modifiers: Modifiers,
-    repeat: bool,
+    Left, Right, Middle
 }
 
 pub struct Modifiers {
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
-    meta: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool
+
+    pub fn none() -> Modifiers
+    pub fn is_empty(self) -> bool
 }
 
-/// Touch event
-pub struct TouchEvent {
-    id: int,
-    x: int,
-    y: int,
-    phase: TouchPhase,
+pub fn modifiers_none() -> Modifiers
+
+pub struct MouseEvent {
+    pub x: int,
+    pub y: int,
+    pub button: MouseButton,
+    pub modifiers: Modifiers
+}
+
+pub struct KeyEvent {
+    pub key: string,
+    pub modifiers: Modifiers,
+    pub repeat: bool
 }
 
 pub enum TouchPhase {
-    Began, Moved, Ended, Cancelled,
+    Began, Moved, Ended, Cancelled
+}
+
+pub struct TouchEvent {
+    pub id: int,
+    pub x: int,
+    pub y: int,
+    pub phase: TouchPhase
 }
 ```
 
@@ -1278,130 +1314,126 @@ pub enum TouchPhase {
 ### 12.1 Widget Base
 
 ```li
-/// Base widget interface
+/// Base widget interface (`stdlib/gui/widgets.li`)
 pub interface Widget {
-    fn id() -> string
-    fn set_id(id: string)
-    fn visible() -> bool
-    fn set_visible(visible: bool)
-    fn enabled() -> bool
-    fn set_enabled(enabled: bool)
-    fn focus()
-    fn blur()
+    fn handle(self) -> int
+    fn id(self) -> string
+    fn set_id(self, id: string)
+    fn visible(self) -> bool
+    fn set_visible(self, visible: bool)
+    fn enabled(self) -> bool
+    fn set_enabled(self, enabled: bool)
+    fn focus(self)
+    fn blur(self)
 }
 ```
+
+All concrete widgets extend `BaseWidget : Widget` (which also exposes `destroy`,
+`set_style`, `set/get_{str,int,float,bool}_prop`, `on_{event,str_event,bool_event,float_event}`,
+`set_width`, `set_height`, `set_opacity`, `on_focus`, and `on_blur`). Container
+widgets extend `ContainerWidget extends BaseWidget : Widget` (adding `add_child`,
+`add_child_id`, `remove_child`, `remove_child_id`, `clear_children`, `padding`,
+and `set_padding`).
 
 ### 12.2 Layout Widgets
 
-```li
-pub class VBox: Widget {
-    pub static fn new() -> VBox
-    pub fn spacing() -> int
-    pub fn set_spacing(spacing: int)
-    pub fn add_child(widget: Widget)
-    pub fn remove_child(widget: Widget)
-    pub fn children() -> List<Widget>
-}
-
-pub class HBox: Widget {
-    // Same as VBox
-}
-
-pub class Grid: Widget {
-    pub static fn new(columns: int) -> Grid
-    pub fn set_columns(columns: int)
-    pub fn set_row_gap(gap: int)
-    pub fn set_column_gap(gap: int)
-}
-
-pub class ScrollView: Widget {
-    pub fn scroll_to(x: int, y: int)
-    pub fn scroll_position() -> (int, int)
-}
-```
+- `VBox` (`vbox()`, `VBox.new()`) — `spacing`, `set_spacing`, `align`, `set_align`, `justify`, `set_justify`
+- `HBox` (`hbox()`, `HBox.new()`) — `spacing`, `set_spacing`, `align`, `set_align`, `justify`, `set_justify`
+- `Grid` (`grid(columns)`, `Grid.new(columns)`) — `columns`, `set_columns`, `row_gap`, `set_row_gap`, `column_gap`, `set_column_gap`
+- `ScrollView` (`scroll_view()`, `ScrollView.new()`) — `direction`, `set_direction`, `scroll_x`, `scroll_y`, `scroll_position`, `scroll_to`
+- `Panel` (`panel()`, `Panel.new()`) — `title`, `set_title`
+- `Card` (`card()`, `Card.new()`) — `title`, `set_title`, `elevation`, `set_elevation`
+- `Spacer` (`spacer()`, `Spacer.new()`) — `size`, `set_size`
+- `Divider` (`divider()`, `Divider.new()`) — `orientation`, `set_orientation`, `thickness`, `set_thickness`
+- `Overlay` (`overlay()`, `Overlay.new()`) — `alignment`, `set_alignment`
+- `Modal` (`modal()`, `Modal.new()`) — `is_open`, `set_open`, `title`, `set_title`, `on_close`
+- `Fragment` (`fragment()`, `Fragment.new()`)
 
 ### 12.3 Input Widgets
 
 ```li
-pub class Button: Widget {
-    pub static fn new(text: string) -> Button
-    pub fn text() -> string
-    pub fn set_text(text: string)
-    pub fn on_click(handler: fn())
+pub class Button extends BaseWidget : Widget {
+    pub fn new(text: string) -> Button
+    pub fn text(self) -> string
+    pub fn set_text(self, text: string)
+    pub fn variant(self) -> string
+    pub fn set_variant(self, variant: string)
+    pub fn on_click(self, handler: fn() -> void)
 }
 
-pub class TextField: Widget {
-    pub static fn new() -> TextField
-    pub fn text() -> string
-    pub fn set_text(text: string)
-    pub fn placeholder() -> string
-    pub fn set_placeholder(placeholder: string)
-    pub fn on_change(handler: fn(string))
-    pub fn on_submit(handler: fn())
+pub class TextField extends BaseWidget : Widget {
+    pub fn new() -> TextField
+    pub fn text(self) -> string
+    pub fn set_text(self, text: string)
+    pub fn placeholder(self) -> string
+    pub fn set_placeholder(self, placeholder: string)
+    pub fn readonly(self) -> bool
+    pub fn set_readonly(self, readonly: bool)
+    pub fn on_change(self, handler: fn(string) -> void)
+    pub fn on_submit(self, handler: fn() -> void)
 }
 
-pub class Checkbox: Widget {
-    pub static fn new(label: string) -> Checkbox
-    pub fn checked() -> bool
-    pub fn set_checked(checked: bool)
-    pub fn on_change(handler: fn(bool))
+pub class Checkbox extends BaseWidget : Widget {
+    pub fn new(label: string) -> Checkbox
+    pub fn label(self) -> string
+    pub fn set_label(self, label: string)
+    pub fn checked(self) -> bool
+    pub fn set_checked(self, checked: bool)
+    pub fn on_change(self, handler: fn(bool) -> void)
 }
 
-pub class Slider: Widget {
-    pub static fn new(min: float, max: float) -> Slider
-    pub fn value() -> float
-    pub fn set_value(value: float)
-    pub fn on_change(handler: fn(float))
+pub class Slider extends BaseWidget : Widget {
+    pub fn new(min: float, max: float) -> Slider
+    pub fn min(self) -> float
+    pub fn set_min(self, min: float)
+    pub fn max(self) -> float
+    pub fn set_max(self, max: float)
+    pub fn step(self) -> float
+    pub fn set_step(self, step: float)
+    pub fn value(self) -> float
+    pub fn set_value(self, value: float)
+    pub fn on_change(self, handler: fn(float) -> void)
 }
 ```
+
+Free constructors: `button(text)`, `text_field()`, `checkbox(label)`, `slider(min, max)`.
 
 ### 12.4 Display Widgets
 
 ```li
-pub class Label: Widget {
-    pub static fn new(text: string) -> Label
-    pub fn text() -> string
-    pub fn set_text(text: string)
-    pub fn set_font_size(size: int)
-    pub fn set_color(color: Color)
+pub class Label extends BaseWidget : Widget {
+    pub fn new(text: string) -> Label
+    pub fn text(self) -> string
+    pub fn set_text(self, text: string)
+    pub fn font_size(self) -> int
+    pub fn set_font_size(self, size: int)
+    pub fn set_color(self, color: string)
 }
 
-pub class Image: Widget {
-    pub static fn new(path: string) -> Image
-    pub static fn from_bytes(data: &[uint8]) -> Image
-    pub fn set_source(path: string)
+pub class Image extends BaseWidget : Widget {
+    pub fn new(src: string) -> Image
+    pub fn source(self) -> string
+    pub fn set_source(self, path: string)
+    pub fn alt(self) -> string
+    pub fn set_alt(self, alt: string)
+    pub fn fit(self) -> string
+    pub fn set_fit(self, fit: string)
 }
 
-pub class ProgressBar: Widget {
-    pub static fn new() -> ProgressBar
-    pub fn value() -> float  // 0.0 to 1.0
-    pub fn set_value(value: float)
-    pub fn set_indeterminate(indeterminate: bool)
-}
-```
-
-### 12.5 Color
-
-```li
-pub struct Color {
-    r: uint8,
-    g: uint8,
-    b: uint8,
-    a: uint8,
-
-    pub static fn rgb(r: uint8, g: uint8, b: uint8) -> Color
-    pub static fn rgba(r: uint8, g: uint8, b: uint8, a: uint8) -> Color
-    pub static fn hex(hex: string) -> Color
-
-    // Named colors
-    pub static let WHITE: Color
-    pub static let BLACK: Color
-    pub static let RED: Color
-    pub static let GREEN: Color
-    pub static let BLUE: Color
-    pub static let TRANSPARENT: Color
+pub class ProgressBar extends BaseWidget : Widget {
+    pub fn new() -> ProgressBar
+    pub fn value(self) -> float
+    pub fn set_value(self, value: float)
+    pub fn min(self) -> float
+    pub fn set_min(self, min: float)
+    pub fn max(self) -> float
+    pub fn set_max(self, max: float)
+    pub fn indeterminate(self) -> bool
+    pub fn set_indeterminate(self, indeterminate: bool)
 }
 ```
+
+Free constructors: `label(text)`, `image(src)`, `progress_bar()`.
 
 ---
 
@@ -1421,11 +1453,13 @@ import std.time.{Duration, Instant, DateTime, sleep}
 import std.sync.{Mutex, Channel, WaitGroup}
 import std.os.{env, spawn, exit}
 
-// GUI modules
-import gui.core.{App, Window}
-import gui.widgets.{Button, Label, TextField, VBox, HBox}
-import gui.canvas.{Canvas, Context2D}
-import gui.events.{MouseEvent, KeyEvent}
+// GUI modules (both `gui.*` and `std.gui.*` prefixes are supported)
+import gui.core
+import gui.widgets
+import gui.events
+import std.gui.core
+import std.gui.widgets
+import std.gui.events
 ```
 
 ---

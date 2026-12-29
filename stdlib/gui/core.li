@@ -1,0 +1,330 @@
+// Lira Standard Library - GUI Core Module
+// Backend-agnostic application lifecycle, top-level windows, and colors
+// backed by `@host("gui.*")` FFI.
+//
+// Usage:
+//   import gui.core
+//   import gui.widgets
+//   import std.gui.core
+
+import gui.events
+import gui.widgets.{Widget}
+
+// ============================================================================
+// Host FFI Surface (App & Window)
+// ============================================================================
+
+/// Create a host GUI application with `name` and return its opaque handle.
+@host("gui.app_new")
+pub extern fn gui_app_new(name: string) -> int
+
+/// Set the application icon from `path`.
+@host("gui.app_set_icon")
+pub extern fn gui_app_set_icon(app_id: int, path: string)
+
+/// Enter the host GUI event loop for application `app_id`.
+@host("gui.app_run")
+pub extern fn gui_app_run(app_id: int)
+
+/// Request termination of the host GUI event loop for application `app_id`.
+@host("gui.app_quit")
+pub extern fn gui_app_quit(app_id: int)
+
+/// Create a top-level window with `title`, `width`, and `height`, returning its opaque handle.
+@host("gui.window_new")
+pub extern fn gui_window_new(title: string, width: int, height: int) -> int
+
+/// Update the title of window `win_id`.
+@host("gui.window_set_title")
+pub extern fn gui_window_set_title(win_id: int, title: string)
+
+/// Get the current title of window `win_id`.
+@host("gui.window_get_title")
+pub extern fn gui_window_get_title(win_id: int) -> string
+
+/// Resize window `win_id` to `width` x `height` logical pixels.
+@host("gui.window_set_size")
+pub extern fn gui_window_set_size(win_id: int, width: int, height: int)
+
+/// Get the current width of window `win_id` in logical pixels.
+@host("gui.window_get_width")
+pub extern fn gui_window_get_width(win_id: int) -> int
+
+/// Get the current height of window `win_id` in logical pixels.
+@host("gui.window_get_height")
+pub extern fn gui_window_get_height(win_id: int) -> int
+
+/// Move window `win_id` to screen position `(x, y)`.
+@host("gui.window_set_position")
+pub extern fn gui_window_set_position(win_id: int, x: int, y: int)
+
+/// Make window `win_id` visible.
+@host("gui.window_show")
+pub extern fn gui_window_show(win_id: int)
+
+/// Hide window `win_id`.
+@host("gui.window_hide")
+pub extern fn gui_window_hide(win_id: int)
+
+/// Close window `win_id`.
+@host("gui.window_close")
+pub extern fn gui_window_close(win_id: int)
+
+/// Return whether window `win_id` is currently visible.
+@host("gui.window_is_visible")
+pub extern fn gui_window_is_visible(win_id: int) -> bool
+
+/// Set the root content widget of window `win_id` by raw widget handle.
+@host("gui.window_set_content")
+pub extern fn gui_window_set_content(win_id: int, widget_id: int)
+
+/// Register a callback invoked when window `win_id` closes.
+@host("gui.window_on_close")
+pub extern fn gui_window_on_close(win_id: int, handler: fn() -> void)
+
+/// Register a callback invoked when window `win_id` resizes with `(width, height)`.
+@host("gui.window_on_resize")
+pub extern fn gui_window_on_resize(win_id: int, handler: fn(int, int) -> void)
+
+// ============================================================================
+// Color
+// ============================================================================
+
+/// Clamp an 8-bit color channel to `[0, 255]`.
+fn color_clamp_channel(value: int) -> int {
+    if value < 0 {
+        return 0
+    }
+    if value > 255 {
+        return 255
+    }
+    return value
+}
+
+/// Format an 8-bit channel value (`0..=255`) as two lowercase hex digits.
+fn color_byte_to_hex(value: int) -> string {
+    let clamped = color_clamp_channel(value)
+    let hi = clamped / 16
+    let lo = clamped % 16
+    let digits = "0123456789abcdef"
+    return str_substring(digits, hi, hi + 1) + str_substring(digits, lo, lo + 1)
+}
+
+/// RGBA color value with 8-bit integer channels (`0..=255`).
+pub struct Color {
+    pub r: int,
+    pub g: int,
+    pub b: int,
+    pub a: int
+
+    /// Construct an opaque RGB color (`a = 255`).
+    pub fn rgb(r: int, g: int, b: int) -> Color {
+        return color_rgb(r, g, b)
+    }
+
+    /// Construct an RGBA color with explicit alpha (`0..=255`).
+    pub fn rgba(r: int, g: int, b: int, a: int) -> Color {
+        return color_rgba(r, g, b, a)
+    }
+
+    /// Format this color as `#rrggbb` when opaque, or `#rrggbbaa` when translucent.
+    pub fn to_hex(self) -> string {
+        let base = "#"
+            + color_byte_to_hex(self.r)
+            + color_byte_to_hex(self.g)
+            + color_byte_to_hex(self.b)
+        if color_clamp_channel(self.a) < 255 {
+            return base + color_byte_to_hex(self.a)
+        }
+        return base
+    }
+
+    /// Format this color as a CSS `rgba(r, g, b, a)` string.
+    pub fn to_css(self) -> string {
+        return "rgba("
+            + color_clamp_channel(self.r)
+            + ", "
+            + color_clamp_channel(self.g)
+            + ", "
+            + color_clamp_channel(self.b)
+            + ", "
+            + color_clamp_channel(self.a)
+            + ")"
+    }
+
+    /// Return a copy of this color with a replaced alpha channel (`0..=255`).
+    pub fn with_alpha(self, a: int) -> Color {
+        return color_rgba(self.r, self.g, self.b, a)
+    }
+}
+
+/// Construct an opaque RGB `Color` with channels clamped to `0..=255`.
+pub fn color_rgb(r: int, g: int, b: int) -> Color {
+    return Color {
+        r: color_clamp_channel(r),
+        g: color_clamp_channel(g),
+        b: color_clamp_channel(b),
+        a: 255
+    }
+}
+
+/// Construct an RGBA `Color` with channels clamped to `0..=255`.
+pub fn color_rgba(r: int, g: int, b: int, a: int) -> Color {
+    return Color {
+        r: color_clamp_channel(r),
+        g: color_clamp_channel(g),
+        b: color_clamp_channel(b),
+        a: color_clamp_channel(a)
+    }
+}
+
+/// Pure white (`#ffffff`).
+pub const COLOR_WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+/// Pure black (`#000000`).
+pub const COLOR_BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+/// Pure red (`#ff0000`).
+pub const COLOR_RED: Color = Color { r: 255, g: 0, b: 0, a: 255 }
+/// Pure green (`#00ff00`).
+pub const COLOR_GREEN: Color = Color { r: 0, g: 255, b: 0, a: 255 }
+/// Pure blue (`#0000ff`).
+pub const COLOR_BLUE: Color = Color { r: 0, g: 0, b: 255, a: 255 }
+/// Fully transparent black (`#00000000`).
+pub const COLOR_TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+
+// ============================================================================
+// Application
+// ============================================================================
+
+/// Backend-managed GUI application lifecycle handle.
+pub class App {
+    pub raw_handle: int
+
+    /// Create a new GUI application with `name`.
+    pub fn new(name: string) -> App {
+        return new_app(name)
+    }
+
+    /// Return the underlying opaque host application handle.
+    pub fn handle(self) -> int {
+        return self.raw_handle
+    }
+
+    /// Set the application icon from `path`.
+    pub fn set_icon(self, path: string) {
+        gui_app_set_icon(self.raw_handle, path)
+    }
+
+    /// Run the host GUI event loop until the application quits.
+    pub fn run(self) {
+        gui_app_run(self.raw_handle)
+    }
+
+    /// Request that the host GUI event loop quit.
+    pub fn quit(self) {
+        gui_app_quit(self.raw_handle)
+    }
+}
+
+/// Create a new GUI application backed by the active host.
+pub fn new_app(name: string) -> App {
+    return App { raw_handle: gui_app_new(name) }
+}
+
+// ============================================================================
+// Window
+// ============================================================================
+
+/// Backend-managed top-level application window.
+pub class Window {
+    pub raw_handle: int
+
+    /// Create a new window with `title`, `width`, and `height`.
+    pub fn new(title: string, width: int, height: int) -> Window {
+        return new_window(title, width, height)
+    }
+
+    /// Return the underlying opaque host window handle.
+    pub fn handle(self) -> int {
+        return self.raw_handle
+    }
+
+    /// Get the current window title.
+    pub fn title(self) -> string {
+        return gui_window_get_title(self.raw_handle)
+    }
+
+    /// Update the window title.
+    pub fn set_title(self, title: string) {
+        gui_window_set_title(self.raw_handle, title)
+    }
+
+    /// Get the current window width in logical pixels.
+    pub fn width(self) -> int {
+        return gui_window_get_width(self.raw_handle)
+    }
+
+    /// Get the current window height in logical pixels.
+    pub fn height(self) -> int {
+        return gui_window_get_height(self.raw_handle)
+    }
+
+    /// Get the current window size as a `(width, height)` tuple.
+    pub fn size(self) -> (int, int) {
+        return (gui_window_get_width(self.raw_handle), gui_window_get_height(self.raw_handle))
+    }
+
+    /// Resize the window to `width` x `height` logical pixels.
+    pub fn set_size(self, width: int, height: int) {
+        gui_window_set_size(self.raw_handle, width, height)
+    }
+
+    /// Move the window to screen coordinates `(x, y)`.
+    pub fn set_position(self, x: int, y: int) {
+        gui_window_set_position(self.raw_handle, x, y)
+    }
+
+    /// Show the window.
+    pub fn show(self) {
+        gui_window_show(self.raw_handle)
+    }
+
+    /// Hide the window without closing it.
+    pub fn hide(self) {
+        gui_window_hide(self.raw_handle)
+    }
+
+    /// Close the window.
+    pub fn close(self) {
+        gui_window_close(self.raw_handle)
+    }
+
+    /// Return whether the window is currently visible.
+    pub fn is_visible(self) -> bool {
+        return gui_window_is_visible(self.raw_handle)
+    }
+
+    /// Set the root content widget by its raw widget handle.
+    pub fn set_content(self, widget_handle: int) {
+        gui_window_set_content(self.raw_handle, widget_handle)
+    }
+
+    /// Set the root content widget using any `Widget` implementation.
+    pub fn set_content_widget(self, widget: Widget) {
+        gui_window_set_content(self.raw_handle, widget.handle())
+    }
+
+    /// Register a callback invoked when the window is closed.
+    pub fn on_close(self, handler: fn() -> void) {
+        gui_window_on_close(self.raw_handle, handler)
+    }
+
+    /// Register a callback invoked when the window is resized with `(width, height)`.
+    pub fn on_resize(self, handler: fn(int, int) -> void) {
+        gui_window_on_resize(self.raw_handle, handler)
+    }
+}
+
+/// Create a new top-level GUI window backed by the active host.
+pub fn new_window(title: string, width: int, height: int) -> Window {
+    return Window { raw_handle: gui_window_new(title, width, height) }
+}

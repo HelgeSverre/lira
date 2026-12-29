@@ -179,14 +179,17 @@ impl CodeGenerator {
 
         let mut total = 0;
         for (index, slot) in ordered_slots.iter().enumerate() {
+            let expected = explicit
+                .get(index)
+                .and_then(|param| self.interface_adapted_type_expr(Some(&param.type_ann), None));
             match slot {
                 Some(argument) => {
-                    self.generate_call_argument(&argument.value);
+                    self.generate_call_argument_as(&argument.value, expected.as_ref());
                     total += 1;
                 }
                 None => {
                     if let Some((_, default)) = defaults.iter().find(|(i, _)| *i == index) {
-                        self.generate_call_argument(default);
+                        self.generate_call_argument_as(default, expected.as_ref());
                         total += 1;
                     }
                 }
@@ -196,7 +199,9 @@ impl CodeGenerator {
         // free-function call path.
         for (param_index, default_expr) in &defaults {
             if *param_index >= ordered_slots.len() && *param_index < explicit.len() {
-                self.generate_call_argument(default_expr);
+                let expected =
+                    self.interface_adapted_type_expr(Some(&explicit[*param_index].type_ann), None);
+                self.generate_call_argument_as(default_expr, expected.as_ref());
                 total += 1;
             }
         }
@@ -243,8 +248,12 @@ impl CodeGenerator {
                 self.emit_opcode(Opcode::ArrayLen);
             }
             "push" if args.len() == 1 => {
+                let expected_element = match receiver_ty {
+                    Type::Array(inner) => Some(inner.as_ref().clone()),
+                    _ => None,
+                };
                 self.generate_expression(object);
-                self.generate_call_argument(&args[0].value);
+                self.generate_call_argument_as(&args[0].value, expected_element.as_ref());
                 self.emit_opcode(Opcode::ArrayPush);
                 self.emit_void_value();
             }

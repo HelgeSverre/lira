@@ -1,0 +1,1006 @@
+// Lira Standard Library - GUI Widgets Module
+// Backend-agnostic widget hierarchy backed by `@host("gui.*")` FFI.
+//
+// Desktop backends, headless test hosts, and HelgeOS (`libgui`) all plug into
+// the same minimal host widget ABI declared below.
+//
+// Usage:
+//   import gui.widgets
+//   import std.gui.widgets
+
+// ============================================================================
+// Host FFI Surface (Widgets)
+// ============================================================================
+
+/// Create a host widget of the given canonical kind (e.g. `"vbox"`, `"label"`,
+/// `"button"`) and return its opaque integer handle.
+@host("gui.widget_create")
+pub extern fn gui_widget_create(kind: string) -> int
+
+/// Destroy a host widget and release its backend resources.
+@host("gui.widget_destroy")
+pub extern fn gui_widget_destroy(id: int)
+
+/// Append `child_id` as a child of container widget `parent_id`.
+@host("gui.widget_add_child")
+pub extern fn gui_widget_add_child(parent_id: int, child_id: int)
+
+/// Remove `child_id` from container widget `parent_id`.
+@host("gui.widget_remove_child")
+pub extern fn gui_widget_remove_child(parent_id: int, child_id: int)
+
+/// Remove all children from container widget `parent_id`.
+@host("gui.widget_clear_children")
+pub extern fn gui_widget_clear_children(parent_id: int)
+
+/// Set a string property on widget `id`.
+@host("gui.widget_set_str_prop")
+pub extern fn gui_widget_set_str_prop(id: int, key: string, value: string)
+
+/// Get a string property from widget `id`.
+@host("gui.widget_get_str_prop")
+pub extern fn gui_widget_get_str_prop(id: int, key: string) -> string
+
+/// Set an integer property on widget `id`.
+@host("gui.widget_set_int_prop")
+pub extern fn gui_widget_set_int_prop(id: int, key: string, value: int)
+
+/// Get an integer property from widget `id`.
+@host("gui.widget_get_int_prop")
+pub extern fn gui_widget_get_int_prop(id: int, key: string) -> int
+
+/// Set a floating-point property on widget `id`.
+@host("gui.widget_set_float_prop")
+pub extern fn gui_widget_set_float_prop(id: int, key: string, value: float)
+
+/// Get a floating-point property from widget `id`.
+@host("gui.widget_get_float_prop")
+pub extern fn gui_widget_get_float_prop(id: int, key: string) -> float
+
+/// Set a boolean property on widget `id`.
+@host("gui.widget_set_bool_prop")
+pub extern fn gui_widget_set_bool_prop(id: int, key: string, value: bool)
+
+/// Get a boolean property from widget `id`.
+@host("gui.widget_get_bool_prop")
+pub extern fn gui_widget_get_bool_prop(id: int, key: string) -> bool
+
+/// Set a style entry (`key` -> `value`) on widget `id`.
+@host("gui.widget_set_style")
+pub extern fn gui_widget_set_style(id: int, key: string, value: string)
+
+/// Register a zero-argument event handler (e.g. `"click"`, `"submit"`, `"focus"`) on widget `id`.
+@host("gui.widget_on_event")
+pub extern fn gui_widget_on_event(id: int, event: string, handler: fn() -> void)
+
+/// Register a string-payload event handler (e.g. `"change"` on `TextField`) on widget `id`.
+@host("gui.widget_on_str_event")
+pub extern fn gui_widget_on_str_event(id: int, event: string, handler: fn(string) -> void)
+
+/// Register a boolean-payload event handler (e.g. `"change"` on `Checkbox`) on widget `id`.
+@host("gui.widget_on_bool_event")
+pub extern fn gui_widget_on_bool_event(id: int, event: string, handler: fn(bool) -> void)
+
+/// Register a float-payload event handler (e.g. `"change"` on `Slider`) on widget `id`.
+@host("gui.widget_on_float_event")
+pub extern fn gui_widget_on_float_event(id: int, event: string, handler: fn(float) -> void)
+
+/// Request keyboard focus for widget `id`.
+@host("gui.widget_focus")
+pub extern fn gui_widget_focus(id: int)
+
+/// Release keyboard focus from widget `id`.
+@host("gui.widget_blur")
+pub extern fn gui_widget_blur(id: int)
+
+// ============================================================================
+// Widget Interface & Base Classes
+// ============================================================================
+
+/// Common interface satisfied by all GUI widgets.
+pub interface Widget {
+    fn handle(self) -> int
+    fn id(self) -> string
+    fn set_id(self, id: string)
+    fn visible(self) -> bool
+    fn set_visible(self, visible: bool)
+    fn enabled(self) -> bool
+    fn set_enabled(self, enabled: bool)
+    fn focus(self)
+    fn blur(self)
+}
+
+/// Base class providing common host-backed widget state, properties, styles,
+/// and event registration shared by every concrete widget class.
+pub class BaseWidget : Widget {
+    pub raw_handle: int
+
+    /// Return the underlying opaque host widget handle.
+    pub fn handle(self) -> int {
+        return self.raw_handle
+    }
+
+    /// Get the widget's logical identifier (`"id"` property).
+    pub fn id(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "id")
+    }
+
+    /// Set the widget's logical identifier (`"id"` property).
+    pub fn set_id(self, id: string) {
+        gui_widget_set_str_prop(self.raw_handle, "id", id)
+    }
+
+    /// Return whether the widget is currently visible.
+    pub fn visible(self) -> bool {
+        return gui_widget_get_bool_prop(self.raw_handle, "visible")
+    }
+
+    /// Set whether the widget is visible.
+    pub fn set_visible(self, visible: bool) {
+        gui_widget_set_bool_prop(self.raw_handle, "visible", visible)
+    }
+
+    /// Return whether the widget is enabled for user interaction.
+    pub fn enabled(self) -> bool {
+        return gui_widget_get_bool_prop(self.raw_handle, "enabled")
+    }
+
+    /// Set whether the widget is enabled for user interaction.
+    pub fn set_enabled(self, enabled: bool) {
+        gui_widget_set_bool_prop(self.raw_handle, "enabled", enabled)
+    }
+
+    /// Request keyboard focus for this widget.
+    pub fn focus(self) {
+        gui_widget_focus(self.raw_handle)
+    }
+
+    /// Release keyboard focus from this widget.
+    pub fn blur(self) {
+        gui_widget_blur(self.raw_handle)
+    }
+
+    /// Destroy the underlying host widget.
+    pub fn destroy(self) {
+        gui_widget_destroy(self.raw_handle)
+    }
+
+    /// Set a style entry (`key` -> `value`) on this widget.
+    pub fn set_style(self, key: string, value: string) {
+        gui_widget_set_style(self.raw_handle, key, value)
+    }
+
+    /// Set a string property directly on this widget.
+    pub fn set_str_prop(self, key: string, value: string) {
+        gui_widget_set_str_prop(self.raw_handle, key, value)
+    }
+
+    /// Get a string property directly from this widget.
+    pub fn get_str_prop(self, key: string) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, key)
+    }
+
+    /// Set an integer property directly on this widget.
+    pub fn set_int_prop(self, key: string, value: int) {
+        gui_widget_set_int_prop(self.raw_handle, key, value)
+    }
+
+    /// Get an integer property directly from this widget.
+    pub fn get_int_prop(self, key: string) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, key)
+    }
+
+    /// Set a floating-point property directly on this widget.
+    pub fn set_float_prop(self, key: string, value: float) {
+        gui_widget_set_float_prop(self.raw_handle, key, value)
+    }
+
+    /// Get a floating-point property directly from this widget.
+    pub fn get_float_prop(self, key: string) -> float {
+        return gui_widget_get_float_prop(self.raw_handle, key)
+    }
+
+    /// Set a boolean property directly on this widget.
+    pub fn set_bool_prop(self, key: string, value: bool) {
+        gui_widget_set_bool_prop(self.raw_handle, key, value)
+    }
+
+    /// Get a boolean property directly from this widget.
+    pub fn get_bool_prop(self, key: string) -> bool {
+        return gui_widget_get_bool_prop(self.raw_handle, key)
+    }
+
+    /// Register a zero-argument event callback for `event`.
+    pub fn on_event(self, event: string, handler: fn() -> void) {
+        gui_widget_on_event(self.raw_handle, event, handler)
+    }
+
+    /// Register a string-payload event callback for `event`.
+    pub fn on_str_event(self, event: string, handler: fn(string) -> void) {
+        gui_widget_on_str_event(self.raw_handle, event, handler)
+    }
+
+    /// Register a boolean-payload event callback for `event`.
+    pub fn on_bool_event(self, event: string, handler: fn(bool) -> void) {
+        gui_widget_on_bool_event(self.raw_handle, event, handler)
+    }
+
+    /// Register a float-payload event callback for `event`.
+    pub fn on_float_event(self, event: string, handler: fn(float) -> void) {
+        gui_widget_on_float_event(self.raw_handle, event, handler)
+    }
+
+    /// Set the explicit widget width in logical pixels.
+    pub fn set_width(self, width: int) {
+        gui_widget_set_int_prop(self.raw_handle, "width", width)
+    }
+
+    /// Set the explicit widget height in logical pixels.
+    pub fn set_height(self, height: int) {
+        gui_widget_set_int_prop(self.raw_handle, "height", height)
+    }
+
+    /// Set widget opacity (`0.0` transparent to `1.0` opaque).
+    pub fn set_opacity(self, opacity: float) {
+        gui_widget_set_float_prop(self.raw_handle, "opacity", opacity)
+    }
+
+    /// Register a callback invoked when this widget gains focus.
+    pub fn on_focus(self, handler: fn() -> void) {
+        gui_widget_on_event(self.raw_handle, "focus", handler)
+    }
+
+    /// Register a callback invoked when this widget loses focus.
+    pub fn on_blur(self, handler: fn() -> void) {
+        gui_widget_on_event(self.raw_handle, "blur", handler)
+    }
+}
+
+/// Base class for layout container widgets that hold child widgets.
+pub class ContainerWidget extends BaseWidget : Widget {
+    /// Append a child widget implementing `Widget`.
+    pub fn add_child(self, child: Widget) {
+        gui_widget_add_child(self.raw_handle, child.handle())
+    }
+
+    /// Append a child widget by its raw handle.
+    pub fn add_child_id(self, child_id: int) {
+        gui_widget_add_child(self.raw_handle, child_id)
+    }
+
+    /// Remove a child widget implementing `Widget`.
+    pub fn remove_child(self, child: Widget) {
+        gui_widget_remove_child(self.raw_handle, child.handle())
+    }
+
+    /// Remove a child widget by its raw handle.
+    pub fn remove_child_id(self, child_id: int) {
+        gui_widget_remove_child(self.raw_handle, child_id)
+    }
+
+    /// Remove all child widgets from this container.
+    pub fn clear_children(self) {
+        gui_widget_clear_children(self.raw_handle)
+    }
+
+    /// Get uniform inner padding in logical pixels.
+    pub fn padding(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "padding")
+    }
+
+    /// Set uniform inner padding in logical pixels.
+    pub fn set_padding(self, padding: int) {
+        gui_widget_set_int_prop(self.raw_handle, "padding", padding)
+    }
+}
+
+// ============================================================================
+// Layout Widgets
+// ============================================================================
+
+/// Vertical box layout container stacking children top-to-bottom.
+pub class VBox extends ContainerWidget : Widget {
+    /// Create a new `VBox` container.
+    pub fn new() -> VBox {
+        return vbox()
+    }
+
+    /// Get spacing between children in logical pixels.
+    pub fn spacing(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "spacing")
+    }
+
+    /// Set spacing between children in logical pixels.
+    pub fn set_spacing(self, spacing: int) {
+        gui_widget_set_int_prop(self.raw_handle, "spacing", spacing)
+    }
+
+    /// Get cross-axis alignment (`"start"`, `"center"`, `"end"`, `"stretch"`).
+    pub fn align(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "align")
+    }
+
+    /// Set cross-axis alignment (`"start"`, `"center"`, `"end"`, `"stretch"`).
+    pub fn set_align(self, align: string) {
+        gui_widget_set_str_prop(self.raw_handle, "align", align)
+    }
+
+    /// Get main-axis justification (`"start"`, `"center"`, `"end"`, `"space-between"`, ...).
+    pub fn justify(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "justify")
+    }
+
+    /// Set main-axis justification (`"start"`, `"center"`, `"end"`, `"space-between"`, ...).
+    pub fn set_justify(self, justify: string) {
+        gui_widget_set_str_prop(self.raw_handle, "justify", justify)
+    }
+}
+
+/// Create a new vertical box container (`"vbox"`).
+pub fn vbox() -> VBox {
+    return VBox { raw_handle: gui_widget_create("vbox") }
+}
+
+/// Horizontal box layout container arranging children left-to-right.
+pub class HBox extends ContainerWidget : Widget {
+    /// Create a new `HBox` container.
+    pub fn new() -> HBox {
+        return hbox()
+    }
+
+    /// Get spacing between children in logical pixels.
+    pub fn spacing(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "spacing")
+    }
+
+    /// Set spacing between children in logical pixels.
+    pub fn set_spacing(self, spacing: int) {
+        gui_widget_set_int_prop(self.raw_handle, "spacing", spacing)
+    }
+
+    /// Get cross-axis alignment (`"start"`, `"center"`, `"end"`, `"stretch"`).
+    pub fn align(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "align")
+    }
+
+    /// Set cross-axis alignment (`"start"`, `"center"`, `"end"`, `"stretch"`).
+    pub fn set_align(self, align: string) {
+        gui_widget_set_str_prop(self.raw_handle, "align", align)
+    }
+
+    /// Get main-axis justification (`"start"`, `"center"`, `"end"`, `"space-between"`, ...).
+    pub fn justify(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "justify")
+    }
+
+    /// Set main-axis justification (`"start"`, `"center"`, `"end"`, `"space-between"`, ...).
+    pub fn set_justify(self, justify: string) {
+        gui_widget_set_str_prop(self.raw_handle, "justify", justify)
+    }
+}
+
+/// Create a new horizontal box container (`"hbox"`).
+pub fn hbox() -> HBox {
+    return HBox { raw_handle: gui_widget_create("hbox") }
+}
+
+/// Grid layout container arranging children across columns and rows.
+pub class Grid extends ContainerWidget : Widget {
+    /// Create a new `Grid` with the given column count.
+    pub fn new(columns: int) -> Grid {
+        return grid(columns)
+    }
+
+    /// Get the number of columns.
+    pub fn columns(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "columns")
+    }
+
+    /// Set the number of columns.
+    pub fn set_columns(self, columns: int) {
+        gui_widget_set_int_prop(self.raw_handle, "columns", columns)
+    }
+
+    /// Get the vertical gap between rows in logical pixels.
+    pub fn row_gap(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "row_gap")
+    }
+
+    /// Set the vertical gap between rows in logical pixels.
+    pub fn set_row_gap(self, gap: int) {
+        gui_widget_set_int_prop(self.raw_handle, "row_gap", gap)
+    }
+
+    /// Get the horizontal gap between columns in logical pixels.
+    pub fn column_gap(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "column_gap")
+    }
+
+    /// Set the horizontal gap between columns in logical pixels.
+    pub fn set_column_gap(self, gap: int) {
+        gui_widget_set_int_prop(self.raw_handle, "column_gap", gap)
+    }
+}
+
+/// Create a new grid layout container (`"grid"`) initialized with `columns`.
+pub fn grid(columns: int) -> Grid {
+    let id = gui_widget_create("grid")
+    gui_widget_set_int_prop(id, "columns", columns)
+    return Grid { raw_handle: id }
+}
+
+/// Scrollable viewport container.
+pub class ScrollView extends ContainerWidget : Widget {
+    /// Create a new `ScrollView` container.
+    pub fn new() -> ScrollView {
+        return scroll_view()
+    }
+
+    /// Get scroll direction (`"vertical"`, `"horizontal"`, or `"both"`).
+    pub fn direction(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "direction")
+    }
+
+    /// Set scroll direction (`"vertical"`, `"horizontal"`, or `"both"`).
+    pub fn set_direction(self, direction: string) {
+        gui_widget_set_str_prop(self.raw_handle, "direction", direction)
+    }
+
+    /// Get the current horizontal scroll offset in logical pixels.
+    pub fn scroll_x(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "scroll_x")
+    }
+
+    /// Get the current vertical scroll offset in logical pixels.
+    pub fn scroll_y(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "scroll_y")
+    }
+
+    /// Get the current scroll position as `(x, y)`.
+    pub fn scroll_position(self) -> (int, int) {
+        return (self.scroll_x(), self.scroll_y())
+    }
+
+    /// Scroll to `(x, y)` in logical pixels.
+    pub fn scroll_to(self, x: int, y: int) {
+        gui_widget_set_int_prop(self.raw_handle, "scroll_x", x)
+        gui_widget_set_int_prop(self.raw_handle, "scroll_y", y)
+    }
+}
+
+/// Create a new scrollable container (`"scroll_view"`).
+pub fn scroll_view() -> ScrollView {
+    return ScrollView { raw_handle: gui_widget_create("scroll_view") }
+}
+
+/// Framed container panel for grouping related UI controls.
+pub class Panel extends ContainerWidget : Widget {
+    /// Create a new `Panel` container.
+    pub fn new() -> Panel {
+        return panel()
+    }
+
+    /// Get the panel title.
+    pub fn title(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "title")
+    }
+
+    /// Set the panel title.
+    pub fn set_title(self, title: string) {
+        gui_widget_set_str_prop(self.raw_handle, "title", title)
+    }
+}
+
+/// Create a new panel container (`"panel"`).
+pub fn panel() -> Panel {
+    return Panel { raw_handle: gui_widget_create("panel") }
+}
+
+/// Elevated card surface container.
+pub class Card extends ContainerWidget : Widget {
+    /// Create a new `Card` container.
+    pub fn new() -> Card {
+        return card()
+    }
+
+    /// Get the card title.
+    pub fn title(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "title")
+    }
+
+    /// Set the card title.
+    pub fn set_title(self, title: string) {
+        gui_widget_set_str_prop(self.raw_handle, "title", title)
+    }
+
+    /// Get the card shadow elevation level.
+    pub fn elevation(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "elevation")
+    }
+
+    /// Set the card shadow elevation level.
+    pub fn set_elevation(self, elevation: int) {
+        gui_widget_set_int_prop(self.raw_handle, "elevation", elevation)
+    }
+}
+
+/// Create a new card container (`"card"`).
+pub fn card() -> Card {
+    return Card { raw_handle: gui_widget_create("card") }
+}
+
+/// Flexible or fixed-size empty spacing element.
+pub class Spacer extends BaseWidget : Widget {
+    /// Create a new `Spacer` widget.
+    pub fn new() -> Spacer {
+        return spacer()
+    }
+
+    /// Get the fixed spacer size in logical pixels (`0` means flexible).
+    pub fn size(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "size")
+    }
+
+    /// Set the fixed spacer size in logical pixels (`0` means flexible).
+    pub fn set_size(self, size: int) {
+        gui_widget_set_int_prop(self.raw_handle, "size", size)
+    }
+}
+
+/// Create a new spacer widget (`"spacer"`).
+pub fn spacer() -> Spacer {
+    return Spacer { raw_handle: gui_widget_create("spacer") }
+}
+
+/// Visual separator rule between sections.
+pub class Divider extends BaseWidget : Widget {
+    /// Create a new `Divider` widget.
+    pub fn new() -> Divider {
+        return divider()
+    }
+
+    /// Get divider orientation (`"horizontal"` or `"vertical"`).
+    pub fn orientation(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "orientation")
+    }
+
+    /// Set divider orientation (`"horizontal"` or `"vertical"`).
+    pub fn set_orientation(self, orientation: string) {
+        gui_widget_set_str_prop(self.raw_handle, "orientation", orientation)
+    }
+
+    /// Get divider line thickness in logical pixels.
+    pub fn thickness(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "thickness")
+    }
+
+    /// Set divider line thickness in logical pixels.
+    pub fn set_thickness(self, thickness: int) {
+        gui_widget_set_int_prop(self.raw_handle, "thickness", thickness)
+    }
+}
+
+/// Create a new divider widget (`"divider"`).
+pub fn divider() -> Divider {
+    return Divider { raw_handle: gui_widget_create("divider") }
+}
+
+/// Layered Z-axis overlay container stacking children on top of one another.
+pub class Overlay extends ContainerWidget : Widget {
+    /// Create a new `Overlay` container.
+    pub fn new() -> Overlay {
+        return overlay()
+    }
+
+    /// Get child alignment within the overlay (e.g. `"center"`, `"top-start"`).
+    pub fn alignment(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "alignment")
+    }
+
+    /// Set child alignment within the overlay (e.g. `"center"`, `"top-start"`).
+    pub fn set_alignment(self, alignment: string) {
+        gui_widget_set_str_prop(self.raw_handle, "alignment", alignment)
+    }
+}
+
+/// Create a new overlay container (`"overlay"`).
+pub fn overlay() -> Overlay {
+    return Overlay { raw_handle: gui_widget_create("overlay") }
+}
+
+/// Modal dialog overlay container.
+pub class Modal extends ContainerWidget : Widget {
+    /// Create a new `Modal` container.
+    pub fn new() -> Modal {
+        return modal()
+    }
+
+    /// Return whether the modal is currently open.
+    pub fn is_open(self) -> bool {
+        return gui_widget_get_bool_prop(self.raw_handle, "open")
+    }
+
+    /// Open or close the modal.
+    pub fn set_open(self, open: bool) {
+        gui_widget_set_bool_prop(self.raw_handle, "open", open)
+    }
+
+    /// Get the modal title.
+    pub fn title(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "title")
+    }
+
+    /// Set the modal title.
+    pub fn set_title(self, title: string) {
+        gui_widget_set_str_prop(self.raw_handle, "title", title)
+    }
+
+    /// Register a callback invoked when the modal requests closing.
+    pub fn on_close(self, handler: fn() -> void) {
+        gui_widget_on_event(self.raw_handle, "close", handler)
+    }
+}
+
+/// Create a new modal container (`"modal"`).
+pub fn modal() -> Modal {
+    return Modal { raw_handle: gui_widget_create("modal") }
+}
+
+/// Logical grouping container without visual chrome (also target for `@fragment`).
+pub class Fragment extends ContainerWidget : Widget {
+    /// Create a new `Fragment` container.
+    pub fn new() -> Fragment {
+        return fragment()
+    }
+}
+
+/// Create a new fragment container (`"fragment"`).
+pub fn fragment() -> Fragment {
+    return Fragment { raw_handle: gui_widget_create("fragment") }
+}
+
+// ============================================================================
+// Display Widgets
+// ============================================================================
+
+/// Text display widget.
+pub class Label extends BaseWidget : Widget {
+    /// Create a new `Label` initialized with `text`.
+    pub fn new(text: string) -> Label {
+        return label(text)
+    }
+
+    /// Get the label text.
+    pub fn text(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "text")
+    }
+
+    /// Update the label text.
+    pub fn set_text(self, text: string) {
+        gui_widget_set_str_prop(self.raw_handle, "text", text)
+    }
+
+    /// Get the label font size in logical pixels.
+    pub fn font_size(self) -> int {
+        return gui_widget_get_int_prop(self.raw_handle, "font_size")
+    }
+
+    /// Set the label font size in logical pixels.
+    pub fn set_font_size(self, size: int) {
+        gui_widget_set_int_prop(self.raw_handle, "font_size", size)
+    }
+
+    /// Set the label text color as a CSS/hex string (e.g. `"#333333"` or `color.to_hex()`).
+    pub fn set_color(self, color: string) {
+        gui_widget_set_style(self.raw_handle, "color", color)
+    }
+}
+
+/// Create a new label widget (`"label"`) initialized with `text`.
+pub fn label(text: string) -> Label {
+    let id = gui_widget_create("label")
+    gui_widget_set_str_prop(id, "text", text)
+    return Label { raw_handle: id }
+}
+
+/// Image display widget.
+pub class Image extends BaseWidget : Widget {
+    /// Create a new `Image` initialized with source path or URL `src`.
+    pub fn new(src: string) -> Image {
+        return image(src)
+    }
+
+    /// Get the image source path or URL.
+    pub fn source(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "src")
+    }
+
+    /// Set the image source path or URL.
+    pub fn set_source(self, path: string) {
+        gui_widget_set_str_prop(self.raw_handle, "src", path)
+    }
+
+    /// Get the image accessibility alt text.
+    pub fn alt(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "alt")
+    }
+
+    /// Set the image accessibility alt text.
+    pub fn set_alt(self, alt: string) {
+        gui_widget_set_str_prop(self.raw_handle, "alt", alt)
+    }
+
+    /// Get the image scaling fit mode (`"contain"`, `"cover"`, `"fill"`, `"none"`).
+    pub fn fit(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "fit")
+    }
+
+    /// Set the image scaling fit mode (`"contain"`, `"cover"`, `"fill"`, `"none"`).
+    pub fn set_fit(self, fit: string) {
+        gui_widget_set_str_prop(self.raw_handle, "fit", fit)
+    }
+}
+
+/// Create a new image widget (`"image"`) initialized with `src`.
+pub fn image(src: string) -> Image {
+    let id = gui_widget_create("image")
+    gui_widget_set_str_prop(id, "src", src)
+    return Image { raw_handle: id }
+}
+
+/// Linear progress indicator widget (`0.0` to `1.0` by default).
+pub class ProgressBar extends BaseWidget : Widget {
+    /// Create a new `ProgressBar` widget.
+    pub fn new() -> ProgressBar {
+        return progress_bar()
+    }
+
+    /// Get the current progress value.
+    pub fn value(self) -> float {
+        return gui_widget_get_float_prop(self.raw_handle, "value")
+    }
+
+    /// Set the current progress value.
+    pub fn set_value(self, value: float) {
+        gui_widget_set_float_prop(self.raw_handle, "value", value)
+    }
+
+    /// Get the minimum progress bound.
+    pub fn min(self) -> float {
+        return gui_widget_get_float_prop(self.raw_handle, "min")
+    }
+
+    /// Set the minimum progress bound.
+    pub fn set_min(self, min: float) {
+        gui_widget_set_float_prop(self.raw_handle, "min", min)
+    }
+
+    /// Get the maximum progress bound.
+    pub fn max(self) -> float {
+        return gui_widget_get_float_prop(self.raw_handle, "max")
+    }
+
+    /// Set the maximum progress bound.
+    pub fn set_max(self, max: float) {
+        gui_widget_set_float_prop(self.raw_handle, "max", max)
+    }
+
+    /// Return whether the progress bar is in indeterminate (busy) mode.
+    pub fn indeterminate(self) -> bool {
+        return gui_widget_get_bool_prop(self.raw_handle, "indeterminate")
+    }
+
+    /// Set whether the progress bar is in indeterminate (busy) mode.
+    pub fn set_indeterminate(self, indeterminate: bool) {
+        gui_widget_set_bool_prop(self.raw_handle, "indeterminate", indeterminate)
+    }
+}
+
+/// Create a new progress bar widget (`"progress_bar"`).
+pub fn progress_bar() -> ProgressBar {
+    let id = gui_widget_create("progress_bar")
+    gui_widget_set_float_prop(id, "min", 0.0)
+    gui_widget_set_float_prop(id, "max", 1.0)
+    gui_widget_set_float_prop(id, "value", 0.0)
+    return ProgressBar { raw_handle: id }
+}
+
+// ============================================================================
+// Input Widgets
+// ============================================================================
+
+/// Clickable push button widget.
+pub class Button extends BaseWidget : Widget {
+    /// Create a new `Button` initialized with `text`.
+    pub fn new(text: string) -> Button {
+        return button(text)
+    }
+
+    /// Get the button caption text.
+    pub fn text(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "text")
+    }
+
+    /// Update the button caption text.
+    pub fn set_text(self, text: string) {
+        gui_widget_set_str_prop(self.raw_handle, "text", text)
+    }
+
+    /// Get the visual button variant (`"primary"`, `"secondary"`, `"outline"`, ...).
+    pub fn variant(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "variant")
+    }
+
+    /// Set the visual button variant (`"primary"`, `"secondary"`, `"outline"`, ...).
+    pub fn set_variant(self, variant: string) {
+        gui_widget_set_str_prop(self.raw_handle, "variant", variant)
+    }
+
+    /// Register a callback invoked when the button is clicked (`"click"` event).
+    pub fn on_click(self, handler: fn() -> void) {
+        gui_widget_on_event(self.raw_handle, "click", handler)
+    }
+}
+
+/// Create a new button widget (`"button"`) initialized with `text`.
+pub fn button(text: string) -> Button {
+    let id = gui_widget_create("button")
+    gui_widget_set_str_prop(id, "text", text)
+    return Button { raw_handle: id }
+}
+
+/// Single-line text input widget.
+pub class TextField extends BaseWidget : Widget {
+    /// Create a new empty `TextField` widget.
+    pub fn new() -> TextField {
+        return text_field()
+    }
+
+    /// Get the current text value.
+    pub fn text(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "text")
+    }
+
+    /// Set the current text value.
+    pub fn set_text(self, text: string) {
+        gui_widget_set_str_prop(self.raw_handle, "text", text)
+    }
+
+    /// Get the placeholder text displayed when empty.
+    pub fn placeholder(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "placeholder")
+    }
+
+    /// Set the placeholder text displayed when empty.
+    pub fn set_placeholder(self, placeholder: string) {
+        gui_widget_set_str_prop(self.raw_handle, "placeholder", placeholder)
+    }
+
+    /// Return whether the text field is read-only.
+    pub fn readonly(self) -> bool {
+        return gui_widget_get_bool_prop(self.raw_handle, "readonly")
+    }
+
+    /// Set whether the text field is read-only.
+    pub fn set_readonly(self, readonly: bool) {
+        gui_widget_set_bool_prop(self.raw_handle, "readonly", readonly)
+    }
+
+    /// Register a callback invoked when the text changes (`"change"` event).
+    pub fn on_change(self, handler: fn(string) -> void) {
+        gui_widget_on_str_event(self.raw_handle, "change", handler)
+    }
+
+    /// Register a callback invoked when the user submits the input (`"submit"` event).
+    pub fn on_submit(self, handler: fn() -> void) {
+        gui_widget_on_event(self.raw_handle, "submit", handler)
+    }
+}
+
+/// Create a new text field widget (`"text_field"`).
+pub fn text_field() -> TextField {
+    return TextField { raw_handle: gui_widget_create("text_field") }
+}
+
+/// Boolean toggle checkbox widget with a text label.
+pub class Checkbox extends BaseWidget : Widget {
+    /// Create a new `Checkbox` initialized with `label`.
+    pub fn new(label: string) -> Checkbox {
+        return checkbox(label)
+    }
+
+    /// Get the checkbox label text.
+    pub fn label(self) -> string {
+        return gui_widget_get_str_prop(self.raw_handle, "label")
+    }
+
+    /// Set the checkbox label text.
+    pub fn set_label(self, label: string) {
+        gui_widget_set_str_prop(self.raw_handle, "label", label)
+    }
+
+    /// Return whether the checkbox is checked.
+    pub fn checked(self) -> bool {
+        return gui_widget_get_bool_prop(self.raw_handle, "checked")
+    }
+
+    /// Set whether the checkbox is checked.
+    pub fn set_checked(self, checked: bool) {
+        gui_widget_set_bool_prop(self.raw_handle, "checked", checked)
+    }
+
+    /// Register a callback invoked when checked state changes (`"change"` event).
+    pub fn on_change(self, handler: fn(bool) -> void) {
+        gui_widget_on_bool_event(self.raw_handle, "change", handler)
+    }
+}
+
+/// Create a new checkbox widget (`"checkbox"`) initialized with `label`.
+pub fn checkbox(label: string) -> Checkbox {
+    let id = gui_widget_create("checkbox")
+    gui_widget_set_str_prop(id, "label", label)
+    gui_widget_set_bool_prop(id, "checked", false)
+    return Checkbox { raw_handle: id }
+}
+
+/// Numeric range slider widget.
+pub class Slider extends BaseWidget : Widget {
+    /// Create a new `Slider` spanning `[min, max]`.
+    pub fn new(min: float, max: float) -> Slider {
+        return slider(min, max)
+    }
+
+    /// Get the minimum slider value.
+    pub fn min(self) -> float {
+        return gui_widget_get_float_prop(self.raw_handle, "min")
+    }
+
+    /// Set the minimum slider value.
+    pub fn set_min(self, min: float) {
+        gui_widget_set_float_prop(self.raw_handle, "min", min)
+    }
+
+    /// Get the maximum slider value.
+    pub fn max(self) -> float {
+        return gui_widget_get_float_prop(self.raw_handle, "max")
+    }
+
+    /// Set the maximum slider value.
+    pub fn set_max(self, max: float) {
+        gui_widget_set_float_prop(self.raw_handle, "max", max)
+    }
+
+    /// Get the slider step increment.
+    pub fn step(self) -> float {
+        return gui_widget_get_float_prop(self.raw_handle, "step")
+    }
+
+    /// Set the slider step increment.
+    pub fn set_step(self, step: float) {
+        gui_widget_set_float_prop(self.raw_handle, "step", step)
+    }
+
+    /// Get the current slider value.
+    pub fn value(self) -> float {
+        return gui_widget_get_float_prop(self.raw_handle, "value")
+    }
+
+    /// Set the current slider value.
+    pub fn set_value(self, value: float) {
+        gui_widget_set_float_prop(self.raw_handle, "value", value)
+    }
+
+    /// Register a callback invoked when the slider value changes (`"change"` event).
+    pub fn on_change(self, handler: fn(float) -> void) {
+        gui_widget_on_float_event(self.raw_handle, "change", handler)
+    }
+}
+
+/// Create a new slider widget (`"slider"`) initialized to `[min, max]` with value `min`.
+pub fn slider(min: float, max: float) -> Slider {
+    let id = gui_widget_create("slider")
+    gui_widget_set_float_prop(id, "min", min)
+    gui_widget_set_float_prop(id, "max", max)
+    gui_widget_set_float_prop(id, "value", min)
+    return Slider { raw_handle: id }
+}
