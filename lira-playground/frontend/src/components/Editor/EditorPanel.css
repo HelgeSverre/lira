@@ -8,3 +8,40 @@
   flex: 1;
   overflow: hidden;
 }
+
+.language-switcher {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  padding: 1px;
+  gap: 2px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.language-mode-btn {
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background 0.15s, color 0.15s;
+}
+
+.language-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.language-mode-btn.active {
+  background: var(--accent);
+  color: var(--night);
+  font-weight: 600;
+}
+
+.language-mode-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

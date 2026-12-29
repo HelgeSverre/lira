@@ -1,0 +1,91 @@
+// @title: Interactive Counter (UI)
+// @description: Reactive declarative UI counter with live conditional status badge
+// @order: 25
+// @category: Declarative UI
+
+script {
+    @reactive
+    class CounterState {
+        pub var count: int
+
+        pub fn increment(self) {
+            self.count += 1
+        }
+
+        pub fn decrement(self) {
+            self.count -= 1
+        }
+
+        pub fn reset(self) {
+            self.count = 0
+        }
+    }
+
+    let state = CounterState { count: 0 }
+}
+
+Window {
+    title: "Lira Counter"
+    width: 380
+    height: 250
+
+    VBox {
+        id: "root"
+        spacing: 16
+        padding: 24
+        align: "center"
+
+        Label {
+            id: "count_label"
+            text: ${"Count: " + state.count}
+            style: {
+                fontSize: 28
+                fontWeight: "bold"
+            }
+        }
+
+        @if (state.count == 0) {
+            Label {
+                id: "status_label"
+                text: "At zero"
+                style: { color: "#94a3b8" }
+            }
+        } @else if (state.count > 0) {
+            Label {
+                id: "status_label"
+                text: ${"Positive (+" + state.count + ")"}
+                style: { color: "#7AA874" }
+            }
+        } @else {
+            Label {
+                id: "status_label"
+                text: ${"Negative (" + state.count + ")"}
+                style: { color: "#E85A4F" }
+            }
+        }
+
+        HBox {
+            id: "controls"
+            spacing: 8
+
+            Button {
+                id: "dec_btn"
+                text: "-"
+                onClick: || state.decrement()
+            }
+
+            Button {
+                id: "reset_btn"
+                text: "Reset"
+                onClick: || state.reset()
+            }
+
+            Button {
+                id: "inc_btn"
+                text: "+"
+                primary: true
+                onClick: || state.increment()
+            }
+        }
+    }
+}

@@ -6,9 +6,52 @@
 import type { Program } from './ast';
 import type { FiberId, ChannelId, FiberState, FiberCallFrame } from './vm';
 
+/** Payload attached to an incoming interactive UI event */
+export type UiEventPayload =
+  | { kind: 'str'; value: string }
+  | { kind: 'bool'; value: boolean }
+  | { kind: 'float'; value: number }
+  | { kind: 'resize'; width: number; height: number };
+
+/** Snapshot of a top-level GUI window from the backend */
+export interface UiWindowSnapshot {
+  id: number;
+  title: string;
+  width: number;
+  height: number;
+  visible: boolean;
+  contentId: number | null;
+}
+
+/** Snapshot of a live GUI widget from the backend */
+export interface UiWidgetSnapshot {
+  id: number;
+  kind: string;
+  children: number[];
+  strProps: Record<string, string>;
+  intProps: Record<string, number>;
+  floatProps: Record<string, number>;
+  boolProps: Record<string, boolean>;
+  styles: Record<string, string>;
+  events: string[];
+}
+
+/** Serializable snapshot of the live declarative UI session */
+export interface UiSnapshot {
+  windows: UiWindowSnapshot[];
+  widgets: Record<string, UiWidgetSnapshot>;
+  activeWindow: number | null;
+  running: boolean;
+  quitRequested: boolean;
+}
+
 /** Messages sent from client to server */
 export type ClientMessage =
   | { type: 'check'; source: string }
+  | { type: 'checkUi'; source: string }
+  | { type: 'runUi'; source: string }
+  | { type: 'uiEvent'; widgetId: number; event: string; payload?: UiEventPayload }
+  | { type: 'stopUi' }
   | { type: 'run'; source: string; fiberMode?: boolean }
   | { type: 'debug'; source: string; breakpoints: number[]; fiberMode?: boolean }
   | { type: 'setBreakpoints'; breakpoints: number[] }
@@ -49,7 +92,9 @@ export type ServerMessage =
   | { type: 'pong' }
   | { type: 'timeoutWarning'; secondsRemaining: number }
   | { type: 'stopped' }
-  | { type: 'breakpointsSet'; breakpoints: number[] };
+  | { type: 'breakpointsSet'; breakpoints: number[] }
+  | { type: 'uiTree'; snapshot: UiSnapshot }
+  | { type: 'uiClosed' };
 
 /** Compilation error */
 export interface CompileError {
@@ -163,6 +208,13 @@ export interface VmStateJson {
 /** Helper to create client messages */
 export const createClientMessage = {
   check: (source: string): ClientMessage => ({ type: 'check', source }),
+  checkUi: (source: string): ClientMessage => ({ type: 'checkUi', source }),
+  runUi: (source: string): ClientMessage => ({ type: 'runUi', source }),
+  uiEvent: (widgetId: number, event: string, payload?: UiEventPayload): ClientMessage =>
+    payload !== undefined
+      ? { type: 'uiEvent', widgetId, event, payload }
+      : { type: 'uiEvent', widgetId, event },
+  stopUi: (): ClientMessage => ({ type: 'stopUi' }),
   run: (source: string, fiberMode = false): ClientMessage => ({ type: 'run', source, fiberMode }),
   debug: (source: string, breakpoints: number[] = [], fiberMode = false): ClientMessage => ({ type: 'debug', source, breakpoints, fiberMode }),
   setBreakpoints: (breakpoints: number[]): ClientMessage => ({ type: 'setBreakpoints', breakpoints }),

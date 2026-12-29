@@ -1,11 +1,12 @@
-import type { Sample, SampleMetadata } from './types';
+import type { Sample, SampleLanguage, SampleMetadata } from './types';
 
 /**
  * Parse metadata from a sample file's header comments
  */
 function parseMetadata(filename: string, source: string): SampleMetadata {
   const lines = source.split('\n');
-  const id = filename.replace(/\.li$/, '');
+  const language: SampleLanguage = filename.endsWith('.liui') ? 'liui' : 'lira';
+  const id = filename.replace(/\.(liui|li)$/, '');
 
   let title: string | undefined;
   let description: string | undefined;
@@ -40,15 +41,15 @@ function parseMetadata(filename: string, source: string): SampleMetadata {
     throw new Error(`Sample ${filename} missing @order directive`);
   }
 
-  return { id, title, description, order, category };
+  return { id, title, description, order, category, language };
 }
 
 /**
  * Load all samples using Vite's glob imports
  */
 function loadSamples(): { samples: Map<string, Sample>; orderedIds: string[] } {
-  // Import all .li files from the samples directory as raw strings
-  const modules = import.meta.glob('/samples/*.li', {
+  // Import all .li and .liui files from the samples directory as raw strings
+  const modules = import.meta.glob(['/samples/*.li', '/samples/*.liui'], {
     eager: true,
     query: '?raw',
     import: 'default',
@@ -114,7 +115,13 @@ export function getOrderedSampleIds(): string[] {
 }
 
 /** Category display order */
-const CATEGORY_ORDER = ['Getting Started', 'Fundamentals', 'Advanced', 'Concurrency'];
+const CATEGORY_ORDER = [
+  'Getting Started',
+  'Fundamentals',
+  'Advanced',
+  'Concurrency',
+  'Declarative UI',
+];
 
 /**
  * Get samples grouped by category, maintaining order within each category

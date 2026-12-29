@@ -1,5 +1,6 @@
 import { useUiStore, OutputTab } from '../../stores/uiStore';
 import { OutputConsole } from './OutputConsole';
+import { UiPreview } from '../UiPreview/UiPreview';
 import { VmInspector } from '../VmInspector/VmInspector';
 import { FiberInspector } from '../FiberInspector/FiberInspector';
 import { EventTimeline } from '../FiberInspector/EventTimeline';
@@ -8,6 +9,7 @@ import './OutputPanel.css';
 
 const TABS: { id: OutputTab; label: string }[] = [
   { id: 'output', label: 'Output' },
+  { id: 'ui', label: 'UI Preview' },
   { id: 'debug', label: 'Debug' },
   { id: 'vm', label: 'VM' },
   { id: 'fibers', label: 'Fibers' },
@@ -35,6 +37,7 @@ export function OutputPanel() {
       </div>
       <div className="panel-content output-content" data-testid="output-content">
         {activeOutputTab === 'output' && <OutputConsole />}
+        {activeOutputTab === 'ui' && <UiPreview />}
         {activeOutputTab === 'debug' && <DebugPanel />}
         {activeOutputTab === 'vm' && <VmInspector />}
         {activeOutputTab === 'fibers' && <FiberInspector mode="fibers" />}

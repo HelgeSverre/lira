@@ -1,0 +1,142 @@
+// @title: Reactive Form (UI)
+// @description: Interactive form showcasing two-way bindings, checkbox, slider, and progress bar
+// @order: 26
+// @category: Declarative UI
+
+script {
+    @reactive
+    class FormState {
+        pub var name: string
+        pub var notifications: bool
+        pub var progress: float
+
+        pub fn reset(self) {
+            self.name = "Lira Developer"
+            self.notifications = true
+            self.progress = 40.0
+        }
+    }
+
+    let state = FormState {
+        name: "Lira Developer",
+        notifications: true,
+        progress: 40.0
+    }
+}
+
+Window {
+    title: "Reactive Controls"
+    width: 440
+    height: 380
+
+    VBox {
+        id: "form_root"
+        spacing: 14
+        padding: 20
+
+        Label {
+            text: "Interactive Controls"
+            style: {
+                fontSize: 20
+                fontWeight: "bold"
+            }
+        }
+
+        TextField {
+            id: "name_input"
+            value: <=> state.name | trim
+            placeholder: "Enter your name..."
+            onSubmit: || println("Submitted name: " + state.name)
+        }
+
+        Checkbox {
+            id: "notify_toggle"
+            label: "Enable live notifications"
+            checked: <=> state.notifications
+        }
+
+        VBox {
+            spacing: 6
+
+            Label {
+                id: "slider_label"
+                text: ${"Completion: " + state.progress + "%"}
+                style: { color: "#a0a0a8" }
+            }
+
+            Slider {
+                id: "progress_slider"
+                min: 0.0
+                max: 100.0
+                step: 5.0
+                value: <=> state.progress | clamp(0.0, 100.0)
+            }
+
+            ProgressBar {
+                id: "progress_bar"
+                min: 0.0
+                max: 100.0
+                value: ${state.progress}
+            }
+        }
+
+        Divider {}
+
+        Card {
+            title: "Live Summary"
+            padding: 12
+
+            VBox {
+                spacing: 6
+
+                Label {
+                    id: "greeting_label"
+                    text: ${"Hello, " + state.name + "!"}
+                    style: { fontWeight: "bold" }
+                }
+
+                @if (state.notifications) {
+                    Label {
+                        id: "notify_status"
+                        text: "Notifications are enabled"
+                        style: { color: "#7AA874" }
+                    }
+                } @else {
+                    Label {
+                        id: "notify_status"
+                        text: "Notifications are muted"
+                        style: { color: "#94a3b8" }
+                    }
+                }
+
+                @if (state.progress >= 100.0) {
+                    Label {
+                        id: "done_badge"
+                        text: "Ready to ship!"
+                        style: {
+                            color: "#E8A924"
+                            fontWeight: "bold"
+                        }
+                    }
+                }
+            }
+        }
+
+        HBox {
+            spacing: 8
+
+            Button {
+                id: "complete_btn"
+                text: "Fill 100%"
+                primary: true
+                onClick: || state.progress = 100.0
+            }
+
+            Button {
+                id: "reset_btn"
+                text: "Reset Defaults"
+                onClick: || state.reset()
+            }
+        }
+    }
+}

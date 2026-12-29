@@ -9,9 +9,10 @@ use crate::handlers::{
     compile_source, parse_error_message, source_too_large_error, MAX_SOURCE_LEN,
 };
 use crate::protocol::{
-    ChannelInfo, ClientMessage, FiberInfo, ServerMessage, ValueJson, VariableInfo, VmState,
-    VmStateJson,
+    ChannelInfo, ClientMessage, FiberInfo, ServerMessage, SourceLocation, ValueJson, VariableInfo,
+    VmState, VmStateJson,
 };
+use crate::ui_session::{check_ui_source, UiEventPayload, UiSession, UiStartError};
 use crate::vm_thread::VmResponse;
 
 fn reject_if_source_too_large(source: &str) -> Option<VmResponse> {
@@ -47,7 +48,11 @@ fn local_info_to_variable(local: &LocalInfo) -> VariableInfo {
     }
 }
 
-pub(crate) fn handle_client_message(session: &mut DebugSession, msg: ClientMessage) -> VmResponse {
+pub(crate) fn handle_client_message(
+    session: &mut DebugSession,
+    ui_session: &mut Option<UiSession>,
+    msg: ClientMessage,
+) -> VmResponse {
     match msg {
         ClientMessage::Ping => VmResponse {
             messages: vec![ServerMessage::Pong],
@@ -61,6 +66,36 @@ pub(crate) fn handle_client_message(session: &mut DebugSession, msg: ClientMessa
             handle_check(&source)
         }
 
+        ClientMessage::CheckUi { source } => {
+            if let Some(resp) = reject_if_source_too_large(&source) {
+                return resp;
+            }
+            handle_check_ui(&source)
+        }
+
+        ClientMessage::RunUi { source } => {
+            if let Some(resp) = reject_if_source_too_large(&source) {
+                return resp;
+            }
+            session.stop();
+            *ui_session = None;
+            handle_run_ui(ui_session, &source)
+        }
+
+        ClientMessage::UiEvent {
+            widget_id,
+            event,
+            payload,
+        } => handle_ui_event(ui_session, widget_id, &event, payload),
+
+        ClientMessage::StopUi => {
+            *ui_session = None;
+            VmResponse {
+                messages: vec![ServerMessage::UiClosed],
+                terminate: false,
+            }
+        }
+
         ClientMessage::GetAst { source } => {
             if let Some(resp) = reject_if_source_too_large(&source) {
                 return resp;
@@ -72,6 +107,7 @@ pub(crate) fn handle_client_message(session: &mut DebugSession, msg: ClientMessa
             if let Some(resp) = reject_if_source_too_large(&source) {
                 return resp;
             }
+            *ui_session = None;
             handle_run(session, &source, false, &[], fiber_mode)
         }
 
@@ -83,13 +119,19 @@ pub(crate) fn handle_client_message(session: &mut DebugSession, msg: ClientMessa
             if let Some(resp) = reject_if_source_too_large(&source) {
                 return resp;
             }
+            *ui_session = None;
             handle_run(session, &source, true, &breakpoints, fiber_mode)
         }
 
         ClientMessage::Stop => {
             session.stop();
+            let mut messages = Vec::new();
+            if ui_session.take().is_some() {
+                messages.push(ServerMessage::UiClosed);
+            }
+            messages.push(ServerMessage::Stopped);
             VmResponse {
-                messages: vec![ServerMessage::Stopped],
+                messages,
                 terminate: false,
             }
         }
@@ -170,6 +212,137 @@ fn handle_check(source: &str) -> VmResponse {
             }],
             terminate: false,
         },
+    }
+}
+
+/// Handle type check request for declarative `.liui` source
+fn handle_check_ui(source: &str) -> VmResponse {
+    match check_ui_source(source) {
+        Ok(()) => VmResponse {
+            messages: vec![ServerMessage::CompileSuccess {
+                ast: None,
+                bytecode_size: 0,
+            }],
+            terminate: false,
+        },
+        Err(errors) => VmResponse {
+            messages: vec![ServerMessage::CompileError { errors }],
+            terminate: false,
+        },
+    }
+}
+
+fn runtime_location(err: &liravm::RuntimeError) -> Option<SourceLocation> {
+    match (err.line, err.column) {
+        (Some(line), Some(column)) => Some(SourceLocation {
+            line,
+            column,
+            file: None,
+        }),
+        _ => None,
+    }
+}
+
+/// Handle interactive `.liui` launch request
+fn handle_run_ui(ui_session: &mut Option<UiSession>, source: &str) -> VmResponse {
+    match UiSession::start(source) {
+        Ok((live_session, start)) => {
+            let mut messages = Vec::with_capacity(2 + start.output.len());
+            messages.push(ServerMessage::CompileSuccess {
+                ast: None,
+                bytecode_size: start.bytecode_size,
+            });
+            for line in start.output {
+                messages.push(ServerMessage::Output { text: line });
+            }
+            messages.push(ServerMessage::UiTree {
+                snapshot: start.snapshot,
+            });
+            *ui_session = Some(live_session);
+            VmResponse {
+                messages,
+                terminate: false,
+            }
+        }
+        Err(UiStartError::Compile(errors)) => VmResponse {
+            messages: vec![ServerMessage::CompileError { errors }],
+            terminate: false,
+        },
+        Err(UiStartError::Runtime {
+            error,
+            output,
+            bytecode_size,
+        }) => {
+            let mut messages = Vec::with_capacity(2 + output.len());
+            messages.push(ServerMessage::CompileSuccess {
+                ast: None,
+                bytecode_size,
+            });
+            for line in output {
+                messages.push(ServerMessage::Output { text: line });
+            }
+            messages.push(ServerMessage::RuntimeError {
+                location: runtime_location(&error),
+                message: error.message,
+            });
+            VmResponse {
+                messages,
+                terminate: false,
+            }
+        }
+    }
+}
+
+/// Handle interactive event dispatch on the active `.liui` session
+fn handle_ui_event(
+    ui_session: &mut Option<UiSession>,
+    widget_id: i64,
+    event: &str,
+    payload: Option<UiEventPayload>,
+) -> VmResponse {
+    let Some(live) = ui_session.as_mut() else {
+        return VmResponse {
+            messages: vec![ServerMessage::RuntimeError {
+                message: "No active UI session".to_string(),
+                location: None,
+            }],
+            terminate: false,
+        };
+    };
+
+    match live.dispatch_event(widget_id, event, payload) {
+        Ok(result) => {
+            let mut messages = Vec::with_capacity(1 + result.output.len());
+            for line in result.output {
+                messages.push(ServerMessage::Output { text: line });
+            }
+            messages.push(ServerMessage::UiTree {
+                snapshot: result.snapshot,
+            });
+            VmResponse {
+                messages,
+                terminate: false,
+            }
+        }
+        Err(err) => {
+            let mut messages = Vec::with_capacity(2 + err.output.len());
+            for line in err.output {
+                messages.push(ServerMessage::Output { text: line });
+            }
+            // Emit the latest snapshot before the runtime error so the client
+            // keeps the live UI rendered while surfacing the handler error.
+            messages.push(ServerMessage::UiTree {
+                snapshot: live.snapshot(),
+            });
+            messages.push(ServerMessage::RuntimeError {
+                location: runtime_location(&err.error),
+                message: err.error.message,
+            });
+            VmResponse {
+                messages,
+                terminate: false,
+            }
+        }
     }
 }
 
@@ -577,8 +750,10 @@ select {
     #[test]
     fn fiber_mode_debug_returns_populated_fibers_and_channels() {
         let mut session = DebugSession::new();
+        let mut ui_session = None;
         let resp = handle_client_message(
             &mut session,
+            &mut ui_session,
             ClientMessage::Debug {
                 source: CONCURRENT_PROG.to_string(),
                 breakpoints: vec![],
@@ -635,8 +810,10 @@ select {
     #[test]
     fn non_fiber_run_leaves_toggle_off_and_emits_no_vm_state_json() {
         let mut session = DebugSession::new();
+        let mut ui_session = None;
         let resp = handle_client_message(
             &mut session,
+            &mut ui_session,
             ClientMessage::Run {
                 source: "fn main() { println(1) }\nmain()".to_string(),
                 fiber_mode: false,
@@ -686,10 +863,12 @@ select {
         use crate::protocol::FiberStateValue;
 
         let mut session = DebugSession::new();
+        let mut ui_session = None;
 
         // Breakpoint on line 2 (`let x = 42`), which only exists inside `worker`.
         let resp = handle_client_message(
             &mut session,
+            &mut ui_session,
             ClientMessage::Debug {
                 source: STEP_PROG.to_string(),
                 breakpoints: vec![2],
@@ -735,7 +914,7 @@ select {
         );
 
         // Continue to completion: the handoff happens and the program prints.
-        let resp2 = handle_client_message(&mut session, ClientMessage::Continue);
+        let resp2 = handle_client_message(&mut session, &mut ui_session, ClientMessage::Continue);
         assert!(
             resp2
                 .messages
@@ -950,6 +1129,7 @@ println(total)
     #[test]
     fn oversized_source_is_rejected_for_all_source_messages() {
         let mut session = DebugSession::new();
+        let mut ui_session = None;
         let huge = "a".repeat(MAX_SOURCE_LEN + 1);
 
         let messages = [
@@ -965,11 +1145,17 @@ println(total)
             ClientMessage::Check {
                 source: huge.clone(),
             },
+            ClientMessage::CheckUi {
+                source: huge.clone(),
+            },
+            ClientMessage::RunUi {
+                source: huge.clone(),
+            },
             ClientMessage::GetAst { source: huge },
         ];
 
         for msg in messages {
-            let resp = handle_client_message(&mut session, msg);
+            let resp = handle_client_message(&mut session, &mut ui_session, msg);
             assert!(
                 matches!(
                     resp.messages.as_slice(),
@@ -980,5 +1166,88 @@ println(total)
                 resp.messages
             );
         }
+    }
+
+    #[test]
+    fn ui_protocol_deserializes_camelcase_ui_event_and_payload() {
+        let json = r#"{"type":"uiEvent","widgetId":7,"event":"change","payload":{"kind":"str","value":"hello"}}"#;
+        match serde_json::from_str::<ClientMessage>(json).expect("parses uiEvent") {
+            ClientMessage::UiEvent {
+                widget_id,
+                event,
+                payload,
+            } => {
+                assert_eq!(widget_id, 7);
+                assert_eq!(event, "change");
+                assert_eq!(
+                    payload,
+                    Some(UiEventPayload::Str {
+                        value: "hello".to_string()
+                    })
+                );
+            }
+            other => panic!("expected UiEvent, got {other:?}"),
+        }
+
+        let stop_json = r#"{"type":"stopUi"}"#;
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(stop_json).expect("parses stopUi"),
+            ClientMessage::StopUi
+        ));
+    }
+
+    #[test]
+    fn stop_ui_and_normal_run_cleanly_replace_active_ui_session() {
+        let mut session = DebugSession::new();
+        let mut ui_session = None;
+
+        let ui_src = r#"
+Window {
+    title: "Temp"
+    Label { text: "Hi" }
+}
+"#;
+        let resp = handle_client_message(
+            &mut session,
+            &mut ui_session,
+            ClientMessage::RunUi {
+                source: ui_src.to_string(),
+            },
+        );
+        assert!(ui_session.is_some());
+        assert!(resp
+            .messages
+            .iter()
+            .any(|m| matches!(m, ServerMessage::UiTree { .. })));
+
+        // Running a normal `.li` program replaces and drops the active UI session.
+        let run_resp = handle_client_message(
+            &mut session,
+            &mut ui_session,
+            ClientMessage::Run {
+                source: "println(42)".to_string(),
+                fiber_mode: false,
+            },
+        );
+        assert!(ui_session.is_none());
+        assert!(run_resp
+            .messages
+            .iter()
+            .any(|m| matches!(m, ServerMessage::Output { text } if text == "42")));
+
+        // Subsequent UiEvent fails gracefully with no panic.
+        let ev_resp = handle_client_message(
+            &mut session,
+            &mut ui_session,
+            ClientMessage::UiEvent {
+                widget_id: 1,
+                event: "click".to_string(),
+                payload: None,
+            },
+        );
+        assert!(matches!(
+            ev_resp.messages.as_slice(),
+            [ServerMessage::RuntimeError { message, .. }] if message.contains("No active UI session")
+        ));
     }
 }

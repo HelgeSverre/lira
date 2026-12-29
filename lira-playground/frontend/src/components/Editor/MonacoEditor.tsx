@@ -3,7 +3,7 @@ import Editor, { OnMount, BeforeMount, Monaco } from '@monaco-editor/react';
 import { useEditorStore } from '../../stores/editorStore';
 import { useCompilerStore } from '../../stores/compilerStore';
 import { useUiStore } from '../../stores/uiStore';
-import { registerLiraLanguage, defineLiraTheme } from './liraLanguage';
+import { registerLiraLanguage, registerLiuiLanguage, defineLiraTheme } from './liraLanguage';
 import './MonacoEditor.css';
 
 export function MonacoEditor() {
@@ -14,6 +14,7 @@ export function MonacoEditor() {
 
   const {
     sourceCode,
+    language,
     setSourceCode,
     breakpoints,
     toggleBreakpoint,
@@ -28,6 +29,7 @@ export function MonacoEditor() {
   const handleBeforeMount: BeforeMount = (monaco) => {
     monacoRef.current = monaco;
     registerLiraLanguage(monaco);
+    registerLiuiLanguage(monaco);
     defineLiraTheme(monaco);
   };
 
@@ -136,7 +138,7 @@ export function MonacoEditor() {
   return (
     <div className="monaco-editor-wrapper">
       <Editor
-        language="lira"
+        language={language}
         theme="lira-dark"
         value={sourceCode}
         onChange={handleChange}

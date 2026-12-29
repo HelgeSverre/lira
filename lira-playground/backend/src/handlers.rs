@@ -478,6 +478,56 @@ pub async fn check(Json(req): Json<SourceRequest>) -> impl IntoResponse {
     }
 }
 
+/// Check endpoint for declarative `.liui` source - lowers and type checks without executing
+pub async fn check_ui(Json(req): Json<SourceRequest>) -> impl IntoResponse {
+    if req.source.len() > MAX_SOURCE_LEN {
+        return Json(CheckResponse {
+            success: false,
+            errors: vec![source_too_large_error()],
+        });
+    }
+
+    let source = req.source;
+    let timeout = Duration::from_secs(COMPILATION_TIMEOUT_SECS);
+
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || crate::ui_session::check_ui_source(&source)),
+    )
+    .await
+    {
+        Ok(Ok(Ok(()))) => Json(CheckResponse {
+            success: true,
+            errors: vec![],
+        }),
+        Ok(Ok(Err(errors))) => Json(CheckResponse {
+            success: false,
+            errors,
+        }),
+        Ok(Err(_)) => Json(CheckResponse {
+            success: false,
+            errors: vec![CompileError {
+                message: "Internal UI check error (panic)".to_string(),
+                line: None,
+                column: None,
+                severity: ErrorSeverity::Error,
+            }],
+        }),
+        Err(_) => Json(CheckResponse {
+            success: false,
+            errors: vec![CompileError {
+                message: format!(
+                    "UI type checking timed out after {} seconds",
+                    COMPILATION_TIMEOUT_SECS
+                ),
+                line: None,
+                column: None,
+                severity: ErrorSeverity::Error,
+            }],
+        }),
+    }
+}
+
 /// Step endpoint - re-run with temporary breakpoint for stepping
 ///
 /// NOTE: This endpoint restarts execution from scratch on every step. This means
@@ -584,6 +634,8 @@ async fn handle_websocket(socket: WebSocket) {
             ClientMessage::Run { source, .. }
             | ClientMessage::Debug { source, .. }
             | ClientMessage::Check { source }
+            | ClientMessage::CheckUi { source }
+            | ClientMessage::RunUi { source }
             | ClientMessage::GetAst { source } => source.len() > MAX_SOURCE_LEN,
             _ => false,
         };
@@ -605,6 +657,8 @@ async fn handle_websocket(socket: WebSocket) {
             client_msg,
             ClientMessage::Run { .. }
                 | ClientMessage::Debug { .. }
+                | ClientMessage::RunUi { .. }
+                | ClientMessage::UiEvent { .. }
                 | ClientMessage::Continue
                 | ClientMessage::StepInto
                 | ClientMessage::StepOver

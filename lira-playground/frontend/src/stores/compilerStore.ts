@@ -18,7 +18,7 @@ export interface CompilerState {
 
   // Actions
   startCompilation: () => void;
-  setCompilationSuccess: (ast: Program, bytecode?: BytecodeProgram) => void;
+  setCompilationSuccess: (ast: Program | null, bytecode?: BytecodeProgram) => void;
   setCompilationError: (errors: CompileError[]) => void;
   setAst: (ast: Program) => void;
   reset: () => void;
