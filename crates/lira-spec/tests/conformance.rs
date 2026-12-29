@@ -45,21 +45,19 @@ fn test_keywords_extracted() {
 
     let grammar = EbnfGrammar::from_spec(SPEC_PATH).expect("Failed to extract EBNF");
 
-    // Check for some expected keywords
-    let expected_keywords = ["let", "var", "fn", "if", "else", "while", "for", "return"];
+    // Verify keywords across single-line and multi-line EBNF keyword productions
+    let expected_keywords = [
+        "let", "var", "const", "fn", "extern", "class", "struct", "enum", "trait", "impl",
+        "import", "pub", "if", "else", "while", "for", "loop", "break", "continue", "return",
+        "try", "catch", "finally",
+    ];
 
     for kw in &expected_keywords {
-        // Keywords might be extracted from the grammar or might need to be
-        // looked up in productions
-        let found = grammar.keywords.iter().any(|k| k == *kw)
-            || grammar
-                .productions
-                .values()
-                .any(|p| format!("{:?}", p.definition).contains(kw));
-
-        // For now, just verify the grammar was parsed
-        // Actual keyword checking depends on how the spec is structured
-        let _ = found;
+        assert!(
+            grammar.keywords.iter().any(|k| k == *kw),
+            "Expected keyword '{}' not extracted from EBNF specification",
+            kw
+        );
     }
 }
 
@@ -115,6 +113,97 @@ fn test_function_declarations() {
 
     // Public function
     assert!(validator.parse("pub fn public_fn() {}").success);
+}
+
+#[test]
+fn test_extern_fn_declarations() {
+    let grammar = EbnfGrammar {
+        productions: std::collections::HashMap::new(),
+        order: Vec::new(),
+        keywords: Vec::new(),
+        operators: Vec::new(),
+    };
+    let validator = GrammarValidator::new(grammar);
+
+    // Positive forms: bare, inline symbol, @host attribute, optional semicolon
+    assert!(validator.parse("extern fn host_ping() -> int").success);
+    assert!(
+        validator
+            .parse(r#"pub extern "gui.set_text" fn set_text(id: int, text: string);"#)
+            .success
+    );
+    assert!(
+        validator
+            .parse(
+                r#"@host("gui.create_window") pub extern fn create_window(title: string) -> int"#
+            )
+            .success
+    );
+    assert!(
+        validator
+            .parse(r#"@host("math.sin") extern "math.sin" fn sin(x: float) -> float;"#)
+            .success
+    );
+
+    // Negative forms
+    assert!(
+        !validator
+            .parse("extern fn with_body() { return 1 }")
+            .success
+    );
+    assert!(
+        !validator
+            .parse(r#"@host("a") extern "b" fn conflicting()"#)
+            .success
+    );
+    assert!(!validator.parse("@host fn missing_arg()").success);
+    assert!(!validator.parse("extern fn generic<T>(x: T) -> T").success);
+}
+
+#[test]
+fn test_reactive_and_state_class_declarations() {
+    let grammar = EbnfGrammar {
+        productions: std::collections::HashMap::new(),
+        order: Vec::new(),
+        keywords: Vec::new(),
+        operators: Vec::new(),
+    };
+    let validator = GrammarValidator::new(grammar);
+
+    // Positive forms
+    assert!(
+        validator
+            .parse("@reactive class CounterState { pub var count: int }")
+            .success
+    );
+    assert!(
+        validator
+            .parse("@state pub class AppState { pub var title: string }")
+            .success
+    );
+    assert!(
+        validator
+            .parse("@reactive class ChildState extends BaseState { pub var extra: int }")
+            .success
+    );
+
+    // Negative forms
+    assert!(
+        !validator
+            .parse(r#"@reactive("x") class Bad { count: int }"#)
+            .success
+    );
+    assert!(!validator.parse("@state() class Bad { count: int }").success);
+    assert!(
+        !validator
+            .parse("@reactive struct Bad { count: int }")
+            .success
+    );
+    assert!(
+        !validator
+            .parse("pub @reactive class Bad { count: int }")
+            .success
+    );
 }
 
 #[test]
@@ -380,6 +469,8 @@ fn test_treesitter_rules_extracted() {
     // Check for expected rules
     let expected_rules = [
         "source_file",
+        "attribute",
+        "extern_function_declaration",
         "function_declaration",
         "struct_declaration",
         "class_declaration",
@@ -408,13 +499,33 @@ fn test_treesitter_keywords_extracted() {
     let grammar = TreeSitterGrammar::from_file(GRAMMAR_PATH).expect("Failed to parse grammar.js");
 
     // Check for expected keywords
-    let expected_keywords = ["let", "var", "fn", "if", "else", "while", "for", "return"];
+    let expected_keywords = [
+        "let", "var", "fn", "extern", "if", "else", "while", "for", "return",
+    ];
 
     for kw in &expected_keywords {
         assert!(
             grammar.keywords.contains(*kw),
             "Expected keyword '{}' not found in tree-sitter grammar",
             kw
+        );
+    }
+
+    // Verify AST field names and wildcard delimiter are not misclassified as keywords
+    for non_keyword in [
+        "name",
+        "parameters",
+        "return_type",
+        "body",
+        "condition",
+        "consequence",
+        "symbol",
+        "_",
+    ] {
+        assert!(
+            !grammar.keywords.contains(non_keyword),
+            "Field/delimiter '{}' was misclassified as a tree-sitter keyword",
+            non_keyword
         );
     }
 }

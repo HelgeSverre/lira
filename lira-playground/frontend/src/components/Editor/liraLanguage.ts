@@ -15,17 +15,17 @@ export function registerLiraLanguage(monaco: Monaco): void {
   // Set token provider using Monarch syntax
   monaco.languages.setMonarchTokensProvider('lira', {
     keywords: [
-      'fn', 'let', 'var', 'const', 'struct', 'class', 'enum', 'trait',
+      'fn', 'extern', 'let', 'var', 'const', 'struct', 'class', 'enum', 'trait',
       'interface', 'impl', 'type', 'pub', 'priv', 'static', 'mut', 'where',
-      'if', 'else', 'match', 'while', 'for', 'loop', 'in', 'break',
-      'continue', 'return', 'spawn', 'select', 'async', 'import', 'use',
-      'try', 'catch', 'finally', 'as', 'is', 'new', 'extends', 'abstract', 'override'
+      'export', 'mod', 'if', 'else', 'match', 'while', 'for', 'loop', 'in', 'break',
+      'continue', 'return', 'spawn', 'select', 'async', 'await', 'import', 'use',
+      'try', 'catch', 'finally', 'throw', 'as', 'is', 'new', 'extends', 'abstract', 'override'
     ],
 
     typeKeywords: [
       'int', 'int8', 'int16', 'int32', 'int64',
-      'uint8', 'uint16', 'uint32', 'uint64',
-      'float', 'bool', 'string', 'char', 'void',
+      'uint', 'uint8', 'uint16', 'uint32', 'uint64',
+      'float', 'float32', 'float64', 'bool', 'string', 'char', 'void',
       'List', 'Map', 'Set', 'Option', 'Result', 'Channel'
     ],
 
@@ -50,6 +50,9 @@ export function registerLiraLanguage(monaco: Monaco): void {
 
     tokenizer: {
       root: [
+        // Declaration attributes (@host, @reactive, @state, @identifier)
+        [/@[a-zA-Z_][\w]*/, 'annotation'],
+
         // Identifiers and keywords
         [/[a-z_$][\w$]*/, {
           cases: {
@@ -193,6 +196,7 @@ export function defineLiraTheme(monaco: Monaco): void {
     rules: [
       { token: '', foreground: snow, background: night },
       { token: 'keyword', foreground: liraGold, fontStyle: 'bold' },
+      { token: 'annotation', foreground: starlight, fontStyle: 'italic' },
       { token: 'type', foreground: types },
       { token: 'type.identifier', foreground: types },
       { token: 'constant', foreground: liraGold },

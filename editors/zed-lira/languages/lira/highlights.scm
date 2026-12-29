@@ -43,6 +43,7 @@
 ; Declaration keywords
 [
   "fn"
+  "extern"
   "let"
   "var"
   "const"
@@ -133,6 +134,9 @@
 
 ; Function declarations
 (function_declaration
+  name: (identifier) @function)
+
+(extern_function_declaration
   name: (identifier) @function)
 
 (method_declaration
@@ -309,9 +313,16 @@
   "->"
   "=>"
   "<-"
-  "@"
   "::"
 ] @operator
+
+(binding_pattern
+  "@" @operator)
+
+; Attributes
+(attribute
+  "@" @attribute
+  name: (identifier) @attribute)
 
 ; Type operators
 "as" @keyword.operator

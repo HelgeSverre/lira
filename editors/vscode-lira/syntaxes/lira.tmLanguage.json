@@ -6,9 +6,10 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#strings" },
+    { "include": "#attributes" },
+    { "include": "#functions" },
     { "include": "#keywords" },
     { "include": "#types" },
-    { "include": "#functions" },
     { "include": "#constants" },
     { "include": "#operators" },
     { "include": "#punctuation" }
@@ -68,6 +69,18 @@
         }
       ]
     },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.lira",
+          "match": "(?<![a-zA-Z0-9_])(@)([a-zA-Z_][a-zA-Z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.annotation.lira" },
+            "2": { "name": "storage.type.annotation.lira" }
+          }
+        }
+      ]
+    },
     "keywords": {
       "patterns": [
         {
@@ -76,7 +89,7 @@
         },
         {
           "name": "keyword.other.lira",
-          "match": "\\b(fn|let|var|const|struct|class|enum|trait|interface|impl|type|pub|priv|static|mut|where)\\b"
+          "match": "\\b(fn|extern|let|var|const|struct|class|enum|trait|interface|impl|type|pub|priv|static|mut|where|export|mod)\\b"
         },
         {
           "name": "keyword.control.import.lira",
@@ -84,11 +97,11 @@
         },
         {
           "name": "keyword.control.exception.lira",
-          "match": "\\b(try|catch|finally)\\b"
+          "match": "\\b(try|catch|finally|throw)\\b"
         },
         {
           "name": "keyword.control.concurrency.lira",
-          "match": "\\b(spawn|select|async)\\b"
+          "match": "\\b(spawn|select|async|await)\\b"
         },
         {
           "name": "keyword.operator.lira",
@@ -100,7 +113,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.lira",
-          "match": "\\b(int|int8|int16|int32|int64|uint8|uint16|uint32|uint64|float|bool|string|char|void)\\b"
+          "match": "\\b(int|int8|int16|int32|int64|uint|uint8|uint16|uint32|uint64|float|float32|float64|bool|string|char|void)\\b"
         },
         {
           "name": "storage.type.builtin.lira",
@@ -119,8 +132,8 @@
     "functions": {
       "patterns": [
         {
-          "name": "entity.name.function.lira",
-          "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\s*[<(]",
+          "name": "meta.function.declaration.lira",
+          "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=[<(])",
           "captures": {
             "1": { "name": "keyword.other.lira" },
             "2": { "name": "entity.name.function.lira" }
@@ -180,7 +193,7 @@
         },
         {
           "name": "keyword.operator.arithmetic.lira",
-          "match": "(\\+\\+|--|\\+|-|\\*|/|%)"
+          "match": "(\\*\\*|\\+\\+|--|\\+|-|\\*|/|%)"
         },
         {
           "name": "keyword.operator.range.lira",

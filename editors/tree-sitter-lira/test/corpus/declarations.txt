@@ -675,3 +675,131 @@ interface Drawable {
         name: (identifier)
         parameters: (parameters
           (parameter))))))
+
+================================================================================
+Extern function declaration
+================================================================================
+
+extern fn host_ping() -> int
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (extern_function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)))
+
+================================================================================
+Public extern function with inline symbol and semicolon
+================================================================================
+
+pub extern "gui.set_text" fn set_text(id: int, text: string);
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (extern_function_declaration
+    (visibility)
+    symbol: (string_literal
+      (string_content))
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))))
+
+================================================================================
+Extern function with @host attribute
+================================================================================
+
+@host("gui.create_window")
+pub extern fn create_window(title: string) -> int
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (extern_function_declaration
+    (attribute
+      name: (identifier)
+      arguments: (attribute_arguments
+        (string_literal
+          (string_content))))
+    (visibility)
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)))
+
+================================================================================
+Reactive class declaration
+================================================================================
+
+@reactive
+class CounterState {
+  pub var count: int = 0
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (class_declaration
+    (attribute
+      name: (identifier))
+    name: (type_identifier)
+    (class_body
+      (class_field
+        (visibility)
+        name: (identifier)
+        type: (primitive_type)
+        value: (integer_literal)))))
+
+================================================================================
+State public class with inheritance
+================================================================================
+
+@state
+pub class AppState extends BaseState {
+  pub var title: string
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (class_declaration
+    (attribute
+      name: (identifier))
+    (visibility)
+    name: (type_identifier)
+    superclass: (type_identifier)
+    (class_body
+      (class_field
+        (visibility)
+        name: (identifier)
+        type: (primitive_type)))))
+
+================================================================================
+Class with shorthand field syntax
+================================================================================
+
+@reactive
+class SimpleState {
+  count: int
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (class_declaration
+    (attribute
+      name: (identifier))
+    name: (type_identifier)
+    (class_body
+      (class_field
+        name: (identifier)
+        type: (primitive_type)))))

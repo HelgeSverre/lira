@@ -71,65 +71,64 @@ impl TreeSitterGrammar {
         let mut operators = HashSet::new();
 
         // Extract PREC constants
-        let prec_re = Regex::new(r"(\w+):\s*(\d+)").unwrap();
         if let Some(prec_block) = Self::extract_block(content, "const PREC = {", "}") {
-            for caps in prec_re.captures_iter(&prec_block) {
-                let name = caps.get(1).unwrap().as_str().to_string();
-                let value: i32 = caps.get(2).unwrap().as_str().parse().unwrap_or(0);
-                precedences.insert(name, value);
+            if let Ok(prec_re) = Regex::new(r"(\w+):\s*(\d+)") {
+                for caps in prec_re.captures_iter(&prec_block) {
+                    if let (Some(name_m), Some(val_m)) = (caps.get(1), caps.get(2)) {
+                        let name = name_m.as_str().to_string();
+                        let value: i32 = val_m.as_str().parse().unwrap_or(0);
+                        precedences.insert(name, value);
+                    }
+                }
             }
         }
 
         // Extract conflicts
         if let Some(conflicts_block) = Self::extract_block(content, "conflicts: $ => [", "]") {
-            let conflict_re = Regex::new(r"\[([^\]]+)\]").unwrap();
-            for caps in conflict_re.captures_iter(&conflicts_block) {
-                let items: Vec<String> = caps
-                    .get(1)
-                    .unwrap()
-                    .as_str()
-                    .split(',')
-                    .map(|s| s.trim().trim_start_matches("$.").to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !items.is_empty() {
-                    conflicts.push(items);
+            if let Ok(conflict_re) = Regex::new(r"\[([^\]]+)\]") {
+                for caps in conflict_re.captures_iter(&conflicts_block) {
+                    if let Some(inner) = caps.get(1) {
+                        let items: Vec<String> = inner
+                            .as_str()
+                            .split(',')
+                            .map(|s| s.trim().trim_start_matches("$.").to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !items.is_empty() {
+                            conflicts.push(items);
+                        }
+                    }
                 }
             }
         }
 
         // Extract rules from rules: { ... }
         if let Some(rules_block) = Self::extract_rules_block(content) {
-            let rule_re = Regex::new(r"(\w+):\s*\$\s*=>").unwrap();
-            // Extract keywords (strings in quotes)
-            let kw_re = Regex::new(r"'([a-zA-Z_][a-zA-Z0-9_]*)'").unwrap();
-            // Extract operators (special chars in quotes)
-            let op_re = Regex::new(r"'([+\-*/%&|^~!<>=.,:;?@#]+)'").unwrap();
-            // Extract rule references ($._name or $.name)
-            let ref_re = Regex::new(r"\$\.(_?\w+)").unwrap();
+            let rule_re = Regex::new(r"(?m)^\s*(\w+):\s*\$\s*=>")
+                .map_err(|e| TreeSitterError::ParseError(e.to_string()))?;
+            let ref_re = Regex::new(r"\$\.(_?\w+)")
+                .map_err(|e| TreeSitterError::ParseError(e.to_string()))?;
             for caps in rule_re.captures_iter(&rules_block) {
-                let name = caps.get(1).unwrap().as_str().to_string();
+                let Some(name_m) = caps.get(1) else {
+                    continue;
+                };
+                let Some(full_m) = caps.get(0) else {
+                    continue;
+                };
+                let name = name_m.as_str().to_string();
 
                 // Find the definition - look for the next rule or end
-                let def_start = caps.get(0).unwrap().end();
+                let def_start = full_m.end();
                 let def_end = Self::find_rule_end(&rules_block[def_start..]);
                 let definition = rules_block[def_start..def_start + def_end]
                     .trim()
                     .to_string();
 
-                let rule_keywords: Vec<String> = kw_re
-                    .captures_iter(&definition)
-                    .map(|c| c.get(1).unwrap().as_str().to_string())
-                    .collect();
-
-                let rule_operators: Vec<String> = op_re
-                    .captures_iter(&definition)
-                    .map(|c| c.get(1).unwrap().as_str().to_string())
-                    .collect();
+                let (rule_keywords, rule_operators) = Self::extract_rule_literals(&definition);
 
                 let references: Vec<String> = ref_re
                     .captures_iter(&definition)
-                    .map(|c| c.get(1).unwrap().as_str().to_string())
+                    .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
                     .collect();
 
                 for kw in &rule_keywords {
@@ -191,56 +190,234 @@ impl TreeSitterGrammar {
         Some(content[search_start..end_idx].to_string())
     }
 
+    /// Skip a JS quoted string starting at `start` (pointing at opening quote `quote`),
+    /// returning the byte index right after the closing quote and the unescaped contents.
+    fn scan_js_string(bytes: &[u8], start: usize, quote: u8) -> (usize, String) {
+        let mut i = start + 1;
+        let mut value = Vec::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                value.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                return (i + 1, String::from_utf8_lossy(&value).into_owned());
+            }
+            value.push(b);
+            i += 1;
+        }
+        (bytes.len(), String::from_utf8_lossy(&value).into_owned())
+    }
+
+    /// Skip a JS regex literal starting at `start` (pointing at opening `/`),
+    /// respecting escapes and `[...]` character classes, returning the index after closing `/flags`.
+    fn skip_js_regex(bytes: &[u8], start: usize) -> usize {
+        let mut i = start + 1;
+        let mut in_class = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'[' => {
+                    in_class = true;
+                    i += 1;
+                }
+                b']' if in_class => {
+                    in_class = false;
+                    i += 1;
+                }
+                b'/' if !in_class => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    return i;
+                }
+                b'\n' => return i,
+                _ => i += 1,
+            }
+        }
+        bytes.len()
+    }
+
+    /// Skip a JS line or block comment starting at `start`, returning the next index if skipped.
+    fn skip_js_comment(bytes: &[u8], start: usize) -> Option<usize> {
+        if start + 1 >= bytes.len() || bytes[start] != b'/' {
+            return None;
+        }
+        match bytes[start + 1] {
+            b'/' => {
+                let mut i = start + 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                Some(i)
+            }
+            b'*' => {
+                let mut i = start + 2;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        return Some(i + 2);
+                    }
+                    i += 1;
+                }
+                Some(bytes.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// Extract keyword and operator string literals from a tree-sitter rule definition.
+    ///
+    /// Ignores comments, regex literals, AST field names in `field('name', ...)`,
+    /// and bare wildcard `'_'` delimiters.
+    fn extract_rule_literals(definition: &str) -> (Vec<String>, Vec<String>) {
+        let bytes = definition.as_bytes();
+        let mut keywords = Vec::new();
+        let mut operators = Vec::new();
+        let mut i = 0;
+
+        while i < bytes.len() {
+            if let Some(next) = Self::skip_js_comment(bytes, i) {
+                i = next;
+                continue;
+            }
+
+            let b = bytes[i];
+            if b == b'/' {
+                i = Self::skip_js_regex(bytes, i);
+                continue;
+            }
+
+            // Skip field('name', ...) first argument so AST field names are not
+            // misclassified as language keywords.
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let ident_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &definition[ident_start..i];
+                if ident == "field" {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                            let (after_field_name, _) = Self::scan_js_string(bytes, j, bytes[j]);
+                            i = after_field_name;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if b == b'\'' || b == b'"' {
+                let (next, lit) = Self::scan_js_string(bytes, i, b);
+                i = next;
+
+                // Tree-sitter grammar keywords are identifier-shaped literals
+                // starting with an ASCII letter (excluding bare `_` wildcard).
+                if lit
+                    .bytes()
+                    .next()
+                    .is_some_and(|first| first.is_ascii_alphabetic())
+                    && lit
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+                {
+                    keywords.push(lit);
+                } else if !lit.is_empty()
+                    && lit.chars().all(|ch| "+-*/%&|^~!<>=.,:;?@#".contains(ch))
+                {
+                    operators.push(lit);
+                }
+                continue;
+            }
+
+            i += 1;
+        }
+
+        (keywords, operators)
+    }
+
     /// Extract the rules block from grammar.js
     fn extract_rules_block(content: &str) -> Option<String> {
         let start = content.find("rules: {")?;
         let search_start = start + "rules: {".len();
-        let mut depth = 1;
-        let mut end_idx = search_start;
+        let bytes = content.as_bytes();
+        let mut depth = 1usize;
+        let mut i = search_start;
 
-        for (i, c) in content[search_start..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
+        while i < bytes.len() {
+            if let Some(next) = Self::skip_js_comment(bytes, i) {
+                i = next;
+                continue;
+            }
+            match bytes[i] {
+                b'\'' | b'"' => {
+                    let (next, _) = Self::scan_js_string(bytes, i, bytes[i]);
+                    i = next;
+                }
+                b'/' => {
+                    i = Self::skip_js_regex(bytes, i);
+                }
+                b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
                     depth -= 1;
                     if depth == 0 {
-                        end_idx = search_start + i;
-                        break;
+                        return Some(content[search_start..i].to_string());
                     }
+                    i += 1;
                 }
-                _ => {}
+                _ => i += 1,
             }
         }
 
-        Some(content[search_start..end_idx].to_string())
+        Some(content[search_start..].to_string())
     }
 
     /// Find where a rule definition ends
     fn find_rule_end(content: &str) -> usize {
-        let mut depth = 0;
-        let mut in_string = false;
-        let mut prev_char = ' ';
+        let bytes = content.as_bytes();
+        let mut depth = 0usize;
+        let mut i = 0;
 
-        for (i, c) in content.char_indices() {
-            if c == '\'' && prev_char != '\\' {
-                in_string = !in_string;
+        while i < bytes.len() {
+            if let Some(next) = Self::skip_js_comment(bytes, i) {
+                i = next;
+                continue;
             }
-
-            if !in_string {
-                match c {
-                    '(' | '[' | '{' => depth += 1,
-                    ')' | ']' | '}' => {
-                        if depth == 0 {
-                            return i;
-                        }
-                        depth -= 1;
-                    }
-                    ',' if depth == 0 => return i,
-                    _ => {}
+            match bytes[i] {
+                b'\'' | b'"' => {
+                    let (next, _) = Self::scan_js_string(bytes, i, bytes[i]);
+                    i = next;
                 }
+                b'/' => {
+                    i = Self::skip_js_regex(bytes, i);
+                }
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        return i;
+                    }
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' if depth == 0 => return i,
+                _ => i += 1,
             }
-
-            prev_char = c;
         }
 
         content.len()
@@ -501,6 +678,59 @@ module.exports = grammar({
         assert!(grammar.keywords.contains("let"));
         assert!(grammar.keywords.contains("var"));
         assert!(grammar.keywords.contains("const"));
+    }
+
+    #[test]
+    fn test_field_names_not_extracted_as_keywords() {
+        let content = r#"
+module.exports = grammar({
+  name: 'test',
+  rules: {
+    // 'comment_word' should never be treated as a keyword
+    extern_function_declaration: $ => seq(
+      optional($.visibility),
+      'extern',
+      optional(field('symbol', $.string_literal)),
+      'fn',
+      field('name', $.identifier),
+      field('parameters', $.parameters),
+      optional(seq('->', field('return_type', $._type))),
+      optional(';'),
+    ),
+    wildcard_pattern: $ => '_',
+    char_literal: $ => seq("'", choice(/[^'\\]/, $.escape_sequence), "'"),
+    boolean_literal: $ => choice('true', 'false'),
+  },
+});
+"#;
+        let grammar = TreeSitterGrammar::parse(content).unwrap();
+
+        // Real keywords are extracted (including after char_literal with "'")
+        assert!(grammar.keywords.contains("extern"));
+        assert!(grammar.keywords.contains("fn"));
+        assert!(grammar.keywords.contains("true"));
+        assert!(grammar.keywords.contains("false"));
+
+        // AST field names, comments, and wildcard `_` are NOT extracted as keywords
+        for non_keyword in [
+            "symbol",
+            "name",
+            "parameters",
+            "return_type",
+            "comment_word",
+            "_",
+        ] {
+            assert!(
+                !grammar.keywords.contains(non_keyword),
+                "unexpectedly extracted '{}' as a keyword",
+                non_keyword
+            );
+        }
+
+        // All four rules parsed cleanly despite "'" inside char_literal
+        assert_eq!(grammar.rules.len(), 4);
+        assert!(grammar.rules.contains_key("extern_function_declaration"));
+        assert!(grammar.rules.contains_key("boolean_literal"));
     }
 
     #[test]

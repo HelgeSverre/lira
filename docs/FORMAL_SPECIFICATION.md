@@ -110,7 +110,7 @@ unicode_letter = (* Any Unicode character with category L *) ;
 ```ebnf
 keyword = declaration_keyword | control_keyword | type_keyword
         | expr_keyword | concurrency_keyword | modifier_keyword
-        | literal_keyword ;
+        | literal_keyword | error_keyword ;
 
 declaration_keyword = "let" | "var" | "const" | "fn" | "extern" | "class" | "struct"
                     | "enum" | "interface" | "impl" | "trait" | "import"
@@ -118,13 +118,13 @@ declaration_keyword = "let" | "var" | "const" | "fn" | "extern" | "class" | "str
 
 control_keyword = "if" | "else" | "match" | "while" | "for" | "in"
                 | "loop" | "break" | "continue" | "return"
-                | "when" | "case" | "default" ;
+                | "when" | "case" ;
 
 type_keyword = "int" | "float" | "bool" | "string" | "char" | "void" ;
 
 expr_keyword = "as" | "is" | "this" | "super" | "self" | "Self" ;
 
-concurrency_keyword = "spawn" | "select" | "send" | "receive" | "async" | "await" ;
+concurrency_keyword = "spawn" | "select" | "receive" | "async" | "await" ;
 
 modifier_keyword = "abstract" | "extends" | "mut" | "override" | "where" ;
 
@@ -133,7 +133,9 @@ literal_keyword = "true" | "false" | "null" ;
 error_keyword = "try" | "catch" | "finally" | "throw" ;
 ```
 
-**Total keywords**: 53
+**Total keywords**: 60
+
+**Note**: `default` and `send` are intentionally lexed as ordinary identifiers rather than reserved keywords so `fn default()` / `obj.default` and the `send(channel, value)` built-in function remain usable without shadowing. Select arms use `_ => ...` for the default arm and `value -> channel => ...` for sends.
 
 ### 2.6 Literals
 
@@ -1137,11 +1139,11 @@ fn prop_optional_promotion() {
 | `class` | Declaration | Class definition |
 | `const` | Declaration | Constant binding |
 | `continue` | Control | Next iteration |
-| `default` | Control | Default case |
 | `else` | Control | Else branch |
 | `enum` | Declaration | Enum definition |
 | `export` | Module | Export symbol |
 | `extends` | Modifier | Inheritance |
+| `extern` | Declaration | External host function |
 | `false` | Literal | Boolean false |
 | `finally` | Error | Cleanup block |
 | `float` | Type | Float type |
@@ -1168,7 +1170,6 @@ fn prop_optional_promotion() {
 | `select` | Concurrency | Channel select |
 | `self` | Expression | Instance reference |
 | `Self` | Type | Self type |
-| `send` | Concurrency | Channel send |
 | `spawn` | Concurrency | Spawn fiber |
 | `static` | Modifier | Static member |
 | `string` | Type | String type |
@@ -1192,7 +1193,7 @@ fn prop_optional_promotion() {
 ## Appendix B: Grammar Summary
 
 **Productions**: ~85 grammar rules
-**Keywords**: 52
+**Keywords**: 60
 **Operators**: 48
 **Primitive types**: 14
 
