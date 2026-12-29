@@ -10,6 +10,45 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
+/// Drain the HTTP request headers and declared `Content-Length` body before
+/// responding so closing the socket never races with a client's second write.
+fn drain_http_request(stream: &mut std::net::TcpStream) {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if data.len() > 64 * 1024 {
+                    return;
+                }
+            }
+        }
+    };
+    let content_length: usize = String::from_utf8_lossy(&data[..header_end])
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body_read = data.len() - header_end;
+    while body_read < content_length {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body_read += n,
+        }
+    }
+}
+
 /// Tiny localhost HTTP/1.1 server that answers `count` requests with
 /// `200 OK` + the given body, then exits. Returns the bound port.
 fn spawn_http_server(count: usize, body: &'static str) -> u16 {
@@ -21,10 +60,7 @@ fn spawn_http_server(count: usize, body: &'static str) -> u16 {
                 Ok(c) => c,
                 Err(_) => return,
             };
-            // Drain the request up to the end of headers so the client's write
-            // completes before we respond.
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            drain_http_request(&mut stream);
             // `Connection: close` so the client opens a fresh connection per
             // request, matching this one-request-per-connection server (avoids a
             // keep-alive reuse race under concurrent test load).
@@ -49,8 +85,7 @@ fn spawn_http_response(status: &'static str, body: Vec<u8>) -> u16 {
             Ok(c) => c,
             Err(_) => return,
         };
-        let mut buf = [0u8; 4096];
-        let _ = stream.read(&mut buf);
+        drain_http_request(&mut stream);
         let header = format!(
             "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
             body.len()

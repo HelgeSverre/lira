@@ -16,7 +16,7 @@ use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -103,6 +103,7 @@ pub struct LocalCrawlerReport {
 
 pub struct LocalCrawlerServer {
     pub base_url: String,
+    stop: Arc<AtomicBool>,
     report_rx: Receiver<LocalCrawlerReport>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -120,8 +121,14 @@ impl LocalCrawlerServer {
         let (report_tx, report_rx) = mpsc::channel();
         let paths = Arc::new(Mutex::new(Vec::new()));
         let unknown_paths = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
         let join = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // Sequential VM + AOT (compile/link/run) + JIT runs may also wait on
+            // the global execution lanes during parallel parity tests, so keep
+            // the safety ceiling generous and let `finish()` / `Drop` stop the
+            // listener promptly once all backends have exited.
+            let deadline = Instant::now() + Duration::from_secs(120);
             let mut error = None;
             loop {
                 let path_count = paths
@@ -147,7 +154,14 @@ impl LocalCrawlerServer {
                             break;
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            error = Some(format!(
+                                "local crawler server stopped after {} of {} requests",
+                                path_count, expected_requests
+                            ));
+                            break;
+                        }
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(accept_error) => {
@@ -168,16 +182,23 @@ impl LocalCrawlerServer {
         });
         Ok(Self {
             base_url: format!("http://127.0.0.1:{port}"),
+            stop,
             report_rx,
             join: Some(join),
         })
     }
 
     pub fn finish(mut self) -> Result<LocalCrawlerReport, String> {
-        let report = self
-            .report_rx
-            .recv_timeout(Duration::from_secs(6))
-            .map_err(|error| format!("local crawler server did not finish: {error}"))?;
+        let report = match self.report_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(report) => report,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.stop.store(true, Ordering::Release);
+                self.report_rx
+                    .recv_timeout(Duration::from_secs(6))
+                    .map_err(|error| format!("local crawler server did not finish: {error}"))?
+            }
+            Err(error) => return Err(format!("local crawler server did not finish: {error}")),
+        };
         if let Some(join) = self.join.take() {
             join.join()
                 .map_err(|_| "local crawler server panicked".to_string())?;
@@ -188,6 +209,7 @@ impl LocalCrawlerServer {
 
 impl Drop for LocalCrawlerServer {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }

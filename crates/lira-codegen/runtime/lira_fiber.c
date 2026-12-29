@@ -348,18 +348,52 @@ static void lira_switch_to_scheduler(void) {
     lira_ctx_switch(&f->sp, g_sched_sp);
 }
 
-/* Sleep work owns only the copied duration and never enters the Lira runtime. */
+static int64_t lira_monotonic_nanos(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return -1;
+    }
+    return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+}
+
+/* Sleep work owns only the copied duration and never enters the Lira runtime.
+ * Measure progress against CLOCK_MONOTONIC rather than subtracting each 10ms
+ * slice: under heavy host scheduling or timer coalescing a single nanosleep
+ * can overrun its slice, and subtracting the requested slice would accumulate
+ * that jitter on every iteration. */
 static int lira_sleep_work(void *arg, void **result) {
     int64_t millis = *(int64_t *)arg;
-    while (millis > 0 && !lira_io_cancelled()) {
-        int64_t slice = millis > 10 ? 10 : millis;
-        struct timespec ts = {
-            .tv_sec = 0,
-            .tv_nsec = (long)(slice * 1000000),
-        };
-        while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+    int64_t start_ns = lira_monotonic_nanos();
+    if (start_ns >= 0) {
+        int64_t max_add = (INT64_MAX - start_ns) / INT64_C(1000000);
+        int64_t target_ns =
+            millis >= max_add ? INT64_MAX : start_ns + millis * INT64_C(1000000);
+        while (!lira_io_cancelled()) {
+            int64_t now_ns = lira_monotonic_nanos();
+            if (now_ns < 0 || now_ns >= target_ns) {
+                break;
+            }
+            int64_t remaining_ns = target_ns - now_ns;
+            int64_t slice_ns =
+                remaining_ns > INT64_C(10000000) ? INT64_C(10000000) : remaining_ns;
+            struct timespec ts = {
+                .tv_sec = 0,
+                .tv_nsec = (long)slice_ns,
+            };
+            while (!lira_io_cancelled() && nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+            }
         }
-        millis -= slice;
+    } else {
+        while (millis > 0 && !lira_io_cancelled()) {
+            int64_t slice = millis > 10 ? 10 : millis;
+            struct timespec ts = {
+                .tv_sec = 0,
+                .tv_nsec = (long)(slice * 1000000),
+            };
+            while (!lira_io_cancelled() && nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+            }
+            millis -= slice;
+        }
     }
     *result = NULL;
     return lira_io_cancelled() ? 1 : 0;

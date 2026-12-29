@@ -221,7 +221,7 @@ fn start_slow_http_server(expected_requests: usize) -> (String, JoinHandle<()>) 
         for _ in 0..expected_requests {
             let (mut stream, _) = listener.accept().expect("accept slow HTTP request");
             workers.push(thread::spawn(move || {
-                thread::sleep(std::time::Duration::from_millis(180));
+                thread::sleep(std::time::Duration::from_millis(250));
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
                 );
@@ -288,7 +288,7 @@ fn start_delayed_tcp_echo_server(expected_connections: usize) -> (u16, JoinHandl
                 let mut input = [0_u8; 9];
                 stream.read_exact(&mut input).expect("read TCP payload");
                 assert_eq!(&input, b"tcp-ping!");
-                thread::sleep(std::time::Duration::from_millis(180));
+                thread::sleep(std::time::Duration::from_millis(250));
                 stream.write_all(b"echo-ping").expect("write TCP response");
             }));
         }
@@ -2261,6 +2261,7 @@ fn slow_http_requests_overlap_in_aot_workers() {
         }}
         fn main() {{
             let ch: Channel<int> = chan(8)
+            let t0 = time_ms()
             spawn fetch("{base}", ch)
             spawn fetch("{base}", ch)
             spawn fetch("{base}", ch)
@@ -2271,7 +2272,9 @@ fn slow_http_requests_overlap_in_aot_workers() {
             spawn fetch("{base}", ch)
             var total = 0
             for i in 0..8 {{ total = total + recv(ch) }}
+            let elapsed_ms = time_ms() - t0
             println(total)
+            println(elapsed_ms)
         }}
         "#
     );
@@ -2280,18 +2283,26 @@ fn slow_http_requests_overlap_in_aot_workers() {
     let source_path = dir.join("program.li");
     std::fs::write(&source_path, &source).expect("slow HTTP AOT source");
     let output = common::run_aot(&source_path, &source).expect("run slow HTTP AOT binary");
-    let elapsed = output.elapsed;
     let _ = std::fs::remove_dir_all(&dir);
     server.join().expect("slow HTTP server completed");
+    let stdout = output.stdout_text();
+    let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
-        ["1600"]
+        lines.len(),
+        2,
+        "expected [total, elapsed_ms], got: {lines:?}"
+    );
+    assert_eq!(lines[0], "1600");
+    let elapsed_ms: i64 = lines[1]
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid elapsed_ms {:?}: {err}", lines[1]));
+    assert!(
+        elapsed_ms >= 200,
+        "eight 250ms HTTP requests finished impossibly fast ({elapsed_ms}ms)"
     );
     assert!(
-        elapsed < std::time::Duration::from_millis(1_100),
-        "eight delayed HTTP requests exceeded the 4-worker overlap bound: {elapsed:?}"
+        elapsed_ms < 1_500,
+        "eight 250ms HTTP requests exceeded the 4-worker overlap bound (serial >= 2000ms): {elapsed_ms}ms"
     );
 }
 
@@ -2306,6 +2317,7 @@ fn slow_http_requests_overlap_in_jit_workers() {
         }}
         fn main() {{
             let ch: Channel<int> = chan(8)
+            let t0 = time_ms()
             spawn fetch("{base}", ch)
             spawn fetch("{base}", ch)
             spawn fetch("{base}", ch)
@@ -2316,7 +2328,9 @@ fn slow_http_requests_overlap_in_jit_workers() {
             spawn fetch("{base}", ch)
             var total = 0
             for i in 0..8 {{ total = total + recv(ch) }}
-            if total != 1600 {{ println(1 / 0) }}
+            let elapsed_ms = time_ms() - t0
+            println(total)
+            println(elapsed_ms)
         }}
         "#
     );
@@ -2324,18 +2338,33 @@ fn slow_http_requests_overlap_in_jit_workers() {
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let path = dir.join("slow-http.li");
     std::fs::write(&path, &source).expect("write slow HTTP source");
-    let timed = common::run_jit_timed(path.to_str().expect("utf-8 path"), &source);
-    let elapsed = timed
-        .as_ref()
-        .map(|(_, elapsed)| *elapsed)
-        .unwrap_or(std::time::Duration::MAX);
-    let result = timed.map(|(status, _)| status);
+    let captured = common::run_jit_capture(path.to_str().expect("utf-8 path"), &source);
     let _ = std::fs::remove_dir_all(&dir);
     server.join().expect("slow HTTP server completed");
-    assert_eq!(result, Ok(0), "slow HTTP JIT failed: {result:?}");
+    let (status, stdout_bytes) =
+        captured.unwrap_or_else(|err| panic!("slow HTTP JIT failed: {err}"));
+    let stdout = String::from_utf8(stdout_bytes).expect("slow HTTP JIT stdout must be UTF-8");
+    assert_eq!(
+        status, 0,
+        "slow HTTP JIT exited {status}\nstdout:\n{stdout}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected [total, elapsed_ms], got: {lines:?}"
+    );
+    assert_eq!(lines[0], "1600");
+    let elapsed_ms: i64 = lines[1]
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid elapsed_ms {:?}: {err}", lines[1]));
     assert!(
-        elapsed < std::time::Duration::from_millis(1_100),
-        "eight delayed HTTP requests exceeded the 4-worker overlap bound: {elapsed:?}"
+        elapsed_ms >= 200,
+        "eight 250ms HTTP requests finished impossibly fast ({elapsed_ms}ms)"
+    );
+    assert!(
+        elapsed_ms < 1_500,
+        "eight 250ms HTTP requests exceeded the 4-worker overlap bound (serial >= 2000ms): {elapsed_ms}ms"
     );
 }
 
@@ -2361,6 +2390,7 @@ fn delayed_tcp_requests_overlap_in_aot_workers() {
         }}
         fn main() {{
             let ch: Channel<int> = chan(8)
+            let t0 = time_ms()
             spawn talk("127.0.0.1", {port}, ch)
             spawn talk("127.0.0.1", {port}, ch)
             spawn talk("127.0.0.1", {port}, ch)
@@ -2371,7 +2401,9 @@ fn delayed_tcp_requests_overlap_in_aot_workers() {
             spawn talk("127.0.0.1", {port}, ch)
             var total = 0
             for i in 0..8 {{ total = total + recv(ch) }}
+            let elapsed_ms = time_ms() - t0
             println(total)
+            println(elapsed_ms)
         }}
         "#
     );
@@ -2380,18 +2412,26 @@ fn delayed_tcp_requests_overlap_in_aot_workers() {
     let source_path = dir.join("program.li");
     std::fs::write(&source_path, &source).expect("TCP AOT source");
     let output = common::run_aot(&source_path, &source).expect("run TCP AOT binary");
-    let elapsed = output.elapsed;
     let _ = std::fs::remove_dir_all(&dir);
     server.join().expect("TCP server completed");
+    let stdout = output.stdout_text();
+    let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
-        ["8"]
+        lines.len(),
+        2,
+        "expected [total, elapsed_ms], got: {lines:?}"
+    );
+    assert_eq!(lines[0], "8");
+    let elapsed_ms: i64 = lines[1]
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid elapsed_ms {:?}: {err}", lines[1]));
+    assert!(
+        elapsed_ms >= 200,
+        "eight 250ms TCP requests finished impossibly fast ({elapsed_ms}ms)"
     );
     assert!(
-        elapsed < std::time::Duration::from_millis(1_100),
-        "eight delayed TCP requests exceeded the 4-worker overlap bound: {elapsed:?}"
+        elapsed_ms < 1_500,
+        "eight 250ms TCP requests exceeded the 4-worker overlap bound (serial >= 2000ms): {elapsed_ms}ms"
     );
 }
 
@@ -2417,6 +2457,7 @@ fn delayed_tcp_requests_overlap_in_jit_workers() {
         }}
         fn main() {{
             let ch: Channel<int> = chan(8)
+            let t0 = time_ms()
             spawn talk("127.0.0.1", {port}, ch)
             spawn talk("127.0.0.1", {port}, ch)
             spawn talk("127.0.0.1", {port}, ch)
@@ -2427,7 +2468,9 @@ fn delayed_tcp_requests_overlap_in_jit_workers() {
             spawn talk("127.0.0.1", {port}, ch)
             var total = 0
             for i in 0..8 {{ total = total + recv(ch) }}
-            if total != 8 {{ println(1 / 0) }}
+            let elapsed_ms = time_ms() - t0
+            println(total)
+            println(elapsed_ms)
         }}
         "#
     );
@@ -2435,18 +2478,30 @@ fn delayed_tcp_requests_overlap_in_jit_workers() {
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let path = dir.join("tcp.li");
     std::fs::write(&path, &source).expect("write TCP source");
-    let timed = common::run_jit_timed(path.to_str().expect("utf-8 path"), &source);
-    let elapsed = timed
-        .as_ref()
-        .map(|(_, elapsed)| *elapsed)
-        .unwrap_or(std::time::Duration::MAX);
-    let result = timed.map(|(status, _)| status);
+    let captured = common::run_jit_capture(path.to_str().expect("utf-8 path"), &source);
     let _ = std::fs::remove_dir_all(&dir);
     server.join().expect("TCP server completed");
-    assert_eq!(result, Ok(0), "TCP JIT source failed: {result:?}");
+    let (status, stdout_bytes) =
+        captured.unwrap_or_else(|err| panic!("TCP JIT source failed: {err}"));
+    let stdout = String::from_utf8(stdout_bytes).expect("TCP JIT stdout must be UTF-8");
+    assert_eq!(status, 0, "TCP JIT exited {status}\nstdout:\n{stdout}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected [total, elapsed_ms], got: {lines:?}"
+    );
+    assert_eq!(lines[0], "8");
+    let elapsed_ms: i64 = lines[1]
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid elapsed_ms {:?}: {err}", lines[1]));
     assert!(
-        elapsed < std::time::Duration::from_millis(1_100),
-        "eight delayed TCP requests exceeded the 4-worker overlap bound: {elapsed:?}"
+        elapsed_ms >= 200,
+        "eight 250ms TCP requests finished impossibly fast ({elapsed_ms}ms)"
+    );
+    assert!(
+        elapsed_ms < 1_500,
+        "eight 250ms TCP requests exceeded the 4-worker overlap bound (serial >= 2000ms): {elapsed_ms}ms"
     );
 }
 
