@@ -2,7 +2,7 @@
 name = "lirac"
 version = "0.1.0"
 edition = "2021"
-rust-version.workspace = true
+rust-version = "1.85"
 description = "Lira compiler - compiles .li source files to .lic bytecode"
 license = "MIT"
 

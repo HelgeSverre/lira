@@ -2,7 +2,7 @@
 name = "liravm"
 version = "0.1.0"
 edition = "2021"
-rust-version.workspace = true
+rust-version = "1.85"
 description = "Lira Virtual Machine - executes .lic bytecode files"
 license = "MIT"
 

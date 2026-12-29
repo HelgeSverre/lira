@@ -2,7 +2,7 @@
 name = "lira-ui"
 version = "0.1.0"
 edition = "2021"
-rust-version.workspace = true
+rust-version = "1.85"
 description = "Declarative .liui UI format lexer, AST, parser, and Lira codegen"
 license = "MIT"
 
