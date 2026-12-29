@@ -618,6 +618,12 @@ fn test_collect_opcode_runs_and_pushes_null() {
     let mut vm = VM::new(program);
     let result = vm.run();
     assert!(result.is_ok(), "Collect opcode should execute cleanly");
+    #[cfg(not(feature = "std"))]
+    assert_eq!(
+        vm.gc_live_containers(),
+        0,
+        "Collect opcode must reclaim the self-referential array in no_std mode"
+    );
 }
 
 #[cfg(feature = "std")]

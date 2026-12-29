@@ -105,7 +105,7 @@ impl VM {
                 match &$b {
                     sys_pat!($a, $b) => {
                         let result = self.runtime.$method(sys_call!($a, $b));
-                        self.stack.push(sys_wrap!($ret, result));
+                        self.push_tracked(sys_wrap!($ret, result));
                         Ok(())
                     }
                     _ => Err(concat!($name, " requires ", sys_desc!($a), " argument").to_string()),
@@ -118,7 +118,7 @@ impl VM {
                 match ( $( &$b ),+ , ) {
                     ( $( sys_pat!($a, $b) ),+ , ) => {
                         let result = self.runtime.$method( $( sys_call!($a, $b) ),+ );
-                        self.stack.push(sys_wrap!($ret, result));
+                        self.push_tracked(sys_wrap!($ret, result));
                         Ok(())
                     }
                     _ => Err(concat!(
@@ -148,7 +148,7 @@ impl VM {
         macro_rules! sys_noarg {
             ($ret:ident : $method:ident) => {{
                 let result = self.runtime.$method();
-                self.stack.push(sys_wrap!($ret, result));
+                self.push_tracked(sys_wrap!($ret, result));
                 Ok(())
             }};
         }
@@ -580,7 +580,7 @@ impl VM {
                 match &input {
                     Value::String(s) => match self.runtime.json_parse(s) {
                         Ok(value) => {
-                            self.stack.push(value);
+                            self.push_tracked(value);
                             Ok(())
                         }
                         Err(_e) => {
@@ -773,7 +773,7 @@ impl VM {
                     .into_iter()
                     .map(|s| Value::String(Rc::new(s)))
                     .collect();
-                self.stack.push(Value::Array(Gc::new(GcCell::new(arr))));
+                self.push_tracked(Value::Array(Gc::new(GcCell::new(arr))));
                 Ok(())
             }
             // is_dir(path: string) -> bool
@@ -842,8 +842,7 @@ impl VM {
                     Err(e) => (-1, e),
                 };
                 let tuple = vec![Value::Int(status), Value::String(Rc::new(body))];
-                self.stack
-                    .push(Value::Tuple(Gc::new(GcCell::new(TupleData::sealed(tuple)))));
+                self.push_tracked(Value::Tuple(Gc::new(GcCell::new(TupleData::sealed(tuple)))));
                 Ok(())
             }
             // http_post(url: string, body: string, content_type: string) -> (int, string)
@@ -876,8 +875,7 @@ impl VM {
                         Err(e) => (-1, e),
                     };
                 let tuple = vec![Value::Int(status), Value::String(Rc::new(response_body))];
-                self.stack
-                    .push(Value::Tuple(Gc::new(GcCell::new(TupleData::sealed(tuple)))));
+                self.push_tracked(Value::Tuple(Gc::new(GcCell::new(TupleData::sealed(tuple)))));
                 Ok(())
             }
             // http_request(method: string, url: string, headers: string, body: string) -> (int, string)
@@ -922,8 +920,7 @@ impl VM {
                         Err(e) => (-1, e),
                     };
                 let tuple = vec![Value::Int(status), Value::String(Rc::new(response_body))];
-                self.stack
-                    .push(Value::Tuple(Gc::new(GcCell::new(TupleData::sealed(tuple)))));
+                self.push_tracked(Value::Tuple(Gc::new(GcCell::new(TupleData::sealed(tuple)))));
                 Ok(())
             }
 

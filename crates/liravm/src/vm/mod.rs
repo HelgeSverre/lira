@@ -13,6 +13,9 @@ mod tests;
 
 use crate::bytecode::Program;
 use crate::collections::{HashMap, HashSet};
+#[cfg(not(feature = "std"))]
+use crate::cycle_gc::CycleCollector;
+use crate::cycle_gc::CycleGcStats;
 use crate::debug::{ExecutionState, PauseFlag, StepContext, StepOutcome};
 use crate::fiber::{FiberEvent, FiberEventQueue, Scheduler};
 use crate::heap::Gc;
@@ -284,6 +287,10 @@ pub struct VM {
     /// since startup. Drives the periodic auto-collection at the interpreter
     /// loop boundary (see [`VM::AUTO_COLLECT_INTERVAL`]).
     allocations: u64,
+    /// Deterministic zero-`unsafe` trial-deletion cycle collector used in
+    /// `no_std` builds where `Gc<T> = Rc<T>`.
+    #[cfg(not(feature = "std"))]
+    pub(super) cycle_gc: CycleCollector,
     /// Source context for the first runtime error, including errors reported
     /// by a parked child fiber after the root fiber has moved on.
     error_context: Option<ErrorContext>,
@@ -298,19 +305,31 @@ impl VM {
 
     /// Number of cyclic-capable heap allocations between automatic collections.
     ///
-    /// The tracing cycle collector is also driven implicitly by rust-gc's own
-    /// allocation-threshold heuristic (it may collect inside `Gc::new`), but we
-    /// additionally force a collection from the interpreter loop every this many
-    /// object/array/closure allocations. Driving it from the loop boundary
-    /// guarantees collection happens at a point where no `GcCell` is borrowed
-    /// (every `execute_*` handler releases its borrows before returning), making
-    /// the trigger deterministic and independent of allocation-site timing.
-    const AUTO_COLLECT_INTERVAL: u64 = 100_000;
+    /// Under `feature = "std"`, the tracing cycle collector is also driven
+    /// implicitly by rust-gc's own allocation-threshold heuristic, and under
+    /// `not(feature = "std")` this interval drives the VM-owned trial-deletion
+    /// cycle collector. Driving collection from the interpreter loop boundary
+    /// guarantees it happens at a point where no `GcCell` is borrowed (every
+    /// `execute_*` handler releases its borrows before returning), making the
+    /// trigger deterministic and independent of allocation-site timing.
+    pub const AUTO_COLLECT_INTERVAL: u64 = 100_000;
 
     /// Record a cyclic-capable heap allocation (object, array, or closure).
     #[inline]
     fn note_allocation(&mut self) {
         self.allocations = self.allocations.wrapping_add(1);
+    }
+
+    /// Push a value onto the operand stack, registering any newly created
+    /// cyclic-capable heap containers with the `no_std` cycle collector.
+    #[inline]
+    pub(super) fn push_tracked(&mut self, value: Value) {
+        #[cfg(not(feature = "std"))]
+        {
+            let added = self.cycle_gc.track_value(&value);
+            self.allocations = self.allocations.wrapping_add(added as u64);
+        }
+        self.stack.push(value);
     }
 
     /// Create a new VM with the given program using the default platform
@@ -333,6 +352,13 @@ impl VM {
             .and_then(|seed| seed.parse::<u64>().ok())
             .filter(|seed| *seed != 0)
             .unwrap_or(Self::DEFAULT_SELECT_SEED);
+
+        #[cfg(not(feature = "std"))]
+        let mut cycle_gc = CycleCollector::new();
+        #[cfg(not(feature = "std"))]
+        for constant in &program.constants {
+            cycle_gc.track_value(constant);
+        }
 
         Self {
             program,
@@ -366,6 +392,8 @@ impl VM {
             exit_requested: false,
             fiber_call_stacks: HashMap::new(),
             allocations: 0,
+            #[cfg(not(feature = "std"))]
+            cycle_gc,
             error_context: None,
         }
     }
@@ -627,13 +655,47 @@ impl VM {
         }
     }
 
+    /// Run a garbage collection pass on this VM.
+    ///
+    /// Under `not(feature = "std")`, executes the deterministic zero-`unsafe`
+    /// trial-deletion cycle collector and returns exact [`CycleGcStats`].
+    ///
+    /// Under `feature = "std"`, triggers the thread-local tracing collector
+    /// (`gc::force_collect()`) and returns [`CycleGcStats::default()`] because
+    /// the `gc` crate does not maintain per-VM container counts.
+    ///
+    /// Must only be called when no VM heap container (`GcCell`) is mutably
+    /// borrowed; in `no_std` builds any unexpectedly borrowed container is
+    /// conservatively kept live rather than panicking.
+    pub fn collect_garbage(&mut self) -> CycleGcStats {
+        self.allocations = 0;
+        #[cfg(feature = "std")]
+        {
+            crate::heap::force_collect();
+            CycleGcStats::default()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.cycle_gc.collect()
+        }
+    }
+
+    /// Return the number of currently live cyclic-capable heap containers
+    /// tracked by this VM's `no_std` cycle collector.
+    ///
+    /// Includes both reachable containers and unreachable reference cycles not
+    /// yet reclaimed by a collection pass.
+    #[cfg(not(feature = "std"))]
+    pub fn gc_live_containers(&self) -> usize {
+        self.cycle_gc.live_containers()
+    }
+
     /// Auto-collection safe point. Must only be called at an instruction
     /// boundary where no `GcCell` borrow guard is alive.
     #[inline]
     pub(super) fn maybe_collect_gc(&mut self) {
         if self.allocations >= Self::AUTO_COLLECT_INTERVAL {
-            self.allocations = 0;
-            crate::heap::force_collect();
+            self.collect_garbage();
         }
     }
 
@@ -1302,5 +1364,23 @@ impl VM {
                 b.type_name()
             )),
         }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl Drop for VM {
+    fn drop(&mut self) {
+        // Release all VM-owned roots before running a final cycle collection so
+        // cyclic structures held only by this VM are deterministically freed on
+        // teardown while any value still held by external host Rust code stays
+        // intact.
+        self.stack.clear();
+        self.locals.clear();
+        self.call_stack.clear();
+        self.fiber_call_stacks.clear();
+        self.scheduler = Scheduler::new();
+        self.program.constants.clear();
+        self.host_registry = HostRegistry::new();
+        self.cycle_gc.collect();
     }
 }
