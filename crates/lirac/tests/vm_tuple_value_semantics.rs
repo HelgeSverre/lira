@@ -150,7 +150,8 @@ match value {
         opcodes.push(opcode);
         offset += 1;
         offset += match opcode {
-            lira_core::opcode::Opcode::LoadConst | lira_core::opcode::Opcode::Jump => 2,
+            lira_core::opcode::Opcode::LoadConst => 2,
+            lira_core::opcode::Opcode::Jump => 4,
             lira_core::opcode::Opcode::NewTuple
             | lira_core::opcode::Opcode::Dup
             | lira_core::opcode::Opcode::CopyValue
@@ -200,15 +201,17 @@ fn tuple_index_assignment_is_diagnosed_at_the_target_span() {
 
 #[test]
 fn old_bytecode_versions_are_rejected_after_tuple_encoding_change() {
-    let mut bytecode = lirac::compile("println((1, 2))").expect("compile tuple bytecode");
-    bytecode[4..8].copy_from_slice(&1_u32.to_le_bytes());
-    let error = liravm::bytecode::load(&bytecode)
-        .err()
-        .expect("v1 bytecode must be rejected");
-    assert!(
-        error.contains("Unsupported version: 1"),
-        "unexpected error: {error}"
-    );
+    for legacy_version in [1_u32, 2_u32] {
+        let mut bytecode = lirac::compile("println((1, 2))").expect("compile tuple bytecode");
+        bytecode[4..8].copy_from_slice(&legacy_version.to_le_bytes());
+        let error = liravm::bytecode::load(&bytecode)
+            .err()
+            .expect("legacy bytecode version must be rejected");
+        assert!(
+            error.contains(&format!("Unsupported bytecode version: {legacy_version}")),
+            "unexpected error: {error}"
+        );
+    }
 }
 
 #[test]

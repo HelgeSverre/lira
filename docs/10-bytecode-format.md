@@ -28,15 +28,19 @@ therefore emit both records, including a zero count, when writing debug data.
 | Offset | Size | Field | Meaning |
 | ---: | ---: | --- | --- |
 | 0 | 4 | `magic: u32` | `BYTECODE_MAGIC`, the bytes `LiC\0` (`0x0043694c` as little-endian `u32`) |
-| 4 | 4 | `version: u32` | Exact format generation; current value is `2` |
+| 4 | 4 | `version: u32` | Exact format generation; current value is `3` |
 | 8 | 4 | `flags: u32` | Currently written as zero and ignored by the loader |
 | 12 | 4 | `entry_point: u32` | Entry bytecode offset; current compiler writes zero |
 | 16 | 4 | `constant_count: u32` | Number of constant records immediately following |
 | 20 | 4 | `function_count: u32` | Compiler function count; the current loader validates no function table and leaves `Program.functions` empty |
 
 The reader rejects a short header, a wrong magic, or any version other than
-the exact current `BYTECODE_VERSION` (2). It caps the constant count at 65,536
-and the code length at 10,000,000 bytes before allocating those structures.
+the exact current `BYTECODE_VERSION` (3). Version 3 widened code-section branch
+and target offsets (`Jump`, `JumpIfTrue`, `JumpIfFalse`, `Select`, `MakeClosure`,
+`Spawn`, and `InterfaceBox` witness kind `1`) from 16-bit to 32-bit little-endian
+values so programs larger than 64 KiB encode cleanly. The loader caps the
+constant count at 65,536 and the code length at 10,000,000 bytes before
+allocating those structures.
 
 ## Constant pool
 
@@ -116,4 +120,4 @@ UTF-8 strings, unknown constant tags, excessive constant/code sizes, bad magic,
 and unsupported versions. It does not verify that every code byte is reachable
 or that `function_count` agrees with a serialized function table: there is no
 such table in this format. A `.lic` file is therefore portable only between
-readers implementing this exact sequential version-2 format.
+readers implementing this exact sequential version-3 format.

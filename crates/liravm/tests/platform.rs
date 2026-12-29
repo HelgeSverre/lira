@@ -1061,20 +1061,20 @@ fn noop_platform_fibers_channels_and_events_work_without_std_mpsc() {
     //   3:     ChanNew
     //   4..7:  StoreLocal 0 (ch)
     //   7..10: LoadLocal 0 (ch)
-    //  10..14: Spawn worker@25, arg_count=1
-    //  14:     Pop (fiber handle)
-    //  15..18: LoadLocal 0 (ch)
-    //  18:     ChanRecv -> pushes (value, ok)
-    //  19:     Pop (ok)
-    //  20:     Println (value)
-    //  21..24: LoadConst 1 (null)
-    //  24:     Return
-    //  -- worker @ 25 --
-    //  25..28: LoadLocal 0 (ch)
-    //  28..31: LoadConst 2 (99)
-    //  31:     ChanSend
-    //  32..35: LoadConst 1 (null)
-    //  35:     Return
+    //  10..16: Spawn worker@27, arg_count=1
+    //  16:     Pop (fiber handle)
+    //  17..20: LoadLocal 0 (ch)
+    //  20:     ChanRecv -> pushes (value, ok)
+    //  21:     Pop (ok)
+    //  22:     Println (value)
+    //  23..26: LoadConst 1 (null)
+    //  26:     Return
+    //  -- worker @ 27 --
+    //  27..30: LoadLocal 0 (ch)
+    //  30..33: LoadConst 2 (99)
+    //  33:     ChanSend
+    //  34..37: LoadConst 1 (null)
+    //  37:     Return
     let constants = vec![Value::Int(1), Value::Null, Value::Int(99)];
     let mut code = Vec::new();
     push_const(&mut code, 0);
@@ -1084,7 +1084,7 @@ fn noop_platform_fibers_channels_and_events_work_without_std_mpsc() {
     code.push(Opcode::LoadLocal as u8);
     code.extend_from_slice(&0u16.to_le_bytes());
     code.push(Opcode::Spawn as u8);
-    code.extend_from_slice(&25u16.to_le_bytes());
+    code.extend_from_slice(&27u32.to_le_bytes());
     code.push(1u8);
     code.push(Opcode::Pop as u8);
     code.push(Opcode::LoadLocal as u8);
@@ -1094,8 +1094,8 @@ fn noop_platform_fibers_channels_and_events_work_without_std_mpsc() {
     code.push(Opcode::Println as u8);
     push_const(&mut code, 1);
     code.push(Opcode::Return as u8);
-    assert_eq!(code.len(), 25);
-    // worker @ 25
+    assert_eq!(code.len(), 27);
+    // worker @ 27
     code.push(Opcode::LoadLocal as u8);
     code.extend_from_slice(&0u16.to_le_bytes());
     push_const(&mut code, 2);

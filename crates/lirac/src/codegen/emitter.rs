@@ -206,7 +206,7 @@ impl CodeGenerator {
                             .map(|function| function.code_offset)
                         {
                             self.emit_u8(1);
-                            self.emit_checked_u16(offset, "interface method code offset");
+                            self.emit_checked_u32(offset, "interface method code offset");
                             emitted = true;
                         }
                     }
@@ -551,25 +551,29 @@ impl CodeGenerator {
         self.code.push((value >> 8) as u8);
     }
 
-    pub(super) fn emit_i16(&mut self, value: i16) {
-        self.emit_u16(value as u16);
+    pub(super) fn emit_u32(&mut self, value: u32) {
+        self.code.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub(super) fn emit_i32(&mut self, value: i32) {
+        self.code.extend_from_slice(&value.to_le_bytes());
     }
 
     pub(super) fn current_offset(&self) -> usize {
         self.code.len()
     }
 
-    pub(super) fn compute_jump_delta(&mut self, offset: usize, target: usize) -> i16 {
-        let delta = (target as i128) - (offset as i128) - 2;
-        match i16::try_from(delta) {
+    pub(super) fn compute_jump_delta(&mut self, offset: usize, target: usize) -> i32 {
+        let delta = (target as i128) - (offset as i128) - 4;
+        match i32::try_from(delta) {
             Ok(d) => d,
             Err(_) => {
                 self.errors.push(CodegenError::GenericError {
                     message: format!(
-                        "Jump offset {} exceeds i16 range ({}..={})",
+                        "Jump offset {} exceeds i32 range ({}..={})",
                         delta,
-                        i16::MIN,
-                        i16::MAX
+                        i32::MIN,
+                        i32::MAX
                     ),
                 });
                 0
@@ -579,15 +583,14 @@ impl CodeGenerator {
 
     pub(super) fn patch_jump(&mut self, offset: usize, target: usize) {
         let delta = self.compute_jump_delta(offset, target);
-        self.code[offset] = (delta & 0xFF) as u8;
-        self.code[offset + 1] = ((delta >> 8) & 0xFF) as u8;
+        self.code[offset..offset + 4].copy_from_slice(&delta.to_le_bytes());
     }
 
     pub(super) fn emit_jump_to(&mut self, target: usize) {
         self.emit_opcode(Opcode::Jump);
         let offset = self.current_offset();
         let delta = self.compute_jump_delta(offset, target);
-        self.emit_i16(delta);
+        self.emit_i32(delta);
     }
 
     pub(super) fn enter_frame(
@@ -827,7 +830,7 @@ impl CodeGenerator {
         // Skip over the inline thunk so linear execution never falls into it.
         self.emit_opcode(Opcode::Jump);
         let skip_jump = self.current_offset();
-        self.emit_i16(0);
+        self.emit_i32(0);
 
         let thunk_offset = self.current_offset();
         if let Some(info) = self.extern_fns.get_mut(name) {
@@ -912,7 +915,7 @@ impl CodeGenerator {
         }
         self.emit_opcode(Opcode::MakeClosure);
         let offset_operand = self.current_offset();
-        self.emit_checked_u16(offset, "function closure code offset");
+        self.emit_checked_u32(offset, "function closure code offset");
         if offset == 0 {
             self.pending_closure_patches
                 .push((offset_operand, name.to_string()));
@@ -1181,21 +1184,21 @@ impl CodeGenerator {
         }
     }
 
-    pub(super) fn emit_checked_u16(&mut self, value: usize, description: &str) {
-        match u16::try_from(value) {
-            Ok(value) => self.emit_u16(value),
+    pub(super) fn emit_checked_u32(&mut self, value: usize, description: &str) {
+        match u32::try_from(value) {
+            Ok(value) => self.emit_u32(value),
             Err(_) => {
                 self.errors.push(CodegenError::GenericError {
                     message: format!(
                         "{} {} exceeds the bytecode limit of {}",
                         description,
                         value,
-                        u16::MAX
+                        u32::MAX
                     ),
                 });
                 // Keep the instruction stream parseable; compilation returns
                 // the diagnostic and never exposes this placeholder.
-                self.emit_u16(0);
+                self.emit_u32(0);
             }
         }
     }

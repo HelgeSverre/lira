@@ -75,15 +75,15 @@ recursively copied, while reference-semantic values retain their handles.
 
 | Byte | Opcode | Operands | Stack effect |
 | --- | --- | --- | --- |
-| `0x50` | `Jump` | `relative_offset: i16` | `( -- )` |
-| `0x51` | `JumpIfTrue` | `relative_offset: i16` | `( condition -- )` |
-| `0x52` | `JumpIfFalse` | `relative_offset: i16` | `( condition -- )` |
+| `0x50` | `Jump` | `relative_offset: i32` | `( -- )` |
+| `0x51` | `JumpIfTrue` | `relative_offset: i32` | `( condition -- )` |
+| `0x52` | `JumpIfFalse` | `relative_offset: i32` | `( condition -- )` |
 | `0x60` | `Call` | `arg_count: u8` | `( args... callee -- result )` |
 | `0x61` | `Return` | — | `( result -- )` |
 | `0x62` | `TailCall` | `arg_count: u8` | `( args... callee -- result )` |
 | `0x63` | `CallHost` | `symbol_name_constant: u16`, `arg_count: u8` | `( args... -- result )` |
 
-Jump offsets are relative to the instruction pointer after the `i16` operand.
+Jump offsets are relative to the instruction pointer after the `i32` operand.
 `TailCall` replaces the current call frame; its eventual `Return` resumes the
 current frame's caller. `CallHost` resolves the string constant at
 `symbol_name_constant`, pops `arg_count` arguments in declaration order,
@@ -125,13 +125,13 @@ method_count: u8
 repeat method_count times:
     method_name_constant: u16
     witness_kind: u8
-    [function_code_offset: u16]  // only for kind 1
+    [function_code_offset: u32]  // only for kind 1
     [intrinsic_id: u8]           // only for kind 2
 ```
 
 Witness kinds are `0` (look up a callable method on an object/struct, or reuse
 the method from an existing interface), `1` (a direct bytecode function at the
-following `u16` code offset), `2` (the following intrinsic: `0` string `len`,
+following `u32` code offset), `2` (the following intrinsic: `0` string `len`,
 `1` array `len`, `2` array `push`, `3` array `pop`), and `3` (resolve a method
 from an erased receiver at runtime). The VM stores the receiver and resolved
 methods in `Value::Interface`; missing or non-callable methods are runtime
@@ -146,7 +146,7 @@ Its `arg_count` excludes the implicit receiver.
 
 | Byte | Opcode | Operands | Stack effect |
 | --- | --- | --- | --- |
-| `0x90` | `Spawn` | `code_offset: u16`, `arg_count: u8` | `( args... -- fiber )` |
+| `0x90` | `Spawn` | `code_offset: u32`, `arg_count: u8` | `( args... -- fiber )` |
 | `0x91` | `Yield` | — | `( -- )` |
 | `0x92` | `FiberId` | — | `( -- int )` |
 | `0xA0` | `ChanNew` | — | `( capacity -- channel )` |
@@ -154,11 +154,12 @@ Its `arg_count` excludes the implicit receiver.
 | `0xA2` | `ChanRecv` | — | `( channel -- value open )` |
 | `0xA3` | `ChanClose` | — | `( channel -- )` |
 | `0xA5` | `Select` | see below | `( arm-operands... -- selected-arm-result? )` |
-| `0xB0` | `MakeClosure` | `code_offset: u16`, `capture_count: u8` | `( captures... -- closure )` |
+| `0xB0` | `MakeClosure` | `code_offset: u32`, `capture_count: u8` | `( captures... -- closure )` |
 | `0xB1` | `LoadCapture` | `capture_index: u8` | `( -- value )` |
 
 `Select` is encoded as `u8 arm_count`, followed by one `u8` tag per arm and one
-`i16` body-relative offset per arm. Tags are `0` (receive), `1` (send), and
+`i32` body-relative offset per arm (each relative to the byte immediately after
+that `i32` field). Tags are `0` (receive), `1` (send), and
 `2` (default). Code generation places arm operands on the stack in arm order:
 a receive arm contributes its channel, a send arm contributes channel then
 value, and a default arm contributes nothing. The VM deterministically chooses

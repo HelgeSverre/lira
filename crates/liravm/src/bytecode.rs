@@ -120,7 +120,10 @@ pub fn load(bytes: &[u8]) -> Result<Program, String> {
         return Err(format!("Invalid magic number: 0x{:08X}", magic));
     }
     if version != BYTECODE_VERSION {
-        return Err(format!("Unsupported version: {}", version));
+        return Err(format!(
+            "Unsupported bytecode version: {} (expected {})",
+            version, BYTECODE_VERSION
+        ));
     }
 
     if constant_count > MAX_CONSTANT_COUNT {
@@ -356,6 +359,37 @@ mod tests {
                 "Expected an entry-point-out-of-bounds error, got: {}",
                 err
             ),
+        }
+    }
+
+    #[test]
+    fn test_reject_v2_bytecode_version() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&BYTECODE_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes()); // legacy v2 version
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u32.to_le_bytes()); // entry_point
+        buf.extend_from_slice(&0u32.to_le_bytes()); // constant_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // function_count
+        buf.extend_from_slice(&1u32.to_le_bytes()); // code_len
+        buf.push(0xFFu8); // Halt
+        buf.extend_from_slice(&0u32.to_le_bytes()); // line_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // filename_len
+
+        match load(&buf) {
+            Ok(_) => panic!("Expected error for legacy v2 bytecode"),
+            Err(err) => {
+                assert!(
+                    err.contains("Unsupported bytecode version"),
+                    "Expected 'Unsupported bytecode version' error, got: {}",
+                    err
+                );
+                assert!(
+                    err.contains('2'),
+                    "Expected rejected version 2 in error, got: {}",
+                    err
+                );
+            }
         }
     }
 }

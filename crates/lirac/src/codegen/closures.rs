@@ -579,7 +579,7 @@ impl CodeGenerator {
 
         self.emit_opcode(Opcode::Jump);
         let skip_jump = self.current_offset();
-        self.emit_i16(0);
+        self.emit_i32(0);
         let lambda_start = self.current_offset();
 
         let prev_locals = core::mem::take(&mut self.locals);
@@ -611,7 +611,7 @@ impl CodeGenerator {
             self.emit_u16(func_idx);
         } else {
             self.emit_opcode(Opcode::MakeClosure);
-            self.emit_checked_u16(lambda_start, "closure code offset");
+            self.emit_checked_u32(lambda_start, "closure code offset");
             self.emit_u8(lambda_captures.len() as u8);
         }
     }
@@ -887,12 +887,12 @@ impl CodeGenerator {
 
     pub(super) fn emit_spawn_wrapper(&mut self, line: usize, column: usize) -> Option<usize> {
         let wrapper_offset = self.current_offset();
-        if wrapper_offset > u16::MAX as usize {
+        if u32::try_from(wrapper_offset).is_err() {
             self.errors.push(CodegenError::GenericError {
                 message: format!(
                     "spawn wrapper code offset {} exceeds the bytecode limit of {}",
                     wrapper_offset,
-                    u16::MAX
+                    u32::MAX
                 ),
             });
             return None;
@@ -935,27 +935,27 @@ impl CodeGenerator {
         // Spawn takes one argument: the closure. Its wrapper is emitted after
         // a parent jump so ordinary execution cannot fall through into either
         // synthetic body.
-        // Spawn is four bytes (opcode + u16 offset + u8 arity), followed by
-        // the three-byte parent jump.
-        let wrapper_offset = self.current_offset() + 7;
-        if wrapper_offset > u16::MAX as usize {
+        // Spawn is six bytes (opcode + u32 offset + u8 arity), followed by
+        // the five-byte parent jump (opcode + i32 offset).
+        let wrapper_offset = self.current_offset() + 11;
+        if u32::try_from(wrapper_offset).is_err() {
             self.errors.push(CodegenError::GenericError {
                 message: format!(
                     "spawn wrapper code offset {} exceeds the bytecode limit of {}",
                     wrapper_offset,
-                    u16::MAX
+                    u32::MAX
                 ),
             });
             self.emit_opcode(Opcode::Pop);
             return;
         }
         self.emit_opcode(Opcode::Spawn);
-        self.emit_checked_u16(wrapper_offset, "spawn code offset");
+        self.emit_checked_u32(wrapper_offset, "spawn code offset");
         self.emit_u8(1);
 
         self.emit_opcode(Opcode::Jump);
         let skip_wrapper = self.current_offset();
-        self.emit_i16(0);
+        self.emit_i32(0);
         let Some(actual_wrapper_offset) =
             self.emit_spawn_wrapper(inner.span.line, inner.span.column)
         else {

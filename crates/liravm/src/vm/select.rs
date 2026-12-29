@@ -45,10 +45,10 @@ impl VM {
     /// Encoding (operands follow the opcode byte; `self.ip` is positioned just
     /// past the opcode when this is called):
     /// ```text
-    /// Select(0xA5) u8:arm_count  [arm_count × u8:tag]  [arm_count × i16:body_rel]
+    /// Select(0xA5) u8:arm_count  [arm_count × u8:tag]  [arm_count × i32:body_rel]
     /// ```
     /// Tags: 0 = recv, 1 = send, 2 = default. Each `body_rel` is relative to the
-    /// byte just after that i16 (same convention as `patch_jump`). The per-arm
+    /// byte just after that i32 (same convention as `patch_jump`). The per-arm
     /// operands are pushed onto the stack by codegen *before* the opcode, in arm
     /// order: recv pushes the channel; send pushes channel then value; default
     /// pushes nothing.
@@ -72,8 +72,8 @@ impl VM {
 
         let mut body_targets = Vec::with_capacity(arm_count);
         for _ in 0..arm_count {
-            let rel = self.read_i16()?;
-            // Target is relative to the byte after this i16 field.
+            let rel = self.read_i32()?;
+            // Target is relative to the byte after this i32 field.
             let target = self.compute_jump_target(rel)?;
             body_targets.push(target);
         }

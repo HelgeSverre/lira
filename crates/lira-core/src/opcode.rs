@@ -51,7 +51,7 @@ pub enum Opcode {
     Shr = 0x48,
     UShr = 0x49,
 
-    // Control flow
+    // Control flow (32-bit LE signed relative offsets)
     Jump = 0x50,
     JumpIfTrue = 0x51,
     JumpIfFalse = 0x52,
@@ -74,6 +74,7 @@ pub enum Opcode {
     NewObject = 0x72,
     NewStruct = 0x73,
     /// Box a receiver with a deterministic interface witness table.
+    /// Witness kind `1` encodes `function_code_offset: u32` (LE).
     InterfaceBox = 0x74,
     /// Call a method in an interface witness table. Operands are a method-name
     /// constant index, followed by the explicit argument count.
@@ -96,6 +97,7 @@ pub enum Opcode {
     TupleSet = 0x87,
 
     // Fiber operations
+    /// Spawn a fiber: `code_offset: u32` (LE), `arg_count: u8`.
     Spawn = 0x90,
     Yield = 0x91,
     FiberId = 0x92,
@@ -106,9 +108,11 @@ pub enum Opcode {
     ChanRecv = 0xA2,
     ChanClose = 0xA3,
     // Reserved: ChanTryRecv (0xA4) — non-blocking recv not yet implemented
+    /// Select over channel arms: `arm_count: u8`, `[tag: u8]`, `[body_rel: i32]` (LE).
     Select = 0xA5,
 
     // Closure operations
+    /// Create a closure: `code_offset: u32` (LE), `capture_count: u8`.
     MakeClosure = 0xB0,
     LoadCapture = 0xB1,
 

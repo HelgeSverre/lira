@@ -108,12 +108,12 @@ println(choose(true))
         .iter()
         .find(|function| function.name == "choose")
         .expect("choose function should be present");
-    let main_delta = i16::from_le_bytes(
-        program.code[1..3]
+    let main_delta = i32::from_le_bytes(
+        program.code[1..5]
             .try_into()
-            .expect("entry jump must have a two-byte operand"),
+            .expect("entry jump must have a four-byte operand"),
     );
-    let main_start = (3i32 + i32::from(main_delta)) as u32;
+    let main_start = (5i64 + i64::from(main_delta)) as u32;
     let function_end = program
         .debug_info
         .function_symbols
@@ -142,31 +142,28 @@ println(choose(true))
         offset += 1;
         match Opcode::from_byte(opcode) {
             Some(Opcode::Jump) | Some(Opcode::JumpIfFalse) | Some(Opcode::JumpIfTrue) => {
-                let delta = i16::from_le_bytes(
-                    program.code[offset..offset + 2]
+                let delta = i32::from_le_bytes(
+                    program.code[offset..offset + 4]
                         .try_into()
-                        .expect("jump must have a two-byte operand"),
+                        .expect("jump must have a four-byte operand"),
                 );
-                let target = (offset as isize + 2 + delta as isize) as usize;
+                let target = (offset as i64 + 4 + i64::from(delta)) as usize;
                 assert!(
                     (function_start..function_end).contains(&target),
                     "branch at {} escapes choose to {}",
                     offset - 1,
                     target
                 );
-                offset += 2;
+                offset += 4;
             }
             Some(Opcode::LoadConst)
             | Some(Opcode::LoadLocal)
             | Some(Opcode::StoreLocal)
             | Some(Opcode::GetField)
-            | Some(Opcode::SetField)
-            | Some(Opcode::ArrayGet)
-            | Some(Opcode::ArraySet) => offset += 2,
+            | Some(Opcode::SetField) => offset += 2,
+            Some(Opcode::Spawn) | Some(Opcode::MakeClosure) => offset += 5,
             Some(Opcode::Call)
             | Some(Opcode::TailCall)
-            | Some(Opcode::Spawn)
-            | Some(Opcode::MakeClosure)
             | Some(Opcode::TypeIs)
             | Some(Opcode::Cast) => {
                 if opcode == Opcode::TailCall as u8 {

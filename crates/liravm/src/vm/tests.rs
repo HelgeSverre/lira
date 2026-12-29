@@ -485,6 +485,7 @@ fn channel_construction_rejects_negative_and_excessive_capacity_before_allocatio
 #[test]
 fn test_jump_if_false() {
     // Skip printing 42 if false
+    let skip = 4_i32.to_le_bytes();
     let program = make_program(
         vec![Value::Bool(false), Value::Int(42), Value::Int(100)],
         vec![
@@ -492,8 +493,10 @@ fn test_jump_if_false() {
             0,
             0, // Load false
             Opcode::JumpIfFalse as u8,
-            4,
-            0, // Jump +4 from byte 6 -> byte 10 (Load 100), skipping Print 42
+            skip[0],
+            skip[1],
+            skip[2],
+            skip[3], // Jump +4 from byte 8 -> byte 12 (Load 100), skipping Print 42
             Opcode::LoadConst as u8,
             1,
             0,                   // Load 42 (skipped)
@@ -506,8 +509,10 @@ fn test_jump_if_false() {
         ],
     );
     let mut vm = VM::new(program);
+    vm.set_capture_output(true);
     let result = vm.run();
     assert!(result.is_ok());
+    assert_eq!(vm.get_output(), &["100".to_string()]);
 }
 
 #[test]
@@ -516,12 +521,15 @@ fn test_jump_past_end_of_code_is_an_error() {
     // reported as an error rather than silently falling off the end of the
     // interpreter loop (which used to exit cleanly with code 0, dropping
     // any pending fibers).
+    let rel = 10_i32.to_le_bytes();
     let program = make_program(
         Vec::new(),
         vec![
             Opcode::Jump as u8,
-            10,
-            0,                  // Jump forward +10 from byte 3 -> 13 (past end)
+            rel[0],
+            rel[1],
+            rel[2],
+            rel[3],             // Jump forward +10 from byte 5 -> 15 (past end)
             Opcode::Halt as u8, // would never be reached
         ],
     );
@@ -621,11 +629,11 @@ fn test_auto_collection_fires_at_threshold() {
     // keeping the live heap bounded. Relative jump offsets are computed for
     // the exact byte layout documented inline.
     let count = (VM::AUTO_COLLECT_INTERVAL + 50) as i64;
-    // Offsets: JumpIfFalse @9 reads its operand, ip becomes 12; end is @30,
-    // so its relative offset is 30 - 12 = 18. Jump @27 -> loop top @6 from
-    // ip 30, so its relative offset is 6 - 30 = -24.
-    let jif: i16 = 18;
-    let back: i16 = -24;
+    // Offsets: JumpIfFalse @9 reads its 4-byte operand, ip becomes 14; end is @34,
+    // so its relative offset is 34 - 14 = 20. Jump @29 -> loop top @6 from
+    // ip 34, so its relative offset is 6 - 34 = -28.
+    let jif = 20_i32.to_le_bytes();
+    let back = (-28_i32).to_le_bytes();
     let program = make_program(
         vec![Value::Int(count), Value::Int(0), Value::Int(1)],
         vec![
@@ -641,37 +649,41 @@ fn test_auto_collection_fires_at_threshold() {
             Opcode::LoadLocal as u8,
             0,
             0,
-            // 9: if counter == 0 jump to end (+18)
+            // 9: if counter == 0 jump to end (+20)
             Opcode::JumpIfFalse as u8,
-            jif as u16 as u8,
-            (jif as u16 >> 8) as u8,
-            // 12: array size 0
+            jif[0],
+            jif[1],
+            jif[2],
+            jif[3],
+            // 14: array size 0
             Opcode::LoadConst as u8,
             1,
             0,
-            // 15: allocate array (bumps allocation counter)
+            // 17: allocate array (bumps allocation counter)
             Opcode::NewArray as u8,
-            // 16: drop it -> unreachable
+            // 18: drop it -> unreachable
             Opcode::Pop as u8,
-            // 17: counter
+            // 19: counter
             Opcode::LoadLocal as u8,
             0,
             0,
-            // 20: 1
+            // 22: 1
             Opcode::LoadConst as u8,
             2,
             0,
-            // 23: counter - 1
+            // 25: counter - 1
             Opcode::Sub as u8,
-            // 24: store counter
+            // 26: store counter
             Opcode::StoreLocal as u8,
             0,
             0,
-            // 27: jump back to loop top (-24)
+            // 29: jump back to loop top (-28)
             Opcode::Jump as u8,
-            back as u16 as u8,
-            (back as u16 >> 8) as u8,
-            // 30: end
+            back[0],
+            back[1],
+            back[2],
+            back[3],
+            // 34: end
             Opcode::Halt as u8,
         ],
     );
@@ -1063,7 +1075,9 @@ fn test_pause_flag() {
             Opcode::Pop as u8, // Pop it
             Opcode::Jump as u8,
             0,
-            0, // Jump back to start
+            0,
+            0,
+            0, // Jump (not executed before pause)
         ],
     );
     let mut vm = VM::new(program);
@@ -1135,7 +1149,7 @@ fn test_debug_snapshot() {
 #[test]
 fn test_spawn_channel_handoff() {
     // Worker starts at offset W; main starts at entry_point 0.
-    const W: u16 = 15;
+    const W: [u8; 4] = 17_u32.to_le_bytes();
     let program = make_program(
         vec![Value::Int(1), Value::Int(42)],
         vec![
@@ -1146,27 +1160,29 @@ fn test_spawn_channel_handoff() {
             Opcode::ChanNew as u8, // -> ch                 @3
             Opcode::Dup as u8,     // ch, ch                @4
             Opcode::Spawn as u8,
-            (W & 0xff) as u8,
-            (W >> 8) as u8,
-            1,                      // spawn worker(ch): 1 arg  @5..8
-            Opcode::Pop as u8,      // drop Fiber handle    @9
-            Opcode::Yield as u8,    // park main            @10
-            Opcode::ChanRecv as u8, // -> 42, true          @11
-            Opcode::Pop as u8,      // drop ok flag         @12
-            Opcode::Print as u8,    // print 42             @13
-            Opcode::Halt as u8,     //                      @14
-            // --- worker @15 (locals[0] == ch from spawn arg) ---
+            W[0],
+            W[1],
+            W[2],
+            W[3],
+            1,                      // spawn worker(ch): 1 arg  @5..10
+            Opcode::Pop as u8,      // drop Fiber handle    @11
+            Opcode::Yield as u8,    // park main            @12
+            Opcode::ChanRecv as u8, // -> 42, true          @13
+            Opcode::Pop as u8,      // drop ok flag         @14
+            Opcode::Print as u8,    // print 42             @15
+            Opcode::Halt as u8,     //                      @16
+            // --- worker @17 (locals[0] == ch from spawn arg) ---
             Opcode::LoadLocal as u8,
             0,
-            0, // push ch               @15..17
+            0, // push ch               @17..19
             Opcode::LoadConst as u8,
             1,
-            0,                      // push 42               @18..20
-            Opcode::ChanSend as u8, // send 42 into ch       @21
+            0,                      // push 42               @20..22
+            Opcode::ChanSend as u8, // send 42 into ch       @23
             Opcode::LoadConst as u8,
             0,
-            0,                    // dummy return value    @22..24
-            Opcode::Return as u8, //                       @25
+            0,                    // dummy return value    @24..26
+            Opcode::Return as u8, //                       @27
         ],
     );
     let mut vm = VM::new(program);
@@ -1183,7 +1199,7 @@ fn test_spawn_channel_handoff() {
 /// VM-side half of the playground fiber-inspection gate.
 #[test]
 fn test_scheduler_snapshot_after_spawn_channel() {
-    const W: u16 = 15;
+    const W: [u8; 4] = 17_u32.to_le_bytes();
     let program = make_program(
         vec![Value::Int(1), Value::Int(42)],
         vec![
@@ -1194,8 +1210,10 @@ fn test_scheduler_snapshot_after_spawn_channel() {
             Opcode::ChanNew as u8,
             Opcode::Dup as u8,
             Opcode::Spawn as u8,
-            (W & 0xff) as u8,
-            (W >> 8) as u8,
+            W[0],
+            W[1],
+            W[2],
+            W[3],
             1,
             Opcode::Pop as u8,
             Opcode::Yield as u8,
@@ -1203,7 +1221,7 @@ fn test_scheduler_snapshot_after_spawn_channel() {
             Opcode::Pop as u8,
             Opcode::Print as u8,
             Opcode::Halt as u8,
-            // --- worker @15 ---
+            // --- worker @17 ---
             Opcode::LoadLocal as u8,
             0,
             0,
@@ -1259,7 +1277,7 @@ fn test_scheduler_snapshot_after_spawn_channel() {
 /// the same output as `run()`. Proves the stepping path is fiber-aware.
 #[test]
 fn test_step_instruction_drives_fibers() {
-    const W: u16 = 15;
+    const W: [u8; 4] = 17_u32.to_le_bytes();
     let program = make_program(
         vec![Value::Int(1), Value::Int(42)],
         vec![
@@ -1270,8 +1288,10 @@ fn test_step_instruction_drives_fibers() {
             Opcode::ChanNew as u8,
             Opcode::Dup as u8,
             Opcode::Spawn as u8,
-            (W & 0xff) as u8,
-            (W >> 8) as u8,
+            W[0],
+            W[1],
+            W[2],
+            W[3],
             1,
             Opcode::Pop as u8,
             Opcode::Yield as u8,
@@ -1279,7 +1299,7 @@ fn test_step_instruction_drives_fibers() {
             Opcode::Pop as u8,
             Opcode::Print as u8,
             Opcode::Halt as u8,
-            // --- worker @15 ---
+            // --- worker @17 ---
             Opcode::LoadLocal as u8,
             0,
             0,
@@ -1354,7 +1374,7 @@ fn test_step_instruction_drives_fibers() {
 /// and after run() and whether output is duplicated/corrupted.
 #[test]
 fn probe_mix_step_then_run_no_double_spawn() {
-    const W: u16 = 15;
+    const W: [u8; 4] = 17_u32.to_le_bytes();
     let make = || {
         make_program(
             vec![Value::Int(1), Value::Int(42)],
@@ -1366,8 +1386,10 @@ fn probe_mix_step_then_run_no_double_spawn() {
                 Opcode::ChanNew as u8,
                 Opcode::Dup as u8,
                 Opcode::Spawn as u8,
-                (W & 0xff) as u8,
-                (W >> 8) as u8,
+                W[0],
+                W[1],
+                W[2],
+                W[3],
                 1,
                 Opcode::Pop as u8,
                 Opcode::Yield as u8,
@@ -1375,7 +1397,7 @@ fn probe_mix_step_then_run_no_double_spawn() {
                 Opcode::Pop as u8,
                 Opcode::Print as u8,
                 Opcode::Halt as u8,
-                // --- worker @15 ---
+                // --- worker @17 ---
                 Opcode::LoadLocal as u8,
                 0,
                 0,
@@ -1454,14 +1476,17 @@ fn probe_mix_step_then_run_no_double_spawn() {
 
 #[test]
 fn test_jump_negative_overflow_is_bounds_checked() {
-    // A Jump instruction at offset 0 with i16::MIN (-32768) that would
-    // wrap around additively if computed as (ip as i32 + offset) as usize.
+    // A Jump instruction at offset 0 with i32::MIN that would
+    // wrap around additively if computed with unchecked arithmetic.
+    let min = i32::MIN.to_le_bytes();
     let program = make_program(
         vec![],
         vec![
             Opcode::Jump as u8,
-            0x00,
-            0x80, // little-endian i16::MIN = -32768
+            min[0],
+            min[1],
+            min[2],
+            min[3],
             Opcode::Halt as u8,
         ],
     );
@@ -1480,6 +1505,7 @@ fn test_jump_negative_overflow_is_bounds_checked() {
 
 #[test]
 fn test_jump_valid_offset_still_works() {
+    let skip = 1_i32.to_le_bytes();
     let program = make_program(
         vec![Value::Int(42)],
         vec![
@@ -1487,8 +1513,10 @@ fn test_jump_valid_offset_still_works() {
             0,
             0, // Load 42
             Opcode::Jump as u8,
-            1,
-            0,                 // jump +1 from byte 6 -> byte 7 (Halt), skipping Pop
+            skip[0],
+            skip[1],
+            skip[2],
+            skip[3],           // jump +1 from byte 8 -> byte 9 (Halt), skipping Pop
             Opcode::Pop as u8, // skipped
             Opcode::Halt as u8,
         ],
@@ -1496,10 +1524,12 @@ fn test_jump_valid_offset_still_works() {
     let mut vm = VM::new(program);
     let result = vm.run();
     assert!(result.is_ok(), "valid jump must still work");
+    assert!(matches!(vm.stack.as_slice(), [Value::Int(42)]));
 }
 
 #[test]
 fn test_jump_if_true_overflow_is_checked() {
+    let min = i32::MIN.to_le_bytes();
     let program = make_program(
         vec![Value::Bool(true)],
         vec![
@@ -1507,8 +1537,10 @@ fn test_jump_if_true_overflow_is_checked() {
             0,
             0, // Load true
             Opcode::JumpIfTrue as u8,
-            0x00,
-            0x80, // little-endian i16::MIN = -32768
+            min[0],
+            min[1],
+            min[2],
+            min[3],
             Opcode::Halt as u8,
         ],
     );
@@ -1522,6 +1554,7 @@ fn test_jump_if_true_overflow_is_checked() {
 
 #[test]
 fn test_jump_if_false_overflow_is_checked() {
+    let min = i32::MIN.to_le_bytes();
     let program = make_program(
         vec![Value::Bool(false)],
         vec![
@@ -1529,8 +1562,10 @@ fn test_jump_if_false_overflow_is_checked() {
             0,
             0, // Load false
             Opcode::JumpIfFalse as u8,
-            0x00,
-            0x80, // little-endian i16::MIN = -32768
+            min[0],
+            min[1],
+            min[2],
+            min[3],
             Opcode::Halt as u8,
         ],
     );
@@ -2376,19 +2411,19 @@ fn test_one_gt_nan_is_false() {
 }
 
 #[test]
-fn test_make_closure_u16_limit_at_boundary() {
-    // Verify MakeClosure with offset at u16::MAX does not panic.
-    // This is a bytecode-layer test: we verify the u16 read does not
-    // overflow, and that the VM handles the maximum representable offset.
-    // Real closures at this offset are not practically reachable because
-    // MAX_CODE_LENGTH (10_000_000) fits in u32 but codegen truncates to u16.
+fn test_make_closure_u32_offset_beyond_u16_max() {
+    // Verify MakeClosure decodes 32-bit offsets beyond u16::MAX (bytecode v3).
+    let target: u32 = 100_000;
+    let bytes = target.to_le_bytes();
     let program = make_program(
         vec![],
         vec![
             Opcode::MakeClosure as u8,
-            0xFF,
-            0xFF, // code_offset = u16::MAX
-            0x00, // capture_count = 0
+            bytes[0],
+            bytes[1],
+            bytes[2],
+            bytes[3], // code_offset = 100_000 (> u16::MAX)
+            0x00,     // capture_count = 0
             Opcode::Halt as u8,
         ],
     );
@@ -2396,14 +2431,76 @@ fn test_make_closure_u16_limit_at_boundary() {
     let result = vm.run();
     assert!(
         result.is_ok(),
-        "MakeClosure at u16::MAX should not panic: {:?}",
+        "MakeClosure with u32 offset > u16::MAX should succeed: {:?}",
         result
     );
     // Should have a closure on the stack with the expected offset
     assert_eq!(vm.stack.len(), 1);
     match &vm.stack[0] {
-        Value::Closure(c) => assert_eq!(c.code_offset, u16::MAX as usize),
+        Value::Closure(c) => assert_eq!(c.code_offset, target as usize),
         other => panic!("Expected Closure, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_truncated_32bit_operands_error_cleanly() {
+    let truncated_cases: &[(&str, Vec<Value>, Vec<u8>)] = &[
+        ("Jump", vec![], vec![Opcode::Jump as u8, 1, 2]),
+        (
+            "JumpIfTrue",
+            vec![Value::Bool(true)],
+            vec![
+                Opcode::LoadConst as u8,
+                0,
+                0,
+                Opcode::JumpIfTrue as u8,
+                1,
+                2,
+            ],
+        ),
+        (
+            "JumpIfFalse",
+            vec![Value::Bool(false)],
+            vec![
+                Opcode::LoadConst as u8,
+                0,
+                0,
+                Opcode::JumpIfFalse as u8,
+                1,
+                2,
+            ],
+        ),
+        ("MakeClosure", vec![], vec![Opcode::MakeClosure as u8, 1, 2]),
+        ("Spawn", vec![], vec![Opcode::Spawn as u8, 1, 2]),
+        ("Select", vec![], vec![Opcode::Select as u8, 1, 2, 0, 0]),
+        (
+            "InterfaceBox kind 1",
+            vec![Value::String(Rc::new("m".to_string())), Value::Int(1)],
+            vec![
+                Opcode::LoadConst as u8,
+                1,
+                0,
+                Opcode::InterfaceBox as u8,
+                0, // flags
+                1, // method_count
+                0,
+                0, // name_const = 0
+                1, // witness kind 1 (u32 offset)
+                0x10,
+                0x20, // truncated: only 2 of 4 bytes
+            ],
+        ),
+    ];
+
+    for (name, constants, code) in truncated_cases {
+        let mut vm = VM::new(make_program(constants.clone(), code.clone()));
+        let err = vm
+            .run()
+            .expect_err(&format!("{name} with truncated 32-bit operand must fail"));
+        assert!(
+            err.contains("Unexpected end of bytecode"),
+            "{name}: expected truncation error, got: {err}"
+        );
     }
 }
 
@@ -2513,14 +2610,17 @@ fn test_call_spawn_and_select_reject_out_of_bounds_targets() {
     let err = vm.run().expect_err("OOB call must fail");
     assert!(err.contains("out of bounds"), "unexpected error: {err}");
 
-    // Out-of-bounds Spawn
+    // Out-of-bounds Spawn (> u16::MAX to exercise 32-bit decode as well)
+    let oob_spawn = 100_000_u32.to_le_bytes();
     let spawn_prog = make_program(
         vec![],
         vec![
             Opcode::Spawn as u8,
-            0x0F,
-            0x27, // 9999u16 LE
-            0,    // 0 args
+            oob_spawn[0],
+            oob_spawn[1],
+            oob_spawn[2],
+            oob_spawn[3],
+            0, // 0 args
             Opcode::Halt as u8,
         ],
     );
@@ -2529,14 +2629,17 @@ fn test_call_spawn_and_select_reject_out_of_bounds_targets() {
     assert!(err.contains("out of bounds"), "unexpected error: {err}");
 
     // Out-of-bounds Select body target
+    let oob_select = 100_000_i32.to_le_bytes();
     let select_prog = make_program(
         vec![],
         vec![
             Opcode::Select as u8,
             1, // 1 arm
             2, // tag = default
-            0xE8,
-            0x03, // rel = +1000 (past end of code)
+            oob_select[0],
+            oob_select[1],
+            oob_select[2],
+            oob_select[3], // rel = +100_000 (past end of code)
             Opcode::Halt as u8,
         ],
     );
@@ -2738,11 +2841,18 @@ fn sandbox_blocks_filesystem_network_and_host_env() {
 #[cfg(feature = "std")]
 #[test]
 fn pause_flag_cancels_infinite_loop_in_run_inner() {
-    // Infinite loop: Nop (@0); Jump -4 (@1..4 -> jumps back to @0)
-    let rel = (-4i16).to_le_bytes();
+    // Infinite loop: Nop (@0); Jump -6 (@1..6 -> jumps back to @0)
+    let rel = (-6_i32).to_le_bytes();
     let program = make_program(
         vec![],
-        vec![Opcode::Nop as u8, Opcode::Jump as u8, rel[0], rel[1]],
+        vec![
+            Opcode::Nop as u8,
+            Opcode::Jump as u8,
+            rel[0],
+            rel[1],
+            rel[2],
+            rel[3],
+        ],
     );
 
     let flag = PauseFlag::new();
@@ -2799,19 +2909,19 @@ fn preemptive_scheduler_yields_cpu_bound_fiber_to_sibling() {
 
     code.push(Opcode::Spawn as u8);
     let spawn_a_patch = code.len();
-    code.extend_from_slice(&0u16.to_le_bytes());
+    code.extend_from_slice(&0u32.to_le_bytes());
     code.push(0u8); // arg_count
 
     code.push(Opcode::Spawn as u8);
     let spawn_b_patch = code.len();
-    code.extend_from_slice(&0u16.to_le_bytes());
+    code.extend_from_slice(&0u32.to_le_bytes());
     code.push(0u8); // arg_count
 
     code.push(Opcode::Return as u8);
 
     // Fiber A entry:
     let fiber_a_offset = code.len();
-    code[spawn_a_patch..spawn_a_patch + 2].copy_from_slice(&(fiber_a_offset as u16).to_le_bytes());
+    code[spawn_a_patch..spawn_a_patch + 4].copy_from_slice(&(fiber_a_offset as u32).to_le_bytes());
     // local[0] = 2000
     code.push(Opcode::LoadConst as u8);
     code.extend_from_slice(&count_const_idx.to_le_bytes());
@@ -2826,7 +2936,7 @@ fn preemptive_scheduler_yields_cpu_bound_fiber_to_sibling() {
     code.push(Opcode::Gt as u8);
     code.push(Opcode::JumpIfFalse as u8);
     let jump_out_patch = code.len();
-    code.extend_from_slice(&0i16.to_le_bytes());
+    code.extend_from_slice(&0i32.to_le_bytes());
     // local[0] = local[0] - 1
     code.push(Opcode::LoadLocal as u8);
     code.extend_from_slice(&0u16.to_le_bytes());
@@ -2837,13 +2947,13 @@ fn preemptive_scheduler_yields_cpu_bound_fiber_to_sibling() {
     code.extend_from_slice(&0u16.to_le_bytes());
     // jump back to loop_start
     code.push(Opcode::Jump as u8);
-    let back_base = code.len() + 2;
-    let back_rel = (loop_start as isize - back_base as isize) as i16;
+    let back_base = code.len() + 4;
+    let back_rel = (loop_start as isize - back_base as isize) as i32;
     code.extend_from_slice(&back_rel.to_le_bytes());
     // loop_end:
     let loop_end = code.len();
-    let out_rel = (loop_end as isize - (jump_out_patch + 2) as isize) as i16;
-    code[jump_out_patch..jump_out_patch + 2].copy_from_slice(&out_rel.to_le_bytes());
+    let out_rel = (loop_end as isize - (jump_out_patch + 4) as isize) as i32;
+    code[jump_out_patch..jump_out_patch + 4].copy_from_slice(&out_rel.to_le_bytes());
     // Print "cpu_done" and return
     code.push(Opcode::LoadConst as u8);
     code.extend_from_slice(&cpu_done_const_idx.to_le_bytes());
@@ -2852,7 +2962,7 @@ fn preemptive_scheduler_yields_cpu_bound_fiber_to_sibling() {
 
     // Fiber B entry:
     let fiber_b_offset = code.len();
-    code[spawn_b_patch..spawn_b_patch + 2].copy_from_slice(&(fiber_b_offset as u16).to_le_bytes());
+    code[spawn_b_patch..spawn_b_patch + 4].copy_from_slice(&(fiber_b_offset as u32).to_le_bytes());
     code.push(Opcode::LoadConst as u8);
     code.extend_from_slice(&sibling_const_idx.to_le_bytes());
     code.push(Opcode::Println as u8);
@@ -3329,7 +3439,7 @@ fn fiber_mode_top_level_return_with_child_preserves_main_locals_for_callbacks() 
         Opcode::Spawn as u8,
     ]);
     let spawn_patch = code.len();
-    code.extend_from_slice(&0u16.to_le_bytes());
+    code.extend_from_slice(&0u32.to_le_bytes());
     code.push(0); // 0 args
     code.extend_from_slice(&[
         Opcode::Pop as u8,
@@ -3340,7 +3450,7 @@ fn fiber_mode_top_level_return_with_child_preserves_main_locals_for_callbacks() 
     ]);
 
     let child_offset = code.len();
-    code[spawn_patch..spawn_patch + 2].copy_from_slice(&(child_offset as u16).to_le_bytes());
+    code[spawn_patch..spawn_patch + 4].copy_from_slice(&(child_offset as u32).to_le_bytes());
     code.extend_from_slice(&[
         Opcode::LoadConst as u8,
         1,
@@ -3407,12 +3517,12 @@ fn fiber_mode_child_halt_restores_parked_main_locals_and_keeps_snapshot_accurate
         Opcode::Spawn as u8,
     ]);
     let spawn_patch = code.len();
-    code.extend_from_slice(&0u16.to_le_bytes());
+    code.extend_from_slice(&0u32.to_le_bytes());
     code.push(0);
     code.extend_from_slice(&[Opcode::Pop as u8, Opcode::Yield as u8, Opcode::Halt as u8]);
 
     let child_offset = code.len();
-    code[spawn_patch..spawn_patch + 2].copy_from_slice(&(child_offset as u16).to_le_bytes());
+    code[spawn_patch..spawn_patch + 4].copy_from_slice(&(child_offset as u32).to_le_bytes());
     code.extend_from_slice(&[
         Opcode::LoadConst as u8,
         1,

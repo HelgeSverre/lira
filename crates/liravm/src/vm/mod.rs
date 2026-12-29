@@ -1149,12 +1149,14 @@ impl VM {
     /// code section. A jump past the end would otherwise fall through the
     /// interpreter loop and silently report a clean exit.
     #[inline(always)]
-    fn compute_jump_target(&self, offset: i16) -> Result<usize, String> {
-        let target = (self.ip as isize).wrapping_add(offset as isize);
+    fn compute_jump_target(&self, offset: i32) -> Result<usize, String> {
+        let target = (self.ip as i64) + (offset as i64);
         if target < 0 {
             return Err("jump target out of bounds".to_string());
         }
-        self.validate_code_offset(target as usize, "jump")
+        let target =
+            usize::try_from(target).map_err(|_| "jump target out of bounds".to_string())?;
+        self.validate_code_offset(target, "jump")
     }
 
     /// Fast pop of an int from the stack, enforcing `stack_base()` so a
@@ -1230,8 +1232,23 @@ impl VM {
     }
 
     #[inline(always)]
-    fn read_i16(&mut self) -> Result<i16, String> {
-        Ok(self.read_u16()? as i16)
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let ip = self.ip;
+        let end = ip
+            .checked_add(4)
+            .ok_or_else(|| "Unexpected end of bytecode".to_string())?;
+        let bytes = self
+            .program
+            .code
+            .get(ip..end)
+            .ok_or_else(|| "Unexpected end of bytecode".to_string())?;
+        self.ip = end;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    #[inline(always)]
+    fn read_i32(&mut self) -> Result<i32, String> {
+        Ok(self.read_u32()? as i32)
     }
 
     #[inline(always)]

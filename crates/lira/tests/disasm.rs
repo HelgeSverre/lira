@@ -235,8 +235,8 @@ fn disassembly_reports_truncated_operands_without_panicking() {
     let dir = temp_dir();
     let path = dir.join("truncated.lic");
     let mut bytecode = Vec::new();
-    bytecode.extend_from_slice(&0x4C494243_u32.to_le_bytes());
-    bytecode.extend_from_slice(&1_u32.to_le_bytes());
+    bytecode.extend_from_slice(&lira_core::BYTECODE_MAGIC.to_le_bytes());
+    bytecode.extend_from_slice(&lira_core::BYTECODE_VERSION.to_le_bytes());
     bytecode.extend_from_slice(&0_u32.to_le_bytes());
     bytecode.extend_from_slice(&0_u32.to_le_bytes());
     bytecode.extend_from_slice(&0_u32.to_le_bytes());
@@ -253,6 +253,86 @@ fn disassembly_reports_truncated_operands_without_panicking() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("Unexpected end of bytecode"), "{error}");
     assert!(error.contains("u16 operand"), "{error}");
+
+    cleanup(&path);
+}
+
+#[test]
+fn disassembly_rejects_v2_bytecode_via_cli() {
+    let dir = temp_dir();
+    let path = dir.join("legacy-v2.lic");
+    let mut bytecode = bytecode_with_code(&[lira_core::opcode::Opcode::Halt as u8]);
+    bytecode[4..8].copy_from_slice(&2_u32.to_le_bytes());
+    fs::write(&path, bytecode).expect("write v2 bytecode");
+
+    let error = disassemble_error(&path);
+    assert!(error.contains("Unsupported bytecode version"), "{error}");
+    assert!(error.contains('2'), "{error}");
+
+    cleanup(&path);
+}
+
+#[test]
+fn disassembly_round_trips_program_past_u16_code_offset_limit() {
+    // Generate a real Lira program whose bytecode exceeds 70,000 bytes, with
+    // `int_score` (InterfaceBox kind 1), a capturing closure, a spawn, a
+    // conditional jump, and a select all emitted past offset 65,535.
+    let mut source = String::new();
+    source.push_str("interface Scorable { fn score(self) -> int }\n");
+    source.push_str("impl int {\n");
+    for i in 0..180 {
+        source.push_str(&format!("    fn pad_{i}(self) -> int {{\n"));
+        source.push_str("        var acc = self\n");
+        for step in 0..24 {
+            source.push_str(&format!("        acc = acc + {} + {}\n", step, i % 7));
+        }
+        source.push_str("        return acc\n    }\n");
+    }
+    source.push_str("    fn score(self) -> int { return self + 10 }\n");
+    source.push_str("}\n");
+    source.push_str(
+        r#"
+let base = 30
+let add_base = |v: int| v + base
+let boxed: Scorable = 5
+let cond_val = if add_base(12) == 42 { boxed.score() } else { 0 }
+let ch = chan(1)
+spawn {
+    send(ch, cond_val + (1).pad_0())
+}
+let received = select {
+    v = <-ch => v
+}
+println(add_base(12))
+println(received)
+"#,
+    );
+
+    let bytecode = lirac::compile(&source).expect("compile >70 KiB program");
+    let program = liravm::bytecode::load(&bytecode).expect("load >70 KiB bytecode");
+    assert!(
+        program.code.len() > 70_000,
+        "expected code section > 70,000 bytes, got {}",
+        program.code.len()
+    );
+
+    let dir = temp_dir();
+    let path = dir.join("large-v3.lic");
+    fs::write(&path, &bytecode).expect("write >70 KiB bytecode");
+
+    let text = disassemble(&path);
+    assert!(text.contains("Version:        3 (current)"), "{text}");
+    assert!(text.contains("MakeClosure fn:"), "missing MakeClosure");
+    assert!(text.contains("Spawn fn:"), "missing Spawn");
+    assert!(text.contains("Select arms:"), "missing Select");
+    assert!(text.contains("InterfaceBox"), "missing InterfaceBox");
+
+    let (exit_code, output) =
+        liravm::run_with_capture(&bytecode).expect("execute >70 KiB v3 bytecode");
+    assert_eq!(exit_code, 0);
+    // (1).pad_0() = 1 + sum_{step=0..24}(step + 0) = 1 + 276 = 277
+    // cond_val = 5 + 10 = 15 -> received = 15 + 277 = 292
+    assert_eq!(output, vec!["42", "292"]);
 
     cleanup(&path);
 }

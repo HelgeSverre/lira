@@ -5,6 +5,7 @@
 
 mod calls;
 mod closures;
+mod dce;
 mod emitter;
 mod expr;
 mod patterns;
@@ -381,11 +382,16 @@ impl CodeGenerator {
 
     /// Generate bytecode from a type-checked program
     pub fn generate(&mut self, program: &CheckedProgram) -> Result<Vec<u8>, String> {
+        // Prune unreachable declarations from imported modules while keeping
+        // every root-file statement unconditionally.
+        let live_statements =
+            dce::eliminate_dead_imports(&program.program.statements, &program.sema);
+
         // Adopt the checker's semantic tables as the authoritative source of
         // expression types for method dispatch.
         self.sema = program.sema.clone();
         self.interface_methods.clear();
-        for stmt in &program.program.statements {
+        for &stmt in &live_statements {
             if let StatementKind::InterfaceDecl { name, methods } = &stmt.kind {
                 self.interface_methods.insert(
                     name.clone(),
@@ -401,7 +407,7 @@ impl CodeGenerator {
             }
         }
         self.type_aliases.clear();
-        for stmt in &program.program.statements {
+        for &stmt in &live_statements {
             if let StatementKind::TypeAlias { name, type_expr } = &stmt.kind {
                 self.type_aliases
                     .insert(name.clone(), self.type_expr_to_string(type_expr));
@@ -412,7 +418,7 @@ impl CodeGenerator {
         // them before emitting any code so a lambda can capture the cell even
         // when its body is generated after the declaration.
         self.global_mutables.clear();
-        for stmt in &program.program.statements {
+        for &stmt in &live_statements {
             if let StatementKind::VarDecl {
                 pattern,
                 mutable: true,
@@ -425,7 +431,7 @@ impl CodeGenerator {
             }
         }
         // First pass: collect functions (but don't generate code yet)
-        for stmt in &program.program.statements {
+        for &stmt in &live_statements {
             match &stmt.kind {
                 StatementKind::FnDecl { name, params, .. } => {
                     self.functions.push(FunctionInfo {
@@ -593,7 +599,7 @@ impl CodeGenerator {
 
         self.function_global_captures.clear();
         let mut direct_function_refs: HashMap<String, Vec<String>> = HashMap::new();
-        for stmt in &program.program.statements {
+        for &stmt in &live_statements {
             match &stmt.kind {
                 StatementKind::FnDecl {
                     name, params, body, ..
@@ -706,7 +712,7 @@ impl CodeGenerator {
         // We'll patch this after generating functions
         self.emit_opcode(Opcode::Jump);
         let main_jump_offset = self.current_offset();
-        self.emit_i16(0); // Placeholder - will be patched
+        self.emit_i32(0); // Placeholder - will be patched
 
         // Second pass, part A: generate all TYPE method bodies (struct/impl/
         // class) before any free-function bodies. This ensures `struct_methods`
@@ -717,7 +723,7 @@ impl CodeGenerator {
         // instance would fail at runtime with "Cannot call null". Free-function
         // forward references are resolved separately via `pending_func_patches`,
         // so deferring them here is safe.
-        for stmt in &program.program.statements {
+        for &stmt in &live_statements {
             match &stmt.kind {
                 StatementKind::StructDecl { .. }
                 | StatementKind::ImplDecl { .. }
@@ -729,7 +735,7 @@ impl CodeGenerator {
         }
 
         // Second pass, part B: generate free-function bodies.
-        for stmt in &program.program.statements {
+        for &stmt in &live_statements {
             if let StatementKind::FnDecl { .. } = &stmt.kind {
                 self.generate_statement(stmt);
             }
@@ -749,10 +755,10 @@ impl CodeGenerator {
         }
         for (operand_offset, func_name) in core::mem::take(&mut self.pending_closure_patches) {
             if let Some(func) = self.functions.iter().find(|f| f.name == func_name) {
-                match u16::try_from(func.code_offset) {
+                match u32::try_from(func.code_offset) {
                     Ok(offset) => {
-                        self.code[operand_offset] = (offset & 0xff) as u8;
-                        self.code[operand_offset + 1] = (offset >> 8) as u8;
+                        self.code[operand_offset..operand_offset + 4]
+                            .copy_from_slice(&offset.to_le_bytes());
                     }
                     Err(_) => {
                         self.errors.push(CodegenError::GenericError {
@@ -760,7 +766,7 @@ impl CodeGenerator {
                                 "function closure '{}' code offset {} exceeds the bytecode limit of {}",
                                 func_name,
                                 func.code_offset,
-                                u16::MAX
+                                u32::MAX
                             ),
                         });
                     }
@@ -770,7 +776,7 @@ impl CodeGenerator {
 
         // Third pass: generate main code (non-function statements)
         self.main_scope = true;
-        for stmt in &program.program.statements {
+        for &stmt in &live_statements {
             if !matches!(
                 &stmt.kind,
                 StatementKind::FnDecl { .. }
@@ -790,7 +796,7 @@ impl CodeGenerator {
         // would run main twice and silently double all output.
         // Keep `main_scope` active so `emit_function_reference("main")` can
         // bind root global mutable cells captured transitively by `main()`.
-        let top_level_calls_main = program.program.statements.iter().any(|stmt| {
+        let top_level_calls_main = live_statements.iter().any(|stmt| {
             let StatementKind::Expression(expr) = &stmt.kind else {
                 return false;
             };
