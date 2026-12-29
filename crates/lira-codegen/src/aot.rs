@@ -32,6 +32,23 @@ const NATIVE_RUNTIME_ARCHIVE: &[u8] = include_bytes!(env!("LIRA_NATIVE_RUNTIME_A
 
 /// Compile `program` to a native executable at `output`.
 pub fn build(program: &Program, sema: &SemanticTables, output: &Path) -> CodegenResult<()> {
+    build_with_extra_link_args(program, sema, output, &[])
+}
+
+/// Compile `program` to a native executable at `output`, passing additional
+/// host object files, static archives, or C source paths (`extra_link_args`)
+/// to the system linker.
+///
+/// Extra link inputs are placed immediately after the generated program object
+/// and before the bundled Lira runtime archives so host code can both satisfy
+/// `extern fn` imports from the Lira program and call `lira_rt_*` helpers such
+/// as `lira_rt_str_new`.
+pub fn build_with_extra_link_args(
+    program: &Program,
+    sema: &SemanticTables,
+    output: &Path,
+    extra_link_args: &[&Path],
+) -> CodegenResult<()> {
     if cfg!(target_os = "windows") {
         return Err(CodegenError::unsupported(
             "the native backend does not support Windows",
@@ -58,7 +75,13 @@ pub fn build(program: &Program, sema: &SemanticTables, output: &Path) -> Codegen
             ))
         })?;
 
-        link(&object_path, &native_archive_path, &archive_path, output)
+        link(
+            &object_path,
+            extra_link_args,
+            &native_archive_path,
+            &archive_path,
+            output,
+        )
     })();
 
     cleanup_tempdir(&dir, result)
@@ -163,9 +186,11 @@ fn emit_c_main(module: &mut ObjectModule, entry_id: FuncId) -> CodegenResult<()>
     Ok(())
 }
 
-/// Link the object and the runtime archive into an executable.
+/// Link the object, any host FFI inputs, and the runtime archives into an
+/// executable.
 fn link(
     object: &Path,
+    extra_link_args: &[&Path],
     native_archive: &Path,
     runtime_archive: &Path,
     output: &Path,
@@ -175,11 +200,16 @@ fn link(
         .unwrap_or_else(|_| "cc".to_string());
 
     let mut command = Command::new(&linker);
-    // Keep the object before the archives, and the C runtime after the Rust
-    // archive: regex objects reference lira_rt_str_new/array helpers that the
-    // second archive must satisfy in the same linker pass.
+    // Keep the program object first, then any host FFI inputs, then the Rust
+    // runtime archive, and finally the C runtime archive: host objects satisfy
+    // `extern fn` imports from the program object and may reference
+    // `lira_rt_*` helpers (such as `lira_rt_str_new`) satisfied by the final
+    // archive in the same single linker pass.
+    command.arg(object);
+    for extra in extra_link_args {
+        command.arg(extra);
+    }
     command
-        .arg(object)
         .arg(native_archive)
         .arg(runtime_archive)
         .arg("-o")

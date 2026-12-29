@@ -285,6 +285,11 @@ extern "C" {
     pub(crate) fn lira_gc_unregister_all_root_slots();
     /// Checks that no try-allocation path leaked an uncommitted reservation.
     pub(crate) fn lira_gc_validate_no_reservations() -> i32;
+    /// Allocates a GC-managed native string copied from `bytes[..len]`.
+    pub(crate) fn lira_rt_str_new(
+        bytes: *const std::ffi::c_char,
+        len: i64,
+    ) -> *mut crate::abi::LiraStr;
 }
 
 /// Declare low-level runtime entry points once, generating both `RUNTIME` (for
@@ -333,7 +338,7 @@ define_runtime! {
     (c lira_rt_copy_ctx_lookup, [P, P], P),
     (c lira_rt_copy_ctx_insert, [P, P, P], None),
     // Strings
-    (c lira_rt_str_new, [P, I64], P),
+    (typed lira_rt_str_new, [P, I64], P),
     (c lira_rt_str_concat, [P, P], P),
     (c lira_rt_str_len, [P], I64),
     (c lira_rt_str_index, [P, I64], P),

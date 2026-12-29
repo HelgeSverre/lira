@@ -4678,16 +4678,63 @@ fn generic_channel_substitution_and_normalized_composite_types_run() {
 }
 
 #[test]
-fn extern_fn_reports_clear_unsupported_error_in_native_backend() {
-    let source = r#"
+fn extern_fn_executes_in_jit_and_rejects_unsupported_or_missing_symbols() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static RECORDED: AtomicI64 = AtomicI64::new(0);
+
+    extern "C" fn host_add(a: i64, b: i64) -> i64 {
+        let sum = a + b;
+        RECORDED.store(sum, Ordering::SeqCst);
+        sum
+    }
+
+    let ok_source = r#"
+extern "math.add" fn host_add(a: int, b: int = 10) -> int
+let total = host_add(32)
+assert(total == 42)
+"#;
+    RECORDED.store(0, Ordering::SeqCst);
+    let status = lira_codegen::jit_run_in_process_with_host_symbols(
+        "extern_ok.li",
+        ok_source,
+        &[("math.add", host_add as *const u8)],
+    )
+    .expect("supported extern fn must execute cleanly in JIT");
+    assert_eq!(status, 0);
+    assert_eq!(RECORDED.load(Ordering::SeqCst), 42);
+
+    // Negative: missing JIT symbol returns a clean error before finalization.
+    let missing_source = r#"
 extern "gui.set_text" fn set_text(id: int, text: string)
 set_text(1, "hello")
 "#;
-    let err = lira_codegen::jit_run_in_process("extern_test.li", source)
-        .expect_err("native backend must reject VM-only extern fn cleanly");
+    let missing_err = lira_codegen::jit_run_in_process("extern_missing.li", missing_source)
+        .expect_err("unregistered JIT extern fn must fail cleanly");
     assert!(
-        err.contains("extern fn set_text") && err.contains("bytecode VM"),
-        "expected clear VM-only diagnostic, got: {err}"
+        missing_err.contains("gui.set_text")
+            && missing_err.contains("set_text")
+            && missing_err.contains("lira_host_gui_set_text"),
+        "expected unresolved host symbol diagnostic, got: {missing_err}"
+    );
+
+    // Negative: unsupported C-ABI parameter type returns CodegenError::Unsupported.
+    let unsupported_source = r#"
+extern fn bad(x: Channel<int>)
+"#;
+    let analysis = lirac::analyze_with_imports("extern_unsupported.li", unsupported_source)
+        .expect("source parses and checks");
+    assert!(analysis.diagnostics.is_empty());
+    let err = lira_codegen::jit::run(&analysis.program, &analysis.sema)
+        .expect_err("Channel<int> extern fn must be rejected as unsupported");
+    assert!(
+        matches!(err, lira_codegen::CodegenError::Unsupported { .. }),
+        "expected CodegenError::Unsupported, got: {err:?}"
+    );
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("bad") && rendered.contains("Channel<int>"),
+        "expected diagnostic naming function and unsupported type, got: {rendered}"
     );
 }
 

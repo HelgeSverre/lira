@@ -327,13 +327,7 @@ impl<'a> Lowerer<'a> {
                     let sig_ref = gen.builder.import_signature(call_sig);
                     gen.builder.ins().call_indirect(sig_ref, code, &call_args)
                 } else {
-                    let func_id = gen
-                        .l
-                        .funcs
-                        .get(&pending.impl_key)
-                        .ok_or_else(|| CodegenError::internal("interface implementation missing"))?
-                        .func_id;
-                    let func_ref = gen.func_ref_by_id(func_id);
+                    let func_ref = gen.func_ref(&pending.impl_key)?;
                     gen.builder.ins().call(func_ref, &call_args)
                 };
             let results = gen.builder.inst_results(call).to_vec();

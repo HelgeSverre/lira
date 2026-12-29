@@ -4,14 +4,17 @@
 //! immediately. `liblira_rt` is already linked into the compiler binary, so the
 //! JIT only has to tell Cranelift where each `lira_rt_*` symbol lives.
 
-use cranelift_jit::{JITBuilder, JITModule};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
+
+use cranelift_jit::{JITBuilder, JITModule};
 
 use lirac::ast::Program;
 use lirac::sema::SemanticTables;
 
+use crate::abi::extern_c_symbol_name;
 use crate::error::{CodegenError, CodegenResult};
-use crate::lower::Lowerer;
+use crate::lower::{Lowerer, ENTRY_SYMBOL};
 use crate::runtime::{
     jit_symbols, lira_gc_unregister_all_root_slots, lira_gc_validate_no_reservations, lira_rt_boot,
     lira_rt_collect,
@@ -31,21 +34,114 @@ pub(crate) fn lock_runtime() -> MutexGuard<'static, ()> {
 
 /// Compile `program` in memory and run it. Returns the process exit code.
 pub fn run(program: &Program, sema: &SemanticTables) -> CodegenResult<i32> {
+    run_with_host_symbols(program, sema, &[])
+}
+
+/// Compile `program` in memory with host-provided `extern fn` symbols and run
+/// it. Returns the process exit code.
+///
+/// Each `(name, address)` pair is normalized through
+/// [`extern_c_symbol_name`], so callers may register either the dotted Lira
+/// host name (`"gui.set_text"`), its C-linkable symbol name
+/// (`"lira_host_gui_set_text"`), or a plain C identifier (`"host_add"`).
+///
+/// Host functions must follow the C calling convention (`extern "C"`) with the
+/// parameter and return types documented on [`crate::abi::extern_abi_type`].
+///
+/// # Safety contract
+///
+/// Every `extern fn` referenced by the compiled program must be present in
+/// `host_symbols` with a non-null function pointer whose ABI matches its Lira
+/// declaration. Unregistered symbols are rejected with a [`CodegenError`]
+/// before JIT finalization rather than falling back to host `dlsym` or
+/// aborting the process.
+pub fn run_with_host_symbols(
+    program: &Program,
+    sema: &SemanticTables,
+    host_symbols: &[(&str, *const u8)],
+) -> CodegenResult<i32> {
+    let runtime_symbols = jit_symbols();
+    let runtime_names: HashSet<&'static str> =
+        runtime_symbols.iter().map(|(name, _)| *name).collect();
+
+    let mut registered_host_symbols: HashMap<String, *const u8> =
+        HashMap::with_capacity(host_symbols.len());
+    for &(name, address) in host_symbols {
+        if name.trim().is_empty() {
+            return Err(CodegenError::link("JIT host symbol name cannot be empty"));
+        }
+        if address.is_null() {
+            return Err(CodegenError::link(format!(
+                "JIT host symbol `{name}` has a null function address"
+            )));
+        }
+        let c_symbol = extern_c_symbol_name(name);
+        if runtime_names.contains(c_symbol.as_str())
+            || c_symbol == "main"
+            || c_symbol == ENTRY_SYMBOL
+            || c_symbol.starts_with("lira__")
+        {
+            return Err(CodegenError::link(format!(
+                "JIT host symbol `{name}` (C symbol `{c_symbol}`) collides with a reserved native runtime symbol"
+            )));
+        }
+        if let Some(&existing) = registered_host_symbols.get(&c_symbol) {
+            if existing != address {
+                return Err(CodegenError::link(format!(
+                    "JIT host symbol `{name}` (C symbol `{c_symbol}`) was registered multiple times with different addresses"
+                )));
+            }
+        } else {
+            registered_host_symbols.insert(c_symbol, address);
+        }
+    }
+
     let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
         .map_err(|e| CodegenError::internal(e.to_string()))?;
-    for (name, address) in jit_symbols() {
+    for (name, address) in runtime_symbols {
         builder.symbol(name, address);
+    }
+    for (c_symbol, &address) in &registered_host_symbols {
+        builder.symbol(c_symbol.as_str(), address);
     }
 
     let mut module = JITModule::new(builder);
-    let entry_id = {
+    let lower_result = {
         let mut lowerer = Lowerer::new(&mut module, program, sema)?;
-        lowerer.lower_program(program)?
+        lowerer.lower_program(program).map(|entry_id| {
+            let referenced = lowerer.referenced_externs().to_vec();
+            (entry_id, referenced)
+        })
+    };
+    let (entry_id, referenced_externs) = match lower_result {
+        Ok(ok) => ok,
+        Err(err) => {
+            // SAFETY: No generated code has been finalized or executed.
+            unsafe { module.free_memory() };
+            return Err(err);
+        }
     };
 
-    module
-        .finalize_definitions()
-        .map_err(|e| CodegenError::internal(e.to_string()))?;
+    for ext in &referenced_externs {
+        if !registered_host_symbols.contains_key(&ext.c_symbol) {
+            // SAFETY: No generated code has been finalized or executed.
+            unsafe { module.free_memory() };
+            return Err(CodegenError::link(format!(
+                "{}:{}: unresolved JIT host symbol `{}` for `extern fn {}` (C symbol `{}`); register it via `jit::run_with_host_symbols`",
+                ext.span.line,
+                ext.span.column,
+                ext.host_name,
+                ext.lira_name,
+                ext.c_symbol,
+            )));
+        }
+    }
+
+    if let Err(err) = module.finalize_definitions() {
+        // SAFETY: Finalization failed before any code was executed.
+        unsafe { module.free_memory() };
+        return Err(CodegenError::internal(err.to_string()));
+    }
     let entry = module.get_finalized_function(entry_id);
     let _runtime_guard = lock_runtime();
 
