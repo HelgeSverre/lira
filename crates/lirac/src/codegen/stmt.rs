@@ -578,14 +578,24 @@ impl CodeGenerator {
                     {
                         let mangled_name = format!("{}_{}", name, method_name);
 
-                        // Record function start
+                        // Record function start (updating the Pass 1 entry if present)
                         let func_offset = self.current_offset();
-                        self.functions.push(FunctionInfo {
-                            name: mangled_name.clone(),
-                            code_offset: func_offset,
-                            param_count: params.len() as u8,
-                            local_count: 0,
-                        });
+                        let func_idx = if let Some(idx) = self
+                            .functions
+                            .iter()
+                            .position(|f| f.name == mangled_name && f.code_offset == 0)
+                        {
+                            self.functions[idx].code_offset = func_offset;
+                            idx
+                        } else {
+                            self.functions.push(FunctionInfo {
+                                name: mangled_name.clone(),
+                                code_offset: func_offset,
+                                param_count: params.len() as u8,
+                                local_count: 0,
+                            });
+                            self.functions.len() - 1
+                        };
 
                         self.debug_info
                             .add_function_symbol(func_offset as u32, mangled_name.clone());
@@ -596,10 +606,15 @@ impl CodeGenerator {
                             .or_default()
                             .insert(method_name.clone(), func_offset);
 
-                        // Push scope for method body
+                        // Push scope for method body (including transitive global captures)
+                        let captures = self
+                            .function_global_captures
+                            .get(&mangled_name)
+                            .cloned()
+                            .unwrap_or_default();
                         let expected_return =
                             self.interface_adapted_type_expr(return_type.as_ref(), Some(name));
-                        let prev_frame = self.enter_frame(Vec::new(), expected_return);
+                        let prev_frame = self.enter_frame(captures, expected_return);
 
                         // Add parameters as locals (self is first parameter)
                         for param in params {
@@ -616,6 +631,8 @@ impl CodeGenerator {
                             self.emit_u16(null_idx);
                             self.emit_opcode(Opcode::Return);
                         }
+
+                        self.functions[func_idx].local_count = self.next_local;
 
                         // Restore frame state
                         self.leave_frame(prev_frame);
@@ -662,10 +679,15 @@ impl CodeGenerator {
                             .or_default()
                             .insert(method_name.clone(), func_offset);
 
-                        // Push scope for method body
+                        // Push scope for method body (including transitive global captures)
+                        let captures = self
+                            .function_global_captures
+                            .get(&mangled_name)
+                            .cloned()
+                            .unwrap_or_default();
                         let expected_return =
                             self.interface_adapted_type_expr(return_type.as_ref(), Some(&owner));
-                        let prev_frame = self.enter_frame(Vec::new(), expected_return);
+                        let prev_frame = self.enter_frame(captures, expected_return);
 
                         // Add parameters as locals (self is first parameter if present)
                         for param in params {
@@ -718,18 +740,25 @@ impl CodeGenerator {
                         let mangled_name = format!("{}_{}", name, method_name);
 
                         let func_offset = self.current_offset();
-                        self.functions.push(FunctionInfo {
-                            name: mangled_name.clone(),
-                            code_offset: func_offset,
-                            param_count: params.len() as u8,
-                            local_count: 0,
-                        });
-                        // Capture the index NOW, before generating the body:
-                        // generating the body may push more `FunctionInfo`
-                        // entries (e.g. a nested struct/class declaration with
-                        // methods), so `self.functions.len() - 1` afterward would
-                        // point at the wrong function.
-                        let func_idx = self.functions.len() - 1;
+                        // Update the Pass 1 entry when present so forward and
+                        // closure patches resolve to this offset; push only for
+                        // nested class declarations inside blocks.
+                        let func_idx = if let Some(idx) = self
+                            .functions
+                            .iter()
+                            .position(|f| f.name == mangled_name && f.code_offset == 0)
+                        {
+                            self.functions[idx].code_offset = func_offset;
+                            idx
+                        } else {
+                            self.functions.push(FunctionInfo {
+                                name: mangled_name.clone(),
+                                code_offset: func_offset,
+                                param_count: params.len() as u8,
+                                local_count: 0,
+                            });
+                            self.functions.len() - 1
+                        };
                         self.debug_info
                             .add_function_symbol(func_offset as u32, mangled_name.clone());
 
@@ -740,9 +769,15 @@ impl CodeGenerator {
                             .or_default()
                             .insert(method_name.clone(), func_offset);
 
-                        // Fresh local frame for the method body.
+                        // Fresh local frame for the method body (including
+                        // transitive global captures, e.g. reactive runtime hooks).
+                        let captures = self
+                            .function_global_captures
+                            .get(&mangled_name)
+                            .cloned()
+                            .unwrap_or_default();
                         let expected_return = self.interface_type_expr(return_type.as_ref());
-                        let prev_frame = self.enter_frame(Vec::new(), expected_return);
+                        let prev_frame = self.enter_frame(captures, expected_return);
 
                         for param in params {
                             self.define_local(&param.name);

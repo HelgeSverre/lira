@@ -378,14 +378,15 @@ impl Parser {
         self.errors.len()
     }
 
-    fn parse_attributes(&mut self) -> Result<Vec<Attribute>, String> {
+    fn parse_attributes(&mut self) -> Result<Vec<(Attribute, bool)>, String> {
         let mut attrs = Vec::new();
         while self.check(&TokenKind::At) {
             let attr_span = self.span();
             self.advance(); // consume '@'
             let name = self.expect_identifier("Expected attribute name after '@'")?;
             let mut args = Vec::new();
-            if self.match_token(&TokenKind::LParen) {
+            let has_parens = self.match_token(&TokenKind::LParen);
+            if has_parens {
                 if !self.check(&TokenKind::RParen) {
                     loop {
                         let arg_span = self.span();
@@ -417,11 +418,14 @@ impl Parser {
                 }
                 self.consume(&TokenKind::RParen, "Expected ')' after attribute arguments")?;
             }
-            attrs.push(Attribute {
-                name,
-                args,
-                span: attr_span,
-            });
+            attrs.push((
+                Attribute {
+                    name,
+                    args,
+                    span: attr_span,
+                },
+                has_parens,
+            ));
         }
         Ok(attrs)
     }
@@ -433,11 +437,10 @@ impl Parser {
             Vec::new()
         };
 
-        // Validate declaration attributes. Currently only `@host("ns.symbol")` is
-        // supported; the general `Attribute` representation stays ready for future
-        // attributes (e.g. `@reactive` / `@state`).
+        // Validate declaration attributes (`@host("ns.symbol")`, `@reactive`, `@state`).
         let mut host_attr: Option<Attribute> = None;
-        for attr in attributes {
+        let mut reactive_attr: Option<Attribute> = None;
+        for (attr, has_parens) in attributes {
             match attr.name.as_str() {
                 "host" => {
                     if host_attr.is_some() {
@@ -462,6 +465,21 @@ impl Parser {
                     }
                     host_attr = Some(attr);
                 }
+                "reactive" | "state" => {
+                    if let Some(prev) = &reactive_attr {
+                        return Err(format!(
+                            "{}:{}: Duplicate '@{}' attribute on declaration (already marked with '@{}')",
+                            attr.span.line, attr.span.column, attr.name, prev.name
+                        ));
+                    }
+                    if has_parens || !attr.args.is_empty() {
+                        return Err(format!(
+                            "{}:{}: '@{}' attribute does not accept arguments",
+                            attr.span.line, attr.span.column, attr.name
+                        ));
+                    }
+                    reactive_attr = Some(attr);
+                }
                 other => {
                     return Err(format!(
                         "{}:{}: Unknown attribute '@{}'",
@@ -485,6 +503,12 @@ impl Parser {
         }
 
         if self.match_token(&TokenKind::Extern) {
+            if let Some(attr) = reactive_attr {
+                return Err(format!(
+                    "{}:{}: '@{}' can only be applied to class declarations",
+                    attr.span.line, attr.span.column, attr.name
+                ));
+            }
             return self.extern_fn_declaration(is_public, host_attr, span);
         }
 
@@ -492,6 +516,17 @@ impl Parser {
             return Err(format!(
                 "{}:{}: '@host' attribute can only be applied to 'extern fn' declarations",
                 attr.span.line, attr.span.column
+            ));
+        }
+
+        if self.match_token(&TokenKind::Class) {
+            return self.class_declaration(reactive_attr.is_some(), span);
+        }
+
+        if let Some(attr) = reactive_attr {
+            return Err(format!(
+                "{}:{}: '@{}' can only be applied to class declarations",
+                attr.span.line, attr.span.column, attr.name
             ));
         }
 
@@ -505,8 +540,6 @@ impl Parser {
             self.fn_declaration(is_public, false, span)
         } else if self.match_token(&TokenKind::Struct) {
             self.struct_declaration(span)
-        } else if self.match_token(&TokenKind::Class) {
-            self.class_declaration(span)
         } else if self.match_token(&TokenKind::Enum) {
             self.enum_declaration(span)
         } else if self.match_token(&TokenKind::Interface) {
@@ -1001,7 +1034,7 @@ impl Parser {
         ))
     }
 
-    fn class_declaration(&mut self, span: Span) -> Result<Statement, String> {
+    fn class_declaration(&mut self, is_reactive: bool, span: Span) -> Result<Statement, String> {
         let name = self.expect_identifier("Expected class name")?;
 
         // Parse inheritance: class Child [extends Parent] [ : Interface1, Interface2 ] { }
@@ -1077,6 +1110,7 @@ impl Parser {
                 interfaces,
                 fields,
                 methods,
+                is_reactive,
             },
             span,
         ))
@@ -1522,7 +1556,7 @@ impl Parser {
         let span = self.span();
 
         let kind = if self.match_token(&TokenKind::Fn) {
-            // Function type: fn(A, B) -> C
+            // Function type: fn(A, B) -> C (omitting `-> C` defaults to `void`)
             self.consume(&TokenKind::LParen, "Expected '(' after 'fn'")?;
             let mut params = Vec::new();
             if !self.check(&TokenKind::RParen) {
@@ -1534,8 +1568,14 @@ impl Parser {
                 }
             }
             self.consume(&TokenKind::RParen, "Expected ')'")?;
-            self.consume(&TokenKind::Arrow, "Expected '->' in function type")?;
-            let return_type = Box::new(self.type_expr()?);
+            let return_type = if self.match_token(&TokenKind::Arrow) {
+                Box::new(self.type_expr()?)
+            } else {
+                Box::new(TypeExpr {
+                    kind: TypeExprKind::Named("void".to_string()),
+                    span: self.prev_span(),
+                })
+            };
             TypeExprKind::Function {
                 params,
                 return_type,
@@ -4201,6 +4241,132 @@ extern fn create_window(title: string) -> int
             assert!(
                 err.contains(expected_span) && err.contains(expected_msg),
                 "source `{source}` produced unexpected error: {err} (expected span `{expected_span}` and `{expected_msg}`)"
+            );
+        }
+    }
+
+    #[test]
+    fn reactive_and_state_class_attributes_and_void_fn_type() {
+        let source = r#"
+@reactive
+class CounterState {
+    pub var count: int
+}
+
+@state
+pub class AppState {
+    pub var title: string
+}
+
+class Plain {
+    pub var value: int
+}
+
+fn run_cb(cb: fn(), handler: fn(int, string)) {}
+"#;
+        let tokens = tokenize(source).unwrap();
+        let program = parse(&tokens).expect("reactive classes and void fn types should parse");
+        assert_eq!(program.statements.len(), 4);
+
+        assert!(matches!(
+            &program.statements[0].kind,
+            StatementKind::ClassDecl { name, is_reactive: true, .. } if name == "CounterState"
+        ));
+        assert!(matches!(
+            &program.statements[1].kind,
+            StatementKind::ClassDecl { name, is_reactive: true, .. } if name == "AppState"
+        ));
+        assert!(matches!(
+            &program.statements[2].kind,
+            StatementKind::ClassDecl { name, is_reactive: false, .. } if name == "Plain"
+        ));
+
+        match &program.statements[3].kind {
+            StatementKind::FnDecl { params, .. } => {
+                assert_eq!(params.len(), 2);
+                assert!(matches!(
+                    &params[0].type_ann.kind,
+                    TypeExprKind::Function { params, return_type }
+                        if params.is_empty()
+                        && matches!(&return_type.kind, TypeExprKind::Named(n) if n == "void")
+                ));
+                assert!(matches!(
+                    &params[1].type_ann.kind,
+                    TypeExprKind::Function { params, return_type }
+                        if params.len() == 2
+                        && matches!(&return_type.kind, TypeExprKind::Named(n) if n == "void")
+                ));
+            }
+            other => panic!("Expected FnDecl, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reactive_and_state_attribute_errors_report_accurate_spans() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                r#"@reactive("x") class Bad { count: int }"#,
+                "1:1:",
+                "does not accept arguments",
+            ),
+            (
+                r#"@state("x") class Bad { count: int }"#,
+                "1:1:",
+                "does not accept arguments",
+            ),
+            (
+                "@reactive() class Bad { count: int }",
+                "1:1:",
+                "does not accept arguments",
+            ),
+            (
+                "@reactive fn foo() {}",
+                "1:1:",
+                "can only be applied to class declarations",
+            ),
+            (
+                "@state struct S { x: int }",
+                "1:1:",
+                "can only be applied to class declarations",
+            ),
+            (
+                "@reactive enum E { A }",
+                "1:1:",
+                "can only be applied to class declarations",
+            ),
+            (
+                "@reactive interface I { fn ping(self) }",
+                "1:1:",
+                "can only be applied to class declarations",
+            ),
+            (
+                "@state trait T { fn ping(self) }",
+                "1:1:",
+                "can only be applied to class declarations",
+            ),
+            (
+                "@reactive extern fn ext()",
+                "1:1:",
+                "can only be applied to class declarations",
+            ),
+            (
+                "@reactive @state class Dup { count: int }",
+                "1:11:",
+                "Duplicate '@state'",
+            ),
+            (
+                "pub @reactive class BadOrder { count: int }",
+                "1:5:",
+                "Attributes must appear before 'pub'",
+            ),
+        ];
+
+        for &(source, expected_span, expected_msg) in cases {
+            let tokens = tokenize(source).unwrap();
+            let err = parse(&tokens).expect_err(&format!("expected parse error for `{source}`"));
+            assert!(
+                err.contains(expected_span) && err.contains(expected_msg),
+                "source `{source}` produced unexpected error: {err} (expected `{expected_span}` and `{expected_msg}`)"
             );
         }
     }

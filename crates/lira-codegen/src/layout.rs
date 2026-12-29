@@ -78,6 +78,8 @@ pub struct StructLayout {
     pub vtable: Vec<VtableEntry>,
     /// Whether instances carry a vtable pointer. Only classes do.
     pub is_class: bool,
+    /// Whether this class (or an ancestor) is marked `@reactive` / `@state`.
+    pub is_reactive: bool,
 }
 
 /// One slot of a class's virtual method table.
@@ -366,6 +368,7 @@ struct ClassDecl {
     parent: Option<String>,
     fields: Vec<(String, Type)>,
     methods: Vec<String>,
+    is_reactive: bool,
 }
 
 fn interface_method_layout(
@@ -617,6 +620,7 @@ fn collect_into(
                 parent,
                 fields,
                 methods,
+                is_reactive,
                 ..
             } => {
                 // Deferred: a child's fields sit after its parent's, so the
@@ -635,6 +639,7 @@ fn collect_into(
                             _ => None,
                         })
                         .collect(),
+                    is_reactive: *is_reactive,
                 });
             }
             StatementKind::EnumDecl {
@@ -734,6 +739,11 @@ fn lay_out_classes(mut classes: Vec<ClassDecl>, map: &mut LayoutMap) -> CodegenR
                 None => None,
             };
 
+            let is_reactive = class.is_reactive
+                || parent_layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.is_reactive);
+
             let mut fields: Vec<(String, Type)> = parent_layout
                 .as_ref()
                 .map(|layout| {
@@ -744,6 +754,15 @@ fn lay_out_classes(mut classes: Vec<ClassDecl>, map: &mut LayoutMap) -> CodegenR
                         .collect()
                 })
                 .unwrap_or_default();
+            // Reserve the hidden `__reactive_id` slot on reactive classes
+            // (preserving parent-prefix layout for subclasses).
+            if is_reactive
+                && !fields
+                    .iter()
+                    .any(|(existing, _)| existing == "__reactive_id")
+            {
+                fields.push(("__reactive_id".to_string(), Type::Int));
+            }
             for (name, ty) in &class.fields {
                 if !fields.iter().any(|(existing, _)| existing == name) {
                     fields.push((name.clone(), ty.clone()));
@@ -770,6 +789,7 @@ fn lay_out_classes(mut classes: Vec<ClassDecl>, map: &mut LayoutMap) -> CodegenR
             layout.parent = class.parent.clone();
             layout.vtable = vtable;
             layout.is_class = true;
+            layout.is_reactive = is_reactive;
             map.structs.insert(class.name.clone(), layout);
         }
 
@@ -824,6 +844,7 @@ fn layout_fields_from(name: String, fields: &[(String, Type)], start: i32) -> St
         parent: None,
         vtable: Vec::new(),
         is_class: false,
+        is_reactive: false,
     }
 }
 

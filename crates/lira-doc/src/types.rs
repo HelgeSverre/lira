@@ -113,6 +113,7 @@ pub struct ClassDoc {
     pub interfaces: Vec<String>,
     pub fields: Vec<FieldDoc>,
     pub methods: Vec<FunctionDoc>,
+    pub is_reactive: bool,
     pub line: usize,
 }
 

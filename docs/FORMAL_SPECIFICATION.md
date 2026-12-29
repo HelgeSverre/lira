@@ -345,14 +345,19 @@ method_decl = [ "pub" ] , "fn" , identifier , "(" , [ parameters ] , ")" ,
 #### 3.2.5 Class Declarations
 
 ```ebnf
-class_decl = "class" , identifier , [ "extends" , identifier ] ,
+class_decl = { attribute } , [ "pub" ] , "class" , identifier ,
+             [ "extends" , identifier ] ,
              [ ":" , identifier , { "," , identifier } ] ,
              "{" , { class_member } , "}" ;
 
 class_member = field_decl | method_decl ;
 ```
 
-**Semantics**: Reference type with identity and inheritance.
+**Semantics**: Reference type with identity and inheritance. Classes annotated
+with `@reactive` (or its alias `@state`), along with their subclasses, emit
+fine-grained per-field dependency tracking and change notifications when the
+`std.reactive` runtime hooks are present, and compile with zero overhead as
+plain classes otherwise.
 
 #### 3.2.6 Enum Declarations
 
@@ -544,7 +549,7 @@ type_expr = named_type | generic_type | optional_type | function_type
 named_type = identifier ;
 generic_type = identifier , "<" , type_expr , { "," , type_expr } , ">" ;
 optional_type = type_expr , "?" ;
-function_type = "fn" , "(" , [ type_list ] , ")" , "->" , type_expr ;
+function_type = "fn" , "(" , [ type_list ] , ")" , [ "->" , type_expr ] ;
 tuple_type = "(" , [ type_expr , { "," , type_expr } ] , ")" ;
 array_type = "[" , type_expr , "]" ;
 path_type = identifier , { "::" , identifier } ;

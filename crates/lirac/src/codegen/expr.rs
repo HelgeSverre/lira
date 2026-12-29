@@ -1,6 +1,9 @@
 //! Expression code generation.
 
-use super::{CodeGenerator, SYSCALL_BUILTINS};
+use super::{
+    CodeGenerator, REACTIVE_ALLOC_FN, REACTIVE_ID_FIELD, REACTIVE_NOTIFY_FN, REACTIVE_TRACK_FN,
+    SYSCALL_BUILTINS,
+};
 use crate::ast::*;
 use crate::checker::Type;
 use crate::errors::CodegenError;
@@ -575,18 +578,9 @@ impl CodeGenerator {
                         if type_name == "super" {
                             let current_class = self.current_class_name.clone();
                             if let Some(current_class) = current_class {
-                                let parent_and_offset = self
-                                    .class_parents
-                                    .get(&current_class)
-                                    .cloned()
-                                    .flatten()
-                                    .and_then(|parent_class| {
-                                        self.struct_methods
-                                            .get(&parent_class)
-                                            .and_then(|methods| methods.get(field))
-                                            .map(|&offset| (parent_class, offset))
-                                    });
-                                if let Some((parent_class, parent_offset)) = parent_and_offset {
+                                let parent_class =
+                                    self.resolve_parent_method_owner(&current_class, field);
+                                if let Some(parent_class) = parent_class {
                                     // Push receiver (self = slot 0) as first arg
                                     self.emit_opcode(Opcode::LoadLocal);
                                     self.emit_u16(0);
@@ -600,14 +594,8 @@ impl CodeGenerator {
                                         declared.as_deref(),
                                         false,
                                     );
-                                    let idx = self
-                                        .add_constant_internal(Constant::Function(parent_offset));
-                                    if parent_offset == 0 {
-                                        let mangled_name = format!("{}_{}", parent_class, field);
-                                        self.pending_func_patches.push((idx, mangled_name));
-                                    }
-                                    self.emit_opcode(Opcode::LoadConst);
-                                    self.emit_u16(idx);
+                                    let mangled_name = format!("{}_{}", parent_class, field);
+                                    self.emit_function_reference(&mangled_name);
                                     self.emit_opcode(Opcode::Call);
                                     self.emit_u8((arg_count + 1) as u8);
                                     return;
@@ -649,16 +637,8 @@ impl CodeGenerator {
                                 self.emit_ordered_method_args(args, declared.as_deref(), true);
 
                             // Look up the function
-                            if let Some(func) =
-                                self.functions.iter().find(|f| f.name == mangled_name)
-                            {
-                                let offset = func.code_offset;
-                                let idx = self.add_constant_internal(Constant::Function(offset));
-                                if offset == 0 {
-                                    self.pending_func_patches.push((idx, mangled_name));
-                                }
-                                self.emit_opcode(Opcode::LoadConst);
-                                self.emit_u16(idx);
+                            if self.functions.iter().any(|f| f.name == mangled_name) {
+                                self.emit_function_reference(&mangled_name);
                                 self.emit_opcode(Opcode::Call);
                                 self.emit_u8(arg_count as u8);
                             } else {
@@ -707,17 +687,8 @@ impl CodeGenerator {
                                     );
 
                                     // Look up and call the function
-                                    if let Some(func) =
-                                        self.functions.iter().find(|f| f.name == mangled_name)
-                                    {
-                                        let offset = func.code_offset;
-                                        let idx =
-                                            self.add_constant_internal(Constant::Function(offset));
-                                        if offset == 0 {
-                                            self.pending_func_patches.push((idx, mangled_name));
-                                        }
-                                        self.emit_opcode(Opcode::LoadConst);
-                                        self.emit_u16(idx);
+                                    if self.functions.iter().any(|f| f.name == mangled_name) {
+                                        self.emit_function_reference(&mangled_name);
                                         self.emit_opcode(Opcode::Call);
                                         self.emit_u8((arg_count + 1) as u8); // +1 for self
                                     } else {
@@ -729,13 +700,8 @@ impl CodeGenerator {
                                     // Check for impl methods (works for all types, not just primitives)
                                     if let Some(methods) = self.impl_methods_for(obj_type) {
                                         if let Some(mangled_name) = methods.get(field).cloned() {
-                                            // Get function offset before mutable borrow
-                                            let func_offset = self
-                                                .functions
-                                                .iter()
-                                                .find(|f| f.name == mangled_name)
-                                                .map(|f| f.code_offset);
-                                            if let Some(offset) = func_offset {
+                                            if self.functions.iter().any(|f| f.name == mangled_name)
+                                            {
                                                 // Push self first
                                                 self.generate_expression(object);
                                                 // Push arguments, reordered by
@@ -748,16 +714,8 @@ impl CodeGenerator {
                                                     declared.as_deref(),
                                                     false,
                                                 );
-                                                // Then load function and call
-                                                let idx = self.add_constant_internal(
-                                                    Constant::Function(offset),
-                                                );
-                                                if offset == 0 {
-                                                    self.pending_func_patches
-                                                        .push((idx, mangled_name));
-                                                }
-                                                self.emit_opcode(Opcode::LoadConst);
-                                                self.emit_u16(idx);
+                                                // Then load function/closure and call
+                                                self.emit_function_reference(&mangled_name);
                                                 self.emit_opcode(Opcode::Call);
                                                 self.emit_u8((arg_count + 1) as u8);
                                                 return;
@@ -791,13 +749,8 @@ impl CodeGenerator {
                                 if let Some(ref type_name) = receiver_type {
                                     if let Some(methods) = self.impl_methods_for(type_name) {
                                         if let Some(mangled_name) = methods.get(field).cloned() {
-                                            // Get function offset before mutable borrow
-                                            let func_offset = self
-                                                .functions
-                                                .iter()
-                                                .find(|f| f.name == mangled_name)
-                                                .map(|f| f.code_offset);
-                                            if let Some(offset) = func_offset {
+                                            if self.functions.iter().any(|f| f.name == mangled_name)
+                                            {
                                                 // Push self first
                                                 self.generate_expression(object);
                                                 // Push arguments, reordered by
@@ -810,16 +763,8 @@ impl CodeGenerator {
                                                     declared.as_deref(),
                                                     false,
                                                 );
-                                                // Then load function and call
-                                                let idx = self.add_constant_internal(
-                                                    Constant::Function(offset),
-                                                );
-                                                if offset == 0 {
-                                                    self.pending_func_patches
-                                                        .push((idx, mangled_name));
-                                                }
-                                                self.emit_opcode(Opcode::LoadConst);
-                                                self.emit_u16(idx);
+                                                // Then load function/closure and call
+                                                self.emit_function_reference(&mangled_name);
                                                 self.emit_opcode(Opcode::Call);
                                                 self.emit_u8((arg_count + 1) as u8);
                                                 return;
@@ -850,13 +795,7 @@ impl CodeGenerator {
                             // Check if this is a primitive impl method
                             if let Some(methods) = self.impl_methods_for(type_name) {
                                 if let Some(mangled_name) = methods.get(field).cloned() {
-                                    // Get function offset before mutable borrow
-                                    let func_offset = self
-                                        .functions
-                                        .iter()
-                                        .find(|f| f.name == mangled_name)
-                                        .map(|f| f.code_offset);
-                                    if let Some(offset) = func_offset {
+                                    if self.functions.iter().any(|f| f.name == mangled_name) {
                                         // Push self first
                                         self.generate_expression(object);
 
@@ -871,14 +810,8 @@ impl CodeGenerator {
                                             false,
                                         );
 
-                                        // Then load function and call
-                                        let idx =
-                                            self.add_constant_internal(Constant::Function(offset));
-                                        if offset == 0 {
-                                            self.pending_func_patches.push((idx, mangled_name));
-                                        }
-                                        self.emit_opcode(Opcode::LoadConst);
-                                        self.emit_u16(idx);
+                                        // Then load function/closure and call
+                                        self.emit_function_reference(&mangled_name);
                                         self.emit_opcode(Opcode::Call);
                                         self.emit_u8((arg_count + 1) as u8);
                                         return;
@@ -1095,13 +1028,27 @@ impl CodeGenerator {
             }
 
             ExpressionKind::FieldAccess { object, field } => {
-                self.generate_expression(object);
+                if self.is_reactive_object_expr(object) {
+                    // Evaluate the receiver ONCE, track the read on its reactive ID,
+                    // then load the field value.
+                    let obj_slot = self.alloc_temp();
+                    self.generate_expression(object);
+                    self.store_temp(obj_slot);
+                    self.emit_reactive_hook_call(obj_slot, field, REACTIVE_TRACK_FN);
+                    self.load_temp(obj_slot);
+                    let idx = self.add_constant(Constant::String(field.clone()));
+                    self.emit_opcode(Opcode::GetField);
+                    self.emit_u16(idx);
+                    self.emit_copy_value();
+                } else {
+                    self.generate_expression(object);
 
-                // Field name as constant
-                let idx = self.add_constant(Constant::String(field.clone()));
-                self.emit_opcode(Opcode::GetField);
-                self.emit_u16(idx);
-                self.emit_copy_value();
+                    // Field name as constant
+                    let idx = self.add_constant(Constant::String(field.clone()));
+                    self.emit_opcode(Opcode::GetField);
+                    self.emit_u16(idx);
+                    self.emit_copy_value();
+                }
             }
 
             ExpressionKind::Index { object, index } => {
@@ -1202,11 +1149,40 @@ impl CodeGenerator {
                     self.generate_expression_as(value, expected.as_ref());
                     self.emit_copy_value();
                     self.store_temp(tmp);
-                    self.generate_lvalue_object(object);
-                    self.load_temp(tmp);
-                    let idx = self.add_constant(Constant::String(field.clone()));
-                    self.emit_opcode(Opcode::SetField);
-                    self.emit_u16(idx);
+
+                    if self.is_reactive_object_expr(object) {
+                        let obj_slot = self.alloc_temp();
+                        let old_slot = self.alloc_temp();
+                        self.generate_lvalue_object(object);
+                        self.store_temp(obj_slot);
+
+                        let idx = self.add_constant(Constant::String(field.clone()));
+                        self.load_temp(obj_slot);
+                        self.emit_opcode(Opcode::GetField);
+                        self.emit_u16(idx);
+                        self.store_temp(old_slot);
+
+                        self.load_temp(obj_slot);
+                        self.load_temp(tmp);
+                        self.emit_opcode(Opcode::SetField);
+                        self.emit_u16(idx);
+
+                        self.load_temp(old_slot);
+                        self.load_temp(tmp);
+                        self.emit_opcode(Opcode::Ne);
+                        self.emit_opcode(Opcode::JumpIfFalse);
+                        let skip_notify = self.current_offset();
+                        self.emit_i16(0);
+
+                        self.emit_reactive_hook_call(obj_slot, field, REACTIVE_NOTIFY_FN);
+                        self.patch_jump(skip_notify, self.current_offset());
+                    } else {
+                        self.generate_lvalue_object(object);
+                        self.load_temp(tmp);
+                        let idx = self.add_constant(Constant::String(field.clone()));
+                        self.emit_opcode(Opcode::SetField);
+                        self.emit_u16(idx);
+                    }
                     self.load_temp(tmp);
                 }
                 // `arr[index] = value` — same shape, via ArraySet.
@@ -1329,12 +1305,19 @@ impl CodeGenerator {
                     ExpressionKind::FieldAccess { object, field } => {
                         let obj_slot = self.alloc_temp();
                         let new_slot = self.alloc_temp();
+                        let is_reactive = self.is_reactive_object_expr(object);
+                        let old_slot = is_reactive.then(|| self.alloc_temp());
+
                         self.generate_expression(object);
                         self.store_temp(obj_slot);
                         self.load_temp(obj_slot);
                         let idx = self.add_constant(Constant::String(field.clone()));
                         self.emit_opcode(Opcode::GetField);
                         self.emit_u16(idx);
+                        if let Some(old_slot) = old_slot {
+                            self.emit_opcode(Opcode::Dup);
+                            self.store_temp(old_slot);
+                        }
                         self.generate_expression(value);
                         self.emit_opcode(opcode);
                         self.store_temp(new_slot);
@@ -1343,6 +1326,17 @@ impl CodeGenerator {
                         let idx2 = self.add_constant(Constant::String(field.clone()));
                         self.emit_opcode(Opcode::SetField);
                         self.emit_u16(idx2);
+                        if let Some(old_slot) = old_slot {
+                            self.load_temp(old_slot);
+                            self.load_temp(new_slot);
+                            self.emit_opcode(Opcode::Ne);
+                            self.emit_opcode(Opcode::JumpIfFalse);
+                            let skip_notify = self.current_offset();
+                            self.emit_i16(0);
+
+                            self.emit_reactive_hook_call(obj_slot, field, REACTIVE_NOTIFY_FN);
+                            self.patch_jump(skip_notify, self.current_offset());
+                        }
                         self.load_temp(new_slot);
                     }
                     // `arr[index] op= value` — evaluate array and index once.
@@ -1695,6 +1689,20 @@ impl CodeGenerator {
                     .is_some_and(|type_name| self.class_parents.contains_key(type_name))
                 {
                     self.emit_opcode(Opcode::NewObject);
+                    if let Some(class_name) = name {
+                        if self.reactive_hooks_available()
+                            && self.is_reactive_class_name(class_name)
+                        {
+                            self.emit_opcode(Opcode::Dup);
+                            self.emit_function_reference(REACTIVE_ALLOC_FN);
+                            self.emit_opcode(Opcode::Call);
+                            self.emit_u8(0);
+                            let id_idx =
+                                self.add_constant(Constant::String(REACTIVE_ID_FIELD.to_string()));
+                            self.emit_opcode(Opcode::SetField);
+                            self.emit_u16(id_idx);
+                        }
+                    }
                 } else {
                     self.emit_opcode(Opcode::NewStruct);
                 }
@@ -1718,25 +1726,34 @@ impl CodeGenerator {
                 // Attach methods to the object. For a class this includes
                 // methods inherited from its ancestors (subclass overrides win),
                 // so a subclass instance carries the correct concrete method for
-                // every name it responds to.
+                // every name it responds to. Methods that transitively reference
+                // root mutable cells are bound as closures via
+                // `emit_function_reference`.
                 if let Some(struct_name) = name {
-                    let methods = self.resolve_type_methods(struct_name);
-                    // Deterministic emission order for stable bytecode.
-                    let mut methods: Vec<(String, usize)> = methods.into_iter().collect();
-                    methods.sort();
-                    for (method_name, method_offset) in methods {
-                        // Duplicate the object reference
-                        self.emit_opcode(Opcode::Dup);
-
-                        // Load the method as a function value
-                        let func_idx = self.add_constant(Constant::Function(method_offset));
-                        self.emit_opcode(Opcode::LoadConst);
-                        self.emit_u16(func_idx);
-
-                        // Set the method as a field on the object
-                        let name_idx = self.add_constant(Constant::String(method_name));
-                        self.emit_opcode(Opcode::SetField);
-                        self.emit_u16(name_idx);
+                    let method_names = self.resolve_type_method_names(struct_name);
+                    if !method_names.is_empty() {
+                        let mut methods: Vec<(String, String)> = method_names.into_iter().collect();
+                        methods.sort();
+                        for (method_name, mangled_name) in methods {
+                            self.emit_opcode(Opcode::Dup);
+                            self.emit_function_reference(&mangled_name);
+                            let name_idx = self.add_constant(Constant::String(method_name));
+                            self.emit_opcode(Opcode::SetField);
+                            self.emit_u16(name_idx);
+                        }
+                    } else {
+                        let methods = self.resolve_type_methods(struct_name);
+                        let mut methods: Vec<(String, usize)> = methods.into_iter().collect();
+                        methods.sort();
+                        for (method_name, method_offset) in methods {
+                            self.emit_opcode(Opcode::Dup);
+                            let func_idx = self.add_constant(Constant::Function(method_offset));
+                            self.emit_opcode(Opcode::LoadConst);
+                            self.emit_u16(func_idx);
+                            let name_idx = self.add_constant(Constant::String(method_name));
+                            self.emit_opcode(Opcode::SetField);
+                            self.emit_u16(name_idx);
+                        }
                     }
                 }
 
@@ -1846,7 +1863,13 @@ impl CodeGenerator {
                 self.emit_opcode(Opcode::JumpIfTrue);
                 let null_jump = self.current_offset();
                 self.emit_i16(0);
-                // Not null - get field
+                // Not null - track if reactive, then get field
+                if self.is_reactive_optional_expr(object) {
+                    let obj_slot = self.alloc_temp();
+                    self.store_temp(obj_slot);
+                    self.emit_reactive_hook_call(obj_slot, field, REACTIVE_TRACK_FN);
+                    self.load_temp(obj_slot);
+                }
                 let field_idx = self.add_constant(Constant::String(field.clone()));
                 self.emit_opcode(Opcode::GetField);
                 self.emit_u16(field_idx);
@@ -2042,13 +2065,7 @@ impl CodeGenerator {
                     // Check if this is a primitive impl method
                     if let Some(methods) = self.impl_methods_for(&type_name) {
                         if let Some(mangled_name) = methods.get(method).cloned() {
-                            // Get function offset before mutable borrow
-                            let func_offset = self
-                                .functions
-                                .iter()
-                                .find(|f| f.name == mangled_name)
-                                .map(|f| f.code_offset);
-                            if let Some(offset) = func_offset {
+                            if self.functions.iter().any(|f| f.name == mangled_name) {
                                 // Push self first
                                 self.generate_expression(receiver);
 
@@ -2060,13 +2077,8 @@ impl CodeGenerator {
                                 let arg_count =
                                     self.emit_ordered_method_args(args, declared.as_deref(), false);
 
-                                // Then load function and call
-                                let idx = self.add_constant_internal(Constant::Function(offset));
-                                if offset == 0 {
-                                    self.pending_func_patches.push((idx, mangled_name));
-                                }
-                                self.emit_opcode(Opcode::LoadConst);
-                                self.emit_u16(idx);
+                                // Then load function/closure and call
+                                self.emit_function_reference(&mangled_name);
                                 self.emit_opcode(Opcode::Call);
                                 self.emit_u8((arg_count + 1) as u8);
                                 return;

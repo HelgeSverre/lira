@@ -2,6 +2,7 @@
 
 use super::{
     CaptureBinding, CodeGenerator, ConstantKey, FrameState, FunctionInfo, InterfaceMethodSpec,
+    REACTIVE_ALLOC_FN, REACTIVE_ID_FIELD, REACTIVE_NOTIFY_FN, REACTIVE_TRACK_FN,
 };
 use crate::ast::*;
 use crate::checker::Type;
@@ -871,10 +872,13 @@ impl CodeGenerator {
             .cloned()
             .unwrap_or_default();
         if captures.is_empty() {
-            let idx = self.add_constant_internal(Constant::Function(offset));
-            if offset == 0 {
+            let idx = if offset == 0 {
+                let idx = self.add_constant_internal(Constant::Function(offset));
                 self.pending_func_patches.push((idx, name.to_string()));
-            }
+                idx
+            } else {
+                self.add_constant(Constant::Function(offset))
+            };
             self.emit_opcode(Opcode::LoadConst);
             self.emit_u16(idx);
             return;
@@ -908,6 +912,77 @@ impl CodeGenerator {
                 .push((offset_operand, name.to_string()));
         }
         self.emit_u8(captures.len() as u8);
+    }
+
+    /// True when the `std.reactive` internal compiler hooks are declared in the
+    /// compiled program. When absent, `@reactive` classes compile as plain
+    /// classes with zero overhead.
+    pub(super) fn reactive_hooks_available(&self) -> bool {
+        self.has_declared_function(REACTIVE_ALLOC_FN)
+            && self.has_declared_function(REACTIVE_TRACK_FN)
+            && self.has_declared_function(REACTIVE_NOTIFY_FN)
+    }
+
+    pub(super) fn is_reactive_class_name(&self, name: &str) -> bool {
+        self.sema.reactive_classes.contains(name)
+    }
+
+    pub(super) fn is_reactive_object_expr(&self, expr: &Expression) -> bool {
+        self.is_reactive_object_expr_in(expr, self.current_class_name.as_deref())
+    }
+
+    pub(super) fn is_reactive_object_expr_in(
+        &self,
+        expr: &Expression,
+        current_class: Option<&str>,
+    ) -> bool {
+        if !self.reactive_hooks_available() {
+            return false;
+        }
+        if let Some(Type::Class(name)) = self.sema.expr_types.get(&expr.id) {
+            return self.is_reactive_class_name(name);
+        }
+        if let ExpressionKind::Identifier(name) = &expr.kind {
+            if matches!(name.as_str(), "self" | "this") {
+                if let Some(class_name) = current_class {
+                    return self.is_reactive_class_name(class_name);
+                }
+            }
+            if let Some(type_name) = self.lookup_local_type(name) {
+                return self.is_reactive_class_name(type_name);
+            }
+        }
+        false
+    }
+
+    pub(super) fn is_reactive_optional_expr(&self, expr: &Expression) -> bool {
+        if !self.reactive_hooks_available() {
+            return false;
+        }
+        if let Some(Type::Optional(inner)) = self.sema.expr_types.get(&expr.id) {
+            if let Type::Class(name) = inner.as_ref() {
+                return self.is_reactive_class_name(name);
+            }
+        }
+        false
+    }
+
+    /// Emit `hook_fn(obj.__reactive_id, field)` using an already-evaluated
+    /// receiver stored in `obj_slot`, discarding the void return value.
+    pub(super) fn emit_reactive_hook_call(&mut self, obj_slot: u16, field: &str, hook_fn: &str) {
+        self.load_temp(obj_slot);
+        let id_field = self.add_constant(Constant::String(REACTIVE_ID_FIELD.to_string()));
+        self.emit_opcode(Opcode::GetField);
+        self.emit_u16(id_field);
+
+        let field_str = self.add_constant(Constant::String(field.to_string()));
+        self.emit_opcode(Opcode::LoadConst);
+        self.emit_u16(field_str);
+
+        self.emit_function_reference(hook_fn);
+        self.emit_opcode(Opcode::Call);
+        self.emit_u8(2);
+        self.emit_opcode(Opcode::Pop);
     }
 
     /// Allocate a fresh local slot for a compiler-introduced temporary (e.g.

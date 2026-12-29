@@ -1,6 +1,9 @@
 //! Free-variable analysis, lambda closure emission, and `spawn` wrapper codegen.
 
-use super::{CaptureBinding, CodeGenerator, FunctionInfo, SYSCALL_BUILTINS};
+use super::{
+    CaptureBinding, CodeGenerator, FunctionInfo, REACTIVE_ALLOC_FN, REACTIVE_NOTIFY_FN,
+    REACTIVE_TRACK_FN, SYSCALL_BUILTINS,
+};
 use crate::ast::*;
 use crate::checker::Type;
 use crate::errors::CodegenError;
@@ -35,19 +38,38 @@ struct LambdaCaptures {
 struct FreeVarCollector<'a> {
     codegen: &'a CodeGenerator,
     mode: CollectMode,
+    current_class: Option<&'a str>,
     primary: Vec<String>,
     secondary: Vec<String>,
     visited_defaults: HashSet<String>,
 }
 
 impl<'a> FreeVarCollector<'a> {
-    fn new(codegen: &'a CodeGenerator, mode: CollectMode) -> Self {
+    fn new(codegen: &'a CodeGenerator, mode: CollectMode, current_class: Option<&'a str>) -> Self {
         Self {
             codegen,
             mode,
+            current_class,
             primary: Vec::new(),
             secondary: Vec::new(),
             visited_defaults: HashSet::new(),
+        }
+    }
+
+    fn record_fn_ref(&mut self, fn_name: &str) {
+        match self.mode {
+            CollectMode::TopLevelFunction => {
+                if self.codegen.has_declared_function(fn_name) {
+                    push_unique(&mut self.secondary, fn_name);
+                }
+            }
+            CollectMode::Lambda => {
+                if let Some(fn_captures) = self.codegen.function_global_captures.get(fn_name) {
+                    for global_name in fn_captures {
+                        push_unique(&mut self.secondary, global_name);
+                    }
+                }
+            }
         }
     }
 
@@ -92,7 +114,29 @@ impl<'a> FreeVarCollector<'a> {
                 self.visit_expr(operand, bound);
             }
             ExpressionKind::Call { callee, args, .. } => {
-                self.visit_expr(callee, bound);
+                if let ExpressionKind::FieldAccess { object, field } = &callee.kind {
+                    self.visit_expr(object, bound);
+                    if let Some(mangled) = self.codegen.resolve_static_or_impl_method_fn(
+                        object,
+                        field,
+                        self.current_class,
+                    ) {
+                        self.record_fn_ref(&mangled);
+                    } else if self
+                        .codegen
+                        .sema
+                        .field_resolution
+                        .get(&callee.id)
+                        .is_some_and(|res| !res.is_method)
+                        && self
+                            .codegen
+                            .is_reactive_object_expr_in(object, self.current_class)
+                    {
+                        self.record_fn_ref(REACTIVE_TRACK_FN);
+                    }
+                } else {
+                    self.visit_expr(callee, bound);
+                }
                 for arg in args {
                     self.visit_expr(&arg.value, bound);
                 }
@@ -116,9 +160,20 @@ impl<'a> FreeVarCollector<'a> {
                     }
                 }
             }
-            ExpressionKind::FieldAccess { object, .. }
-            | ExpressionKind::OptionalAccess { object, .. } => {
+            ExpressionKind::FieldAccess { object, .. } => {
                 self.visit_expr(object, bound);
+                if self
+                    .codegen
+                    .is_reactive_object_expr_in(object, self.current_class)
+                {
+                    self.record_fn_ref(REACTIVE_TRACK_FN);
+                }
+            }
+            ExpressionKind::OptionalAccess { object, .. } => {
+                self.visit_expr(object, bound);
+                if self.codegen.is_reactive_optional_expr(object) {
+                    self.record_fn_ref(REACTIVE_TRACK_FN);
+                }
             }
             ExpressionKind::Index { object, index } => {
                 self.visit_expr(object, bound);
@@ -144,9 +199,22 @@ impl<'a> FreeVarCollector<'a> {
                     self.visit_expr(element, bound);
                 }
             }
-            ExpressionKind::StructLiteral { fields, .. } => {
+            ExpressionKind::StructLiteral { name, fields } => {
                 for (_, value) in fields {
                     self.visit_expr(value, bound);
+                }
+                if let Some(type_name) = name {
+                    if self.codegen.reactive_hooks_available()
+                        && self.codegen.is_reactive_class_name(type_name)
+                    {
+                        self.record_fn_ref(REACTIVE_ALLOC_FN);
+                    }
+                    let methods = self.codegen.resolve_type_method_names(type_name);
+                    let mut mangled_names: Vec<String> = methods.into_values().collect();
+                    mangled_names.sort();
+                    for mangled in mangled_names {
+                        self.record_fn_ref(&mangled);
+                    }
                 }
             }
             ExpressionKind::Block(block) => {
@@ -187,7 +255,17 @@ impl<'a> FreeVarCollector<'a> {
             }
             ExpressionKind::Assign { target, value }
             | ExpressionKind::CompoundAssign { target, value, .. } => {
-                self.visit_expr(target, bound);
+                if let ExpressionKind::FieldAccess { object, .. } = &target.kind {
+                    self.visit_expr(object, bound);
+                    if self
+                        .codegen
+                        .is_reactive_object_expr_in(object, self.current_class)
+                    {
+                        self.record_fn_ref(REACTIVE_NOTIFY_FN);
+                    }
+                } else {
+                    self.visit_expr(target, bound);
+                }
                 self.visit_expr(value, bound);
             }
             ExpressionKind::Spawn(inner) | ExpressionKind::Try(inner) => {
@@ -215,8 +293,20 @@ impl<'a> FreeVarCollector<'a> {
                     }
                 }
             }
-            ExpressionKind::MethodCall { receiver, args, .. } => {
+            ExpressionKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
                 self.visit_expr(receiver, bound);
+                if let Some(mangled) = self.codegen.resolve_static_or_impl_method_fn(
+                    receiver,
+                    method,
+                    self.current_class,
+                ) {
+                    self.record_fn_ref(&mangled);
+                }
                 for arg in args {
                     self.visit_expr(&arg.value, bound);
                 }
@@ -326,14 +416,16 @@ impl<'a> FreeVarCollector<'a> {
 
 impl CodeGenerator {
     /// Collect direct root-mutable references and unshadowed top-level function
-    /// references for a `FnDecl` body before computing transitive captures.
+    /// references for a `FnDecl` or method body before computing transitive captures.
     pub(super) fn collect_function_body_refs(
         &self,
         params: &[Parameter],
         body: &Block,
+        current_class: Option<&str>,
     ) -> (Vec<String>, Vec<String>) {
         let mut bound: Vec<_> = params.iter().map(|param| param.name.clone()).collect();
-        let mut collector = FreeVarCollector::new(self, CollectMode::TopLevelFunction);
+        let mut collector =
+            FreeVarCollector::new(self, CollectMode::TopLevelFunction, current_class);
         for body_stmt in &body.statements {
             collector.visit_stmt(body_stmt, &mut bound);
         }
@@ -343,7 +435,11 @@ impl CodeGenerator {
     /// Find lexical free variables and transitive function global-mutable cells
     /// required by a lambda or `spawn` expression.
     fn find_lambda_captures(&self, expr: &Expression, bound: &[String]) -> LambdaCaptures {
-        let mut collector = FreeVarCollector::new(self, CollectMode::Lambda);
+        let mut collector = FreeVarCollector::new(
+            self,
+            CollectMode::Lambda,
+            self.current_class_name.as_deref(),
+        );
         collector.visit_expr(expr, bound);
         LambdaCaptures {
             lexical: collector.primary,

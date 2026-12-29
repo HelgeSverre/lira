@@ -202,7 +202,15 @@ impl<'a> Lowerer<'a> {
             TypeExprKind::Array(inner) => {
                 Ok(Type::Array(Box::new(self.resolve_ann(inner, in_scope)?)))
             }
-            _ => Ok(self.normalize(layout::type_of_ann_in(ann, in_scope))),
+            _ => {
+                if self.bindings.is_empty() {
+                    Ok(self.normalize(layout::type_of_ann_in(ann, in_scope)))
+                } else {
+                    let mut effective: HashSet<String> = in_scope.clone();
+                    effective.extend(self.bindings.keys().cloned());
+                    Ok(self.normalize(layout::type_of_ann_in(ann, &effective)))
+                }
+            }
         }
     }
 

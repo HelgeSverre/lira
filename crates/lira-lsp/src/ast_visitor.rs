@@ -135,6 +135,7 @@ pub fn walk_statement<'ast, V: AstVisitor<'ast>>(visitor: &mut V, stmt: &'ast St
             interfaces: _,
             fields,
             methods,
+            is_reactive: _,
         } => {
             for field in fields {
                 visitor.visit_type_expr(&field.type_ann);

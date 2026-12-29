@@ -292,6 +292,10 @@ fn generate_classes_section(classes: &[ClassDoc]) -> String {
         }
         output.push_str("\n\n");
 
+        if c.is_reactive {
+            output.push_str("**Attributes:** `@reactive`\n\n");
+        }
+
         if !c.interfaces.is_empty() {
             output.push_str(&format!(
                 "**Implements:** {}\n\n",

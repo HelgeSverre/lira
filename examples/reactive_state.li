@@ -1,0 +1,155 @@
+// Reactive State Primitives & @reactive/@state Classes (Issue #6)
+// Demonstrates fine-grained signals, lazy memoized computeds, effects,
+// nested batching with diamond deduplication, untrack, dirty listeners,
+// and compiler-assisted @reactive / @state class field tracking.
+
+import std.reactive.{
+    signal,
+    computed,
+    effect,
+    batch,
+    untrack,
+    reactive_version,
+    on_reactive_dirty,
+    off_reactive_dirty
+}
+
+@reactive
+class CounterState {
+    pub var count: int
+    pub var label: string
+
+    pub fn increment(self) {
+        self.count += 1
+    }
+}
+
+class DetailedCounter extends CounterState {
+    pub var step: int
+
+    pub fn step_up(self) {
+        self.count += self.step
+    }
+}
+
+@state
+pub class AppState {
+    pub var ready: bool
+}
+
+// 1. Signal<T> + Computed<T> lazy memoization & diamond deduplication
+let a = signal(2)
+var b_evals = 0
+var c_evals = 0
+let b = computed(|| {
+    b_evals += 1
+    return a.get() * 10
+})
+let c = computed(|| {
+    c_evals += 1
+    return a.get() + 5
+})
+let sum = computed(|| b.get() + c.get())
+
+// Lazy: not evaluated before first .get()
+println("lazy_before:" + b_evals + "," + c_evals + "," + b.is_dirty())
+
+var sum_runs = 0
+var last_sum = 0
+let sum_eff = effect(|| {
+    sum_runs += 1
+    last_sum = sum.get()
+})
+println("diamond_init:" + last_sum + ",runs=" + sum_runs + ",evals=" + b_evals + "," + c_evals)
+
+// Updating `a` settles diamond cleanly: sum_eff runs ONCE, no glitch!
+a.set(3)
+println("diamond_after:" + last_sum + ",runs=" + sum_runs + ",evals=" + b_evals + "," + c_evals)
+
+// Same-value set is a no-op
+a.set(3)
+println("noop_runs:" + sum_runs)
+sum_eff.dispose()
+
+// 2. Dynamic conditional branch cleanup
+let use_left = signal(true)
+let left = signal("L1")
+let right = signal("R1")
+var branch_runs = 0
+var branch_val = ""
+let branch_eff = effect(|| {
+    branch_runs += 1
+    if use_left.get() {
+        branch_val = left.get()
+    } else {
+        branch_val = right.get()
+    }
+})
+right.set("R2") // Untracked branch: must not re-run
+use_left.set(false)
+left.set("L2") // Old branch cleaned up: must not re-run
+right.set("R3")
+println("dynamic:" + branch_val + ",runs=" + branch_runs)
+branch_eff.dispose()
+
+// 3. Nested batch + untrack
+let x = signal(1)
+let y = signal(2)
+var xy_runs = 0
+var xy_total = 0
+let xy_eff = effect(|| {
+    xy_runs += 1
+    let xv = x.get()
+    let yv = untrack(|| y.get())
+    xy_total = xv + yv
+})
+y.set(20) // Untracked: must not trigger
+batch(|| {
+    batch(|| {
+        x.set(5)
+    })
+    x.set(10)
+})
+println("batch_untrack:" + xy_total + ",runs=" + xy_runs)
+xy_eff.dispose()
+
+// 4. @reactive & @state classes, fine-grained per-field tracking, methods, inheritance
+let counter = DetailedCounter { count: 0, label: "init", step: 5 }
+let app = AppState { ready: false }
+
+var dirty_fields: [string] = []
+let dirty_id = on_reactive_dirty(|_obj_id: int, field: string| {
+    if field != "" {
+        dirty_fields.push(field)
+    }
+})
+
+var count_runs = 0
+var observed_count = -1
+let count_eff = effect(|| {
+    count_runs += 1
+    observed_count = counter.count
+})
+
+let v0 = reactive_version()
+counter.label = "changed" // Unrelated field: must NOT trigger count_eff
+counter.increment()       // Method mutating self.count += 1: triggers count_eff
+counter.step_up()         // Subclass method mutating inherited self.count: triggers count_eff
+app.ready = true          // @state class field mutation
+let v1 = reactive_version()
+
+off_reactive_dirty(dirty_id)
+counter.count += 1 // Listener removed; effect still active
+count_eff.dispose()
+
+println("reactive_class:count=" + observed_count + ",runs=" + count_runs + ",ver_delta=" + (v1 - v0))
+println("dirty_count:" + dirty_fields.len() + "," + dirty_fields[0] + "," + dirty_fields[1] + "," + dirty_fields[2] + "," + dirty_fields[3])
+
+// @expect: lazy_before:0,0,true
+// @expect: diamond_init:27,runs=1,evals=1,1
+// @expect: diamond_after:38,runs=2,evals=2,2
+// @expect: noop_runs:2
+// @expect: dynamic:R3,runs=3
+// @expect: batch_untrack:30,runs=2
+// @expect: reactive_class:count=7,runs=4,ver_delta=4
+// @expect: dirty_count:4,label,count,count,ready

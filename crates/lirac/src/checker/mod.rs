@@ -86,6 +86,7 @@ impl TypeChecker {
         }
 
         self.validate_class_inheritance_cycles(program);
+        self.collect_reactive_classes(program);
         self.validate_class_fields(program);
 
         // Validate overrides after every class signature has been collected,
@@ -181,6 +182,7 @@ impl TypeChecker {
         }
 
         self.validate_class_inheritance_cycles(program);
+        self.collect_reactive_classes(program);
         self.validate_class_fields(program);
 
         // Validate overrides after every class signature has been collected,

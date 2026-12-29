@@ -261,12 +261,14 @@ impl<'ast> AstVisitor<'ast> for SemanticTokenExtractor<'_> {
                 );
             }
             StatementKind::ClassDecl { name, fields, .. } => {
+                let start_col = find_class_name_column(self.content, span.line, span.column, name)
+                    .unwrap_or_else(|| span.column.saturating_sub(1) as u32);
                 try_add_token(
                     self.tokens,
                     self.used,
                     Token {
                         line: span.line.saturating_sub(1) as u32,
-                        start: span.column.saturating_sub(1) as u32,
+                        start: start_col,
                         length: name.len() as u32,
                         token_type: token_type_index(SemanticTokenType::CLASS),
                         modifiers: modifier_bits(&[
@@ -1101,6 +1103,47 @@ fn find_extern_fn_name_column(
     }
     None
 }
+/// Locate the declared class identifier after `class` (handling leading `pub`).
+fn find_class_name_column(
+    content: &str,
+    line_1based: usize,
+    col_1based: usize,
+    name: &str,
+) -> Option<u32> {
+    let line = content.lines().nth(line_1based.saturating_sub(1))?;
+    let chars: Vec<char> = line.chars().collect();
+    let target: Vec<char> = name.chars().collect();
+    let class_kw: Vec<char> = "class".chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = col_1based.saturating_sub(1);
+    let mut saw_class = false;
+
+    while i < chars.len() {
+        if !saw_class {
+            if i + class_kw.len() <= chars.len()
+                && chars[i..i + class_kw.len()] == class_kw[..]
+                && (i == 0 || !is_word(chars[i - 1]))
+                && (i + class_kw.len() == chars.len() || !is_word(chars[i + class_kw.len()]))
+            {
+                saw_class = true;
+                i += class_kw.len();
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if i + target.len() <= chars.len()
+            && chars[i..i + target.len()] == target[..]
+            && (i == 0 || !is_word(chars[i - 1]))
+            && (i + target.len() == chars.len() || !is_word(chars[i + target.len()]))
+        {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
+
 static STRING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"\\]|\\.)*""#).unwrap());
 static CHAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"'([^'\\]|\\.)'").unwrap());
 static NUMBER_RE: LazyLock<Regex> =
@@ -2328,5 +2371,22 @@ fn main() {
             .filter(|t| t.token_type == func_type_idx && t.token_modifiers_bitset & decl_bit == 0)
             .collect();
         assert_eq!(func_uses.len(), 1, "Expected one extern FUNCTION use");
+    }
+
+    #[test]
+    fn test_reactive_class_semantic_tokens_and_declaration_position() {
+        let content = "@reactive\npub class CounterState {\n    pub var count: int\n}\nlet c = CounterState { count: 0 }";
+        let analysis = analyze_simple(content);
+        let tokens = get_semantic_tokens(content, Some(&analysis));
+
+        let class_type_idx = token_type_index(SemanticTokenType::CLASS);
+        let decl_bit = modifier_bits(&[SemanticTokenModifier::DECLARATION]);
+        let class_decls: Vec<_> = tokens
+            .data
+            .iter()
+            .filter(|t| t.token_type == class_type_idx && t.token_modifiers_bitset & decl_bit != 0)
+            .collect();
+        assert_eq!(class_decls.len(), 1, "Expected one reactive CLASS decl");
+        assert_eq!(class_decls[0].length, "CounterState".len() as u32);
     }
 }

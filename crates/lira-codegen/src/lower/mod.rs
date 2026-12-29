@@ -62,6 +62,11 @@ use self::stmt::*;
 /// Symbol of the generated fiber-0 entry point.
 pub const ENTRY_SYMBOL: &str = "lira__entry";
 
+pub(super) const REACTIVE_ALLOC_FN: &str = "__lira_reactive_alloc_id";
+pub(super) const REACTIVE_TRACK_FN: &str = "__lira_reactive_track";
+pub(super) const REACTIVE_NOTIFY_FN: &str = "__lira_reactive_notify";
+pub(super) const REACTIVE_ID_FIELD: &str = "__reactive_id";
+
 /// A user function or method, resolved to its symbol and signature.
 struct FnInfo {
     symbol: String,

@@ -474,8 +474,18 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
                         .call_rt_value("lira_rt_any_index", &[object, key])
                         .map(Some);
                 }
-                let (base, offset, field_ty) = self.field_address(object, field, &expr.span)?;
-                Ok(Some(self.load_at(base, offset, &field_ty)?))
+                let target = self.field_address_with_layout(object, field, &expr.span)?;
+                if target.layout.is_reactive
+                    && field != REACTIVE_ID_FIELD
+                    && self.reactive_hooks_available()
+                {
+                    self.emit_reactive_hook(target.base, &target.layout, field, REACTIVE_TRACK_FN)?;
+                }
+                Ok(Some(self.load_at(
+                    target.base,
+                    target.offset,
+                    &target.field_ty,
+                )?))
             }
 
             ExpressionKind::Index { object, index } => {
@@ -589,6 +599,39 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
             }
 
             ExpressionKind::CompoundAssign { target, op, value } => {
+                // Evaluate field-access receivers ONCE (matching the bytecode VM)
+                // and avoid registering a reactive read dependency on the write target.
+                if let ExpressionKind::FieldAccess { object, field } = &target.kind {
+                    if !matches!(self.ty_of(object)?, Type::Any) {
+                        let field_target =
+                            self.field_address_with_layout(object, field, &expr.span)?;
+                        let current = self.load_at(
+                            field_target.base,
+                            field_target.offset,
+                            &field_target.field_ty,
+                        )?;
+                        let combined = self.binary_values(
+                            current,
+                            &field_target.field_ty,
+                            *op,
+                            value,
+                            &expr.span,
+                        )?;
+                        let combined = self.coerce(
+                            combined,
+                            &field_target.field_ty,
+                            &field_target.field_ty,
+                            &expr.span,
+                        )?;
+                        self.store_field_with_reactive_notify(
+                            &field_target,
+                            field,
+                            Some(current),
+                            combined,
+                        )?;
+                        return Ok(Some(combined));
+                    }
+                }
                 let target_ty = self.ty_of(target)?;
                 let current = self.lower_expr_value(target, &target_ty)?;
                 let combined = self.binary_values(current, &target_ty, *op, value, &expr.span)?;
@@ -1786,7 +1829,7 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         }
 
         let subject = self.lower_expr_value(object, &object_ty)?;
-        let (field_ty, offset) = {
+        let (field_ty, offset, owner_layout) = {
             let (Type::Struct(name) | Type::Class(name)) = &inner else {
                 return Err(CodegenError::unsupported_at(
                     format!("`{}` has no fields", inner.display_name()),
@@ -1808,6 +1851,7 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
             (
                 self.l.normalize(field_layout.ty.clone()),
                 field_layout.offset,
+                layout,
             )
         };
 
@@ -1825,6 +1869,10 @@ impl<'a, 'b, 'c> FuncGen<'a, 'b, 'c> {
         self.terminated = true;
 
         self.goto(present);
+        if owner_layout.is_reactive && field != REACTIVE_ID_FIELD && self.reactive_hooks_available()
+        {
+            self.emit_reactive_hook(subject, &owner_layout, field, REACTIVE_TRACK_FN)?;
+        }
         let value = self.load_at(subject, offset, &field_ty)?;
         let wrapped = self.wrap_optional(value, &field_ty, &field_ty, span)?;
         self.jump_to(merge, &[wrapped]);

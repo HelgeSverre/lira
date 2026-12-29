@@ -339,6 +339,7 @@ fn build_module_doc(
                 interfaces,
                 fields,
                 methods,
+                is_reactive,
             } => {
                 let doc = find_doc_comment(comments, stmt.span.line);
                 classes.push(build_class_doc(
@@ -347,6 +348,7 @@ fn build_module_doc(
                     interfaces,
                     fields,
                     methods,
+                    *is_reactive,
                     stmt.span.line,
                     doc,
                     comments,
@@ -661,6 +663,7 @@ fn build_class_doc(
     interfaces: &[String],
     fields: &[Field],
     methods: &[Statement],
+    is_reactive: bool,
     line: usize,
     doc: Option<String>,
     comments: &HashMap<usize, CommentBlock>,
@@ -710,6 +713,7 @@ fn build_class_doc(
         interfaces: interfaces.to_vec(),
         fields: field_docs,
         methods: method_docs,
+        is_reactive,
         line,
     }
 }
@@ -997,5 +1001,52 @@ extern fn ping() -> int
         assert!(!ping.is_public);
         assert_eq!(ping.signature, "extern fn ping() -> int");
         assert_eq!(ping.doc_comment.as_deref(), Some("Ping host runtime."));
+    }
+
+    #[test]
+    fn extracts_reactive_and_state_class_docs() {
+        let source = "\
+// Reactive counter state.
+@reactive
+pub class CounterState {
+    pub var count: int
+}
+
+// Alias state annotation.
+@state
+class AppState {
+    pub var title: string
+}
+
+class Plain {
+    pub var value: int
+}
+";
+        let module = extract_docs("state.li", source).expect("extraction failed");
+        let counter = module
+            .classes
+            .iter()
+            .find(|c| c.name == "CounterState")
+            .expect("CounterState doc missing");
+        assert!(counter.is_reactive);
+        assert_eq!(
+            counter.doc_comment.as_deref(),
+            Some("Reactive counter state.")
+        );
+
+        let app = module
+            .classes
+            .iter()
+            .find(|c| c.name == "AppState")
+            .expect("AppState doc missing");
+        assert!(app.is_reactive);
+        assert_eq!(app.doc_comment.as_deref(), Some("Alias state annotation."));
+
+        let plain = module
+            .classes
+            .iter()
+            .find(|c| c.name == "Plain")
+            .expect("Plain doc missing");
+        assert!(!plain.is_reactive);
     }
 }

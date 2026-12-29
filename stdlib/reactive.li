@@ -1,0 +1,507 @@
+// Lira Standard Library - Reactive State Module
+//
+// Fine-grained reactive state primitives and compiler-assisted `@reactive` /
+// `@state` class dirty-tracking hooks. Designed for deterministic, zero-overhead
+// operation across both the bytecode VM (`liravm`) and Cranelift native/JIT
+// (`lira-codegen`) without any host or `std` runtime dependencies.
+//
+// Primitives provided:
+//   - Signal<T>            : mutable reactive cell with equality-checked updates
+//   - Computed<T>          : lazy, memoized derived value with dynamic dep cleanup
+//   - Effect               : automatic reactive subscriber with bounded cycle guard
+//   - batch / untrack      : nested batching (diamond deduplication) and untracked reads
+//   - reactive_version     : monotonic global mutation counter
+//   - on_reactive_dirty    : host/bridge dirty-mutation listener registration
+//   - @reactive / @state   : compiler hooks for fine-grained reactive class fields
+//
+// Usage:
+//   import std.reactive.{signal, computed, effect, batch, untrack}
+//
+//   let count = signal(0)
+//   let doubled = computed(|| count.get() * 2)
+//   let eff = effect(|| {
+//       println("doubled = " + doubled.get())
+//   })
+//   count.set(21)
+//   eff.dispose()
+
+// ============================================================================
+// Internal Reactive Graph Runtime State
+// ============================================================================
+
+/// Maximum flush waves before the cycle guard halts an infinite effect loop.
+const __RX_MAX_FLUSH_DEPTH: int = 100
+
+/// Monotonic ID allocator shared by Signals, Computeds, and `@reactive` classes.
+var __rx_next_id: int = 1
+
+/// Monotonic version counter incremented on every Signal or `@reactive` field write.
+var __rx_version: int = 0
+
+/// Active observer stack. The top entry receives dependency registrations;
+/// `-1` marks an active `untrack(...)` frame.
+var __rx_observer_stack: [int] = []
+
+/// Batch nesting counter and iterative flush queue state.
+var __rx_batch_depth: int = 0
+var __rx_flushing: bool = false
+var __rx_pending_effects: [int] = []
+
+/// Observer table indexed by observer ID (0..n-1):
+///   kind == 1: Effect
+///   kind == 2: Computed invalidator
+var __rx_obs_kind: [int] = []
+var __rx_obs_active: [bool] = []
+var __rx_obs_queued: [bool] = []
+var __rx_obs_cb: [fn() -> void] = []
+
+/// Flat subscription edge table connecting `(sub_obj[i], sub_field[i]) -> sub_obs[i]`.
+/// Removed edges set `sub_obs[i] = -1` and recycle their index via `__rx_sub_free`
+/// so subscription memory stays bounded across repeated effect re-runs.
+var __rx_sub_obj: [int] = []
+var __rx_sub_field: [string] = []
+var __rx_sub_obs: [int] = []
+var __rx_sub_free: [int] = []
+
+/// Global dirty-mutation listeners registered with `on_reactive_dirty`.
+var __rx_dirty_cb: [fn(int, string) -> void] = []
+var __rx_dirty_active: [bool] = []
+
+// ============================================================================
+// Internal Runtime Helpers & Compiler Hooks
+// ============================================================================
+
+/// Allocate a unique reactive object/source ID.
+/// Called automatically by the compiler when constructing `@reactive` classes.
+pub fn __lira_reactive_alloc_id() -> int {
+    let id = __rx_next_id
+    __rx_next_id += 1
+    return id
+}
+
+/// Register a dependency on `(obj_id, field)` for the currently active observer.
+/// Called automatically by the compiler on `@reactive` class field reads.
+pub fn __lira_reactive_track(obj_id: int, field: string) {
+    let stack_len = __rx_observer_stack.len()
+    if stack_len == 0 {
+        return
+    }
+    let obs_id = __rx_observer_stack[stack_len - 1]
+    if obs_id < 0 {
+        return
+    }
+    if obs_id >= __rx_obs_active.len() || !__rx_obs_active[obs_id] {
+        return
+    }
+
+    // Deduplicate existing edge for this observer and source.
+    var i = 0
+    while i < __rx_sub_obs.len() {
+        if __rx_sub_obs[i] == obs_id && __rx_sub_obj[i] == obj_id && __rx_sub_field[i] == field {
+            return
+        }
+        i += 1
+    }
+
+    // Reuse a freed subscription slot when available to keep storage bounded.
+    let free_len = __rx_sub_free.len()
+    if free_len > 0 {
+        let slot = __rx_sub_free[free_len - 1]
+        __rx_sub_free.pop()
+        __rx_sub_obj[slot] = obj_id
+        __rx_sub_field[slot] = field
+        __rx_sub_obs[slot] = obs_id
+    } else {
+        __rx_sub_obj.push(obj_id)
+        __rx_sub_field.push(field)
+        __rx_sub_obs.push(obs_id)
+    }
+}
+
+/// Notify subscribers and dirty listeners that `(obj_id, field)` mutated.
+/// Called automatically by the compiler on `@reactive` class field writes.
+pub fn __lira_reactive_notify(obj_id: int, field: string) {
+    __rx_notify_source(obj_id, field, true)
+}
+
+/// Register a new observer (kind: 1 = Effect, 2 = Computed) and return its ID.
+fn __rx_register_observer(kind: int, cb: fn() -> void) -> int {
+    let obs_id = __rx_obs_kind.len()
+    __rx_obs_kind.push(kind)
+    __rx_obs_active.push(true)
+    __rx_obs_queued.push(false)
+    __rx_obs_cb.push(cb)
+    return obs_id
+}
+
+/// Remove all active subscription edges belonging to `obs_id`.
+fn __rx_clear_deps(obs_id: int) {
+    var i = 0
+    while i < __rx_sub_obs.len() {
+        if __rx_sub_obs[i] == obs_id {
+            __rx_sub_obs[i] = -1
+            __rx_sub_obj[i] = -1
+            __rx_sub_field[i] = ""
+            __rx_sub_free.push(i)
+        }
+        i += 1
+    }
+}
+
+/// Permanently deactivate an observer and release its subscriptions.
+fn __rx_dispose_observer(obs_id: int) {
+    if obs_id >= 0 && obs_id < __rx_obs_active.len() {
+        __rx_obs_active[obs_id] = false
+        __rx_obs_queued[obs_id] = false
+        __rx_clear_deps(obs_id)
+    }
+}
+
+/// Return true if `obs_id` has not been disposed.
+fn __rx_is_observer_active(obs_id: int) -> bool {
+    if obs_id >= 0 && obs_id < __rx_obs_active.len() {
+        return __rx_obs_active[obs_id]
+    }
+    return false
+}
+
+/// Execute an effect observer after clearing its stale dependencies.
+fn __rx_run_effect(obs_id: int) {
+    if obs_id < 0 || obs_id >= __rx_obs_active.len() || !__rx_obs_active[obs_id] {
+        return
+    }
+    __rx_clear_deps(obs_id)
+    __rx_observer_stack.push(obs_id)
+    let cb = __rx_obs_cb[obs_id]
+    cb()
+    __rx_observer_stack.pop()
+}
+
+/// Drain all queued effects iteratively, guarding against infinite cycles.
+fn __rx_flush() {
+    if __rx_flushing {
+        return
+    }
+    __rx_flushing = true
+    var depth = 0
+    while __rx_pending_effects.len() > 0 {
+        if depth >= __RX_MAX_FLUSH_DEPTH {
+            var k = 0
+            while k < __rx_pending_effects.len() {
+                let oid = __rx_pending_effects[k]
+                if oid >= 0 && oid < __rx_obs_queued.len() {
+                    __rx_obs_queued[oid] = false
+                }
+                k += 1
+            }
+            let empty_abort: [int] = []
+            __rx_pending_effects = empty_abort
+            __rx_flushing = false
+            return
+        }
+        depth += 1
+        let wave = __rx_pending_effects
+        let next_queue: [int] = []
+        __rx_pending_effects = next_queue
+        var i = 0
+        while i < wave.len() {
+            let obs_id = wave[i]
+            if obs_id >= 0 && obs_id < __rx_obs_queued.len() {
+                __rx_obs_queued[obs_id] = false
+                if __rx_obs_active[obs_id] {
+                    __rx_run_effect(obs_id)
+                }
+            }
+            i += 1
+        }
+    }
+    __rx_flushing = false
+}
+
+/// Propagate a change from `(obj_id, field)` to all dependent Computeds and Effects.
+fn __rx_notify_source(obj_id: int, field: string, bump_version: bool) {
+    if bump_version {
+        __rx_version += 1
+        if __rx_dirty_cb.len() > 0 {
+            let dirty_cbs: [fn(int, string) -> void] = []
+            var d = 0
+            while d < __rx_dirty_cb.len() {
+                if __rx_dirty_active[d] {
+                    dirty_cbs.push(__rx_dirty_cb[d])
+                }
+                d += 1
+            }
+            if dirty_cbs.len() > 0 {
+                __rx_observer_stack.push(-1)
+                var j = 0
+                while j < dirty_cbs.len() {
+                    let cb = dirty_cbs[j]
+                    cb(obj_id, field)
+                    j += 1
+                }
+                __rx_observer_stack.pop()
+            }
+        }
+    }
+
+    // Snapshot matching observer IDs before invoking computed invalidators so
+    // graph mutations during propagation cannot corrupt iteration.
+    let targets: [int] = []
+    var i = 0
+    while i < __rx_sub_obs.len() {
+        let obs_id = __rx_sub_obs[i]
+        if obs_id >= 0 && __rx_sub_obj[i] == obj_id && __rx_sub_field[i] == field {
+            targets.push(obs_id)
+        }
+        i += 1
+    }
+
+    // Wrap notification in an implicit batch so diamond computed graphs settle
+    // completely and downstream effects run at most once.
+    __rx_batch_depth += 1
+    var t = 0
+    while t < targets.len() {
+        let obs_id = targets[t]
+        if obs_id >= 0 && obs_id < __rx_obs_active.len() && __rx_obs_active[obs_id] {
+            if __rx_obs_kind[obs_id] == 2 {
+                let invalidate = __rx_obs_cb[obs_id]
+                invalidate()
+            } else if !__rx_obs_queued[obs_id] {
+                __rx_obs_queued[obs_id] = true
+                __rx_pending_effects.push(obs_id)
+            }
+        }
+        t += 1
+    }
+    __rx_batch_depth -= 1
+
+    if __rx_batch_depth == 0 && !__rx_flushing {
+        __rx_flush()
+    }
+}
+
+/// Internal constructor used by both `effect` and `Signal::subscribe`.
+fn __rx_create_effect(f: fn() -> void) -> Effect {
+    let obs_id = __rx_register_observer(1, f)
+    __rx_batch_depth += 1
+    __rx_run_effect(obs_id)
+    __rx_batch_depth -= 1
+    if __rx_batch_depth == 0 && !__rx_flushing {
+        __rx_flush()
+    }
+    return Effect { id: obs_id }
+}
+
+// ============================================================================
+// Effect
+// ============================================================================
+
+/// Handle to a running reactive effect. Call `.dispose()` to unsubscribe.
+pub struct Effect {
+    id: int
+}
+
+/// Create a reactive effect that runs `f` immediately and automatically re-runs
+/// whenever any tracked `Signal`, `Computed`, or `@reactive` field changes.
+pub fn effect(f: fn() -> void) -> Effect {
+    return __rx_create_effect(f)
+}
+
+impl Effect {
+    /// Permanently unsubscribe this effect so future changes will not trigger it.
+    pub fn dispose(self) {
+        __rx_dispose_observer(self.id)
+    }
+
+    /// Return true while this effect has not been disposed.
+    pub fn is_active(self) -> bool {
+        return __rx_is_observer_active(self.id)
+    }
+}
+
+// ============================================================================
+// Signal<T>
+// ============================================================================
+
+/// Fine-grained reactive state container holding a single mutable value of type `T`.
+/// Backed by a reference-semantic 1-element array so copied handles share live state.
+pub struct Signal<T> {
+    id: int,
+    cell: [T]
+}
+
+/// Create a new `Signal<T>` initialized to `initial`.
+pub fn signal<T>(initial: T) -> Signal<T> {
+    let id = __lira_reactive_alloc_id()
+    let cell: [T] = [initial]
+    return Signal { id: id, cell: cell }
+}
+
+impl<T> Signal<T> {
+    /// Read the current value and register a dependency on the active observer.
+    pub fn get(self) -> T {
+        __lira_reactive_track(self.id, "")
+        return self.cell[0]
+    }
+
+    /// Read the current value without registering a dependency.
+    pub fn peek(self) -> T {
+        return self.cell[0]
+    }
+
+    /// Update the value and notify subscribers if the value changed.
+    pub fn set(self, value: T) {
+        if self.cell[0] == value {
+            return
+        }
+        self.cell[0] = value
+        __lira_reactive_notify(self.id, "")
+    }
+
+    /// Read the current value without tracking, apply `f`, and store the result.
+    pub fn update(self, f: fn(T) -> T) {
+        let next = f(self.peek())
+        self.set(next)
+    }
+
+    /// Subscribe `cb` to changes of this signal, returning an `Effect` handle.
+    pub fn subscribe(self, cb: fn(T) -> void) -> Effect {
+        let sig = self
+        return __rx_create_effect(|| {
+            cb(sig.get())
+        })
+    }
+}
+
+// ============================================================================
+// Computed<T>
+// ============================================================================
+
+/// Lazy, memoized derived reactive value. Recomputes only on demand when dirty,
+/// and cleans up stale upstream dependencies on every recomputation.
+pub struct Computed<T> {
+    compute_fn: fn() -> T,
+    id: int,
+    obs_id: int,
+    cache: [T],
+    dirty: [bool],
+    active: [bool]
+}
+
+/// Create a lazy memoized `Computed<T>` derived from `f`.
+pub fn computed<T>(f: fn() -> T) -> Computed<T> {
+    let id = __lira_reactive_alloc_id()
+    let dirty: [bool] = [true]
+    let active: [bool] = [true]
+    let cache: [T] = []
+    let obs_id = __rx_register_observer(2, || {
+        if active[0] && !dirty[0] {
+            dirty[0] = true
+            __rx_notify_source(id, "", false)
+        }
+    })
+    return Computed {
+        compute_fn: f,
+        id: id,
+        obs_id: obs_id,
+        cache: cache,
+        dirty: dirty,
+        active: active
+    }
+}
+
+impl<T> Computed<T> {
+    /// Evaluate the computed value if uninitialized or dirty, without tracking
+    /// this `Computed` in the caller's active observer.
+    pub fn peek(self) -> T {
+        if self.cache.len() == 0 || (self.active[0] && self.dirty[0]) {
+            if self.active[0] {
+                __rx_clear_deps(self.obs_id)
+                self.dirty[0] = false
+                __rx_observer_stack.push(self.obs_id)
+                let compute = self.compute_fn
+                let val = compute()
+                __rx_observer_stack.pop()
+                if self.cache.len() == 0 {
+                    self.cache.push(val)
+                } else {
+                    self.cache[0] = val
+                }
+            } else {
+                __rx_observer_stack.push(-1)
+                let compute = self.compute_fn
+                let val = compute()
+                __rx_observer_stack.pop()
+                self.cache.push(val)
+            }
+        }
+        return self.cache[0]
+    }
+
+    /// Return the cached value (recomputing lazily if dirty) and track this
+    /// `Computed` as a dependency of the active observer.
+    pub fn get(self) -> T {
+        if self.active[0] {
+            __lira_reactive_track(self.id, "")
+        }
+        return self.peek()
+    }
+
+    /// Return true if this computed has not yet been evaluated or has been
+    /// invalidated by an upstream change.
+    pub fn is_dirty(self) -> bool {
+        return self.dirty[0]
+    }
+
+    /// Permanently detach this computed from its upstream dependencies.
+    pub fn dispose(self) {
+        self.active[0] = false
+        __rx_dispose_observer(self.obs_id)
+    }
+}
+
+// ============================================================================
+// Batching, Untracking, and Dirty-Tracking Inspection
+// ============================================================================
+
+/// Execute `f` inside a batch. Supports nesting; dirty effects are deduplicated
+/// and flushed once when the outermost `batch` exits.
+pub fn batch(f: fn() -> void) {
+    __rx_batch_depth += 1
+    f()
+    __rx_batch_depth -= 1
+    if __rx_batch_depth == 0 && !__rx_flushing {
+        __rx_flush()
+    }
+}
+
+/// Execute `f` with dependency tracking temporarily suspended, returning its result.
+pub fn untrack<T>(f: fn() -> T) -> T {
+    __rx_observer_stack.push(-1)
+    let result = f()
+    __rx_observer_stack.pop()
+    return result
+}
+
+/// Return the monotonic global mutation version counter, incremented whenever
+/// any `Signal` or `@reactive` class field mutates.
+pub fn reactive_version() -> int {
+    return __rx_version
+}
+
+/// Register a listener invoked with `(object_id, field_name)` whenever any
+/// reactive signal or `@reactive` field mutates. Returns a listener ID for
+/// `off_reactive_dirty`.
+pub fn on_reactive_dirty(cb: fn(int, string) -> void) -> int {
+    let id = __rx_dirty_cb.len()
+    __rx_dirty_cb.push(cb)
+    __rx_dirty_active.push(true)
+    return id
+}
+
+/// Unregister a dirty listener previously returned by `on_reactive_dirty`.
+pub fn off_reactive_dirty(id: int) {
+    if id >= 0 && id < __rx_dirty_active.len() {
+        __rx_dirty_active[id] = false
+    }
+}
