@@ -1,5 +1,10 @@
 //! Core type representations and predicates for the Lira type checker.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 /// Compiler-private nominal type used for built-in range values.
 ///
 /// The spelling is not producible by Lira source, so a user-defined `struct

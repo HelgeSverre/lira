@@ -1,10 +1,15 @@
 //! Type environment: symbol scopes, type definitions, impls, and trait registries.
 
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::Type;
 use crate::ast::Span;
+use crate::collections::{HashMap, HashSet};
 use crate::errors::CheckerError;
 use crate::ids::SymbolId;
-use std::collections::{HashMap, HashSet};
 
 /// Symbol table entry
 #[derive(Debug, Clone)]

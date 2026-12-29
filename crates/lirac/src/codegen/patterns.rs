@@ -1,11 +1,14 @@
 //! Pattern compilation, destructuring bindings, and match arm test/bind emission.
 
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::CodeGenerator;
 use crate::ast::*;
+use crate::collections::HashMap;
 use crate::errors::CodegenError;
 use lira_core::bytecode::Constant;
 use lira_core::opcode::Opcode;
-use std::collections::HashMap;
 
 impl CodeGenerator {
     /// Define local variables for all bindings in a pattern (without initializing)

@@ -23,8 +23,8 @@ impl NodeId {
     }
 }
 
-impl std::fmt::Display for NodeId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NodeId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "N{}", self.0)
     }
 }
@@ -40,8 +40,8 @@ impl SymbolId {
     }
 }
 
-impl std::fmt::Display for SymbolId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for SymbolId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "S{}", self.0)
     }
 }
@@ -57,8 +57,8 @@ impl FunctionId {
     }
 }
 
-impl std::fmt::Display for FunctionId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for FunctionId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "F{}", self.0)
     }
 }
@@ -74,8 +74,8 @@ impl TypeId {
     }
 }
 
-impl std::fmt::Display for TypeId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for TypeId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "T{}", self.0)
     }
 }
@@ -117,6 +117,8 @@ impl Default for NodeIdGen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collections::HashSet;
+    use alloc::string::ToString;
 
     #[test]
     fn test_node_id_generation() {
@@ -146,7 +148,7 @@ mod tests {
     #[test]
     fn test_node_id_uniqueness() {
         let mut gen = NodeIdGen::new(0);
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
 
         for _ in 0..100 {
             let id = gen.next();

@@ -1,12 +1,18 @@
 //! Expression type checking, binary operators, exhaustiveness, and field/method resolution.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{
     GenericInstantiation, Symbol, SymbolKind, Type, TypeChecker, TypeDefKind, BUILTIN_RANGE_TYPE,
 };
 use crate::ast::*;
+use crate::collections::{HashMap, HashSet};
 use crate::errors::{CheckerError, IntContext, TypeContext};
 use crate::ids::SymbolId;
-use std::collections::{HashMap, HashSet};
 
 impl TypeChecker {
     /// Look up the declared type of a member (`field` or method) on `owner` by
@@ -917,7 +923,7 @@ impl TypeChecker {
                         _ => {
                             self.env.record_error(CheckerError::GenericError {
                                 message: "tuple index must be a non-negative integer literal"
-                                    .to_owned(),
+                                    .to_string(),
                                 span: index.span.clone(),
                             });
                             Type::Unknown

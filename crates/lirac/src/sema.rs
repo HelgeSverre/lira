@@ -3,9 +3,11 @@
 //! Captures all type checker facts in side tables for later use by codegen.
 //! The checker already computes these facts — we just store them here.
 
-use std::collections::{BTreeSet, HashMap};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::checker::Type;
+use crate::collections::{BTreeSet, HashMap};
 use crate::ids::{NodeId, SymbolId};
 
 /// All semantic information produced by the type checker
@@ -183,6 +185,7 @@ pub struct GenericTypeInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
 
     #[test]
     fn test_empty_semantic_tables() {

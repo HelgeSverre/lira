@@ -1,12 +1,17 @@
 //! Call argument ordering, method dispatch, collection intrinsics, and interface calls.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::CodeGenerator;
 use crate::ast::*;
 use crate::checker::Type;
+use crate::collections::HashMap;
 use crate::errors::CodegenError;
 use lira_core::bytecode::Constant;
 use lira_core::opcode::Opcode;
-use std::collections::HashMap;
 
 impl CodeGenerator {
     /// Rearrange call arguments into the callee's declared parameter order so

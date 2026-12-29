@@ -1,15 +1,20 @@
 //! Expression code generation.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::{
     CodeGenerator, REACTIVE_ALLOC_FN, REACTIVE_ID_FIELD, REACTIVE_NOTIFY_FN, REACTIVE_TRACK_FN,
     SYSCALL_BUILTINS,
 };
 use crate::ast::*;
 use crate::checker::Type;
+use crate::collections::HashMap;
 use crate::errors::CodegenError;
 use lira_core::bytecode::Constant;
 use lira_core::opcode::Opcode;
-use std::collections::HashMap;
 
 impl CodeGenerator {
     pub(super) fn generate_expression(&mut self, expr: &Expression) {

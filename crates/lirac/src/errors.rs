@@ -1,6 +1,10 @@
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+
 use crate::ast::Span;
 use crate::checker::Type;
-use std::fmt;
 
 /// Where a type-mismatch was detected. Distinguishes the many
 /// context-specific "expected X got Y" / "must be bool/integer" checks
